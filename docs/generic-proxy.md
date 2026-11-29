@@ -2,6 +2,8 @@
 
 通用反代在每个 HTTP(S) 请求的路径中解析回源目标。一个 Meridian 站点入口可以连接多台 Emby/Jellyfin 服务器，也可以反代其他 HTTP(S) 服务，无需为每个目标创建固定回源线路。
 
+**安全限制：通用反代只允许公网可路由目标。** 通用站点入口不要求用户登录，回环、私网、IPv6 ULA、链路本地、CGNAT、保留地址和当前主机/节点的本机地址都会被拒绝。DNS 的 A/AAAA 结果只要包含不可路由或本机地址，整个目标就会被拒绝；HTTP、WebSocket、媒体重定向和清单中的后续请求均固定连接到重新检查过的公网 IP。需要访问内网服务器时，请使用固定回源模式并在面板中配置目标。
+
 新增站点默认使用固定回源模式。通用模式需要在添加或编辑站点时主动开启“通用反代”开关。安装方法见 [README](../README.md#快速安装)，节点准备与安装见[节点调度](node-scheduling.md)和 [Agent 安装](agent-installation.md)。
 
 ## 创建通用站点
@@ -28,16 +30,16 @@
 | 客户端字段 | 填写内容 |
 | --- | --- |
 | 服务器地址 | `https://gateway.example.com:9090` |
-| 路径 | `http://192.168.1.10:8096/emby` |
+| 路径 | `http://api.example.com:8096/emby` |
 
 客户端请求 `Items` 时，形成的请求与实际回源为：
 
 ```text
 客户端请求
-https://gateway.example.com:9090/http://192.168.1.10:8096/emby/Items?Ids=123
+https://gateway.example.com:9090/http://api.example.com:8096/emby/Items?Ids=123
 
 实际回源
-http://192.168.1.10:8096/emby/Items?Ids=123
+http://api.example.com:8096/emby/Items?Ids=123
 ```
 
 入口 URL 与回源 URL 分别指定协议和端口。入口使用 HTTPS，不要求回源也使用 HTTPS；入口端口 `9090` 也不会替代回源端口 `8096`。请求的查询参数随请求传递到回源服务。
@@ -46,11 +48,10 @@ http://192.168.1.10:8096/emby/Items?Ids=123
 
 | 回源服务 | 客户端路径示例 |
 | --- | --- |
-| Emby 根路径 | `http://192.168.1.10:8096` |
-| Emby 挂载在 `/emby` | `http://192.168.1.10:8096/emby` |
+| Emby 根路径 | `http://api.example.com:8096` |
+| Emby 挂载在 `/emby` | `http://api.example.com:8096/emby` |
 | HTTPS Jellyfin 挂载在 `/jellyfin` | `https://media.example.com:8920/jellyfin` |
-| 主控或节点本机服务 | `http://localhost:8096/emby` |
-| IPv6 内网服务 | `http://[fd00::10]:8096/emby` |
+| 公网 IPv6 服务 | `http://[2606:4700:4700::1111]:8096/emby` |
 
 同一个站点入口可供多个客户端服务器条目使用，每个条目填写不同的回源路径即可。只有完整服务器 URL 输入框的客户端，可以使用下文的完整通用路由 URL；具体是否保留 Base URL 由客户端决定。
 
@@ -66,27 +67,27 @@ HTTP 示例：
 
 ```text
 客户端路径
-/_proxy/v1/http/192.168.1.10:8096/emby
+/_proxy/v1/http/api.example.com:8096/emby
 
 完整服务器 URL
-https://gateway.example.com:9090/_proxy/v1/http/192.168.1.10:8096/emby
+https://gateway.example.com:9090/_proxy/v1/http/api.example.com:8096/emby
 
 请求 Items
-https://gateway.example.com:9090/_proxy/v1/http/192.168.1.10:8096/emby/Items?Ids=123
+https://gateway.example.com:9090/_proxy/v1/http/api.example.com:8096/emby/Items?Ids=123
 ```
 
 HTTPS 与 IPv6 示例：
 
 ```text
 https://gateway.example.com:9090/_proxy/v1/https/media.example.com:8920/jellyfin/Items
-https://gateway.example.com:9090/_proxy/v1/http/[fd00::10]:8096/emby/Items
+https://gateway.example.com:9090/_proxy/v1/http/[2606:4700:4700::1111]:8096/emby/Items
 ```
 
-两种格式都支持域名、IPv4 和 IPv6，IPv6 地址需用方括号包裹。端口范围为 `1–65535`；省略端口时使用 HTTP/80 或 HTTPS/443。目标仅支持 HTTP 和 HTTPS，不接受带 `用户名:密码@` 的目标地址，也不提供 CONNECT 隧道。媒体服务器登录信息使用客户端正常的认证流程填写。
+两种格式都支持公网域名、IPv4 和 IPv6，IPv6 地址需用方括号包裹。端口范围为 `1–65535`；省略端口时使用 HTTP/80 或 HTTPS/443。目标仅支持 HTTP 和 HTTPS，不接受带 `用户名:密码@` 的目标地址，也不提供 CONNECT 隧道。私网或本机地址、含有任何非公网答复的 DNS 域名均会被拒绝。媒体服务器登录信息使用客户端正常的认证流程填写。
 
 ## 播放地址与媒体后端
 
-通用模式会处理 PlaybackInfo、HLS/DASH 清单和 HTTP 重定向中的 HTTP(S) 地址，把它们改写成 `/_proxy/v1/...` 路由。媒体、字幕、音轨、分片以及不同服务器上的资源可以继续通过同一 Meridian 入口访问。相对地址按上游响应所在位置解析，支持本机和内网资源目标。
+通用模式会处理 PlaybackInfo、HLS/DASH 清单和 HTTP 重定向中的 HTTP(S) 地址，把它们改写成 `/_proxy/v1/...` 路由。媒体、字幕、音轨、分片以及不同公网服务器上的资源可以继续通过同一 Meridian 入口访问。相对地址按上游响应所在位置解析；每个后续目标仍受相同的公网地址检查。
 
 例如，Emby 的 API 与媒体文件由两个服务提供：
 
@@ -98,15 +99,15 @@ https://gateway.example.com:9090/_proxy/v1/http/[fd00::10]:8096/emby/Items
    /_proxy/v1/http/api.example.com:8096/videos/123/original.mkv
 
 3. API 服务将媒体请求重定向到
-   http://192.168.1.20:9000/media/movie.mkv
+   https://media-files.example.net:9000/media/movie.mkv
 
 4. 重定向地址改写为
-   /_proxy/v1/http/192.168.1.20:9000/media/movie.mkv
+   /_proxy/v1/https/media-files.example.net:9000/media/movie.mkv
 ```
 
 客户端继续经 Meridian 访问重定向后的媒体后端。主视频流在通用模式下使用反代，Range、HEAD、查询参数与实际收发字节继续按请求处理。请求日志分别显示 API 服务的重定向与媒体后端的响应，最终后端地址来自实际回源。
 
-部分媒体客户端会把已改写的路由追加到配置的 Emby 基路径，例如 `/http://api.example.com:8096/emby/_proxy/v1/http/192.168.1.20:9000/media/movie.mkv`。Meridian 会识别其中的通用路由并访问它声明的媒体目标。Emby 挂载在 `/emby` 时，PlaybackInfo 中依赖该挂载的自定义播放路径也会保留相应基路径。
+部分媒体客户端会把已改写的路由追加到配置的 Emby 基路径，例如 `/http://api.example.com:8096/emby/_proxy/v1/https/media-files.example.net:9000/media/movie.mkv`。Meridian 会识别其中的通用路由并访问它声明的媒体目标。Emby 挂载在 `/emby` 时，PlaybackInfo 中依赖该挂载的自定义播放路径也会保留相应基路径。
 
 普通 API、图片、字幕和 WebSocket 请求也可使用通用路由反代。通用模式不对任意 HTML 页面执行整页地址改写。
 
@@ -119,7 +120,7 @@ https://gateway.example.com:9090/_proxy/v1/http/[fd00::10]:8096/emby/Items
 观看历史卡片、正在观看卡片和详情显示服务器地址，例如：
 
 ```text
-http://192.168.1.10:8096
+http://api.example.com:8096
 https://media.example.com:8920
 https://media.example.com:443
 ```
@@ -128,18 +129,18 @@ https://media.example.com:443
 
 升级时，已有通用记录只有在保留的成功 API 日志能精确对应其来源时才补齐地址；无法确认的记录会在该来源后续播放时更新。同一来源的新播放可补齐其已有记录。观看历史保留期继续使用“全局设置 → 媒体资料”的配置，通用模式不提供固定站点的保号周期。
 
-## 节点调度与本机、内网目标
+## 节点调度与公网目标
 
 域名前缀入口可以在“节点调度”中选择跟随全局节点或固定到指定节点。通用站点需要 v1.11.9 或更新版本的 Agent；旧 Agent 会显示等待升级，不会把通用配置作为固定回源运行。已经由旧节点承载的固定站点，需要先升级生效节点的 Agent，再将站点切换为通用模式。
 
-回源目标不要求公网地址。连接由实际承载站点的运行环境发起：
+通用回源只允许公网可路由地址。连接由实际承载站点的运行环境发起；生效节点需要能访问目标公网地址：
 
-| 承载位置 | `localhost` 的含义 | 内网目标的访问条件 |
-| --- | --- | --- |
-| 未启用调度的 Controller | Controller 进程所在主机或容器的本机 | Controller 能连接该目标 |
-| 生效的 Edge Agent | 该节点的本机 | 生效节点能连接该目标 |
+| 承载位置 | 行为 |
+| --- | --- |
+| 未启用调度的 Controller | 每次检查 DNS，连接固定到已验证的公网 IP |
+| 生效的 Edge Agent | 每次检查 DNS，连接固定到已验证的公网 IP |
 
-固定节点适合只在某个节点可达的服务。跟随全局调度时，可能被选中的节点都需要能够访问目标；DNS 切换不会改变目标 URL 的含义。Docker 的 `localhost` 指向容器运行环境，使用主机网络模式时与宿主机网络一致。
+固定节点适合只从某个节点访问的公网服务。跟随全局调度时，可能被选中的节点都需要能够访问目标；DNS 切换不会改变目标 URL 的含义。内网、环回和链路本地地址会被拒绝，即使它们只在当前节点可达。
 
 Agent 应用配置并通过 HTTPS/SNI 健康检查后，Controller 才更新自己管理的站点 DNS。首次正式接管前主控继续提供服务；接管后的行为如下：
 
@@ -172,7 +173,9 @@ Agent 应用配置并通过 HTTPS/SNI 健康检查后，Controller 才更新自�
 
 **客户端能登录但不能播放。** 查看请求日志中 PlaybackInfo、重定向和媒体请求的后端地址，确认实际承载站点的主控或节点能访问媒体目标，并检查客户端是否保留改写后的路由。API 可达并不代表另一个媒体后端也可达。
 
-**使用 `localhost` 或内网地址连接失败。** 从当前承载站点的主控或生效节点检查网络和目标监听端口。节点调度改变后，`localhost` 访问的是新节点。
+**本机或内网地址被拒绝。** 这是通用反代的安全限制。需要访问内网服务时，请使用固定回源模式并在面板中配置回源地址。
+
+**公网域名被拒绝。** 检查所有 A/AAAA 记录是否都指向公网可路由地址。若 DNS 同时返回公网与私网/特殊地址，或地址指向当前主机/节点，Meridian 会拒绝整个目标；清理错误的 DNS 记录后重试。
 
 **节点调度显示等待升级。** 等待已注册 Agent 完成与 Controller 匹配版本的自动更新，并确认节点报告“配置已应用”；普通升级无需重新注册。
 

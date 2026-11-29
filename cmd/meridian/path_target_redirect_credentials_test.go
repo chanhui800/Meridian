@@ -41,13 +41,14 @@ func TestPathTargetRedirectRestrictionSurvivesCanonicalTransitions(t *testing.T)
 	for _, locationForm := range []string{"canonical", "absolute gateway"} {
 		t.Run(locationForm, func(t *testing.T) {
 			gateway := newPathTargetRegressionGateway(t)
+			gatewayTarget := gateway.publicURL(t, gateway.URL)
 			observed := make(chan *http.Request, 3)
 			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				observed <- r.Clone(context.Background())
 				if r.URL.Path == "/media/start" {
 					location := "/_proxy/v1/http/" + r.Host + "/media/final?" + r.URL.RawQuery
 					if locationForm == "absolute gateway" {
-						location = gateway.URL + location
+						location = gatewayTarget + location
 					}
 					w.Header().Set("Location", location)
 					w.WriteHeader(http.StatusTemporaryRedirect)
@@ -59,13 +60,14 @@ func TestPathTargetRedirectRestrictionSurvivesCanonicalTransitions(t *testing.T)
 				_, _ = io.WriteString(w, "cdef")
 			}))
 			t.Cleanup(backend.Close)
+			backendTarget := gateway.publicURL(t, backend.URL)
 			frontend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				assertPathTargetRegressionCredentials(t, r.Header, true)
-				w.Header().Set("Location", backend.URL+"/media/start?api_key=backend-token&sig=%2Fencoded%20value")
+				w.Header().Set("Location", backendTarget+"/media/start?api_key=backend-token&sig=%2Fencoded%20value")
 				w.WriteHeader(http.StatusFound)
 			}))
 			t.Cleanup(frontend.Close)
-			frontendURL, _ := url.Parse(frontend.URL)
+			frontendURL, _ := url.Parse(gateway.publicURL(t, frontend.URL))
 			request, err := http.NewRequestWithContext(t.Context(), http.MethodGet,
 				gateway.URL+"/_proxy/v1/http/"+frontendURL.Host+"/emya/video", nil)
 			if err != nil {
@@ -90,7 +92,7 @@ func TestPathTargetRedirectRestrictionSurvivesCanonicalTransitions(t *testing.T)
 			}
 			// A later explicit request to B retains the client's own credentials;
 			// the prior transition does not taint unrelated requests or the site.
-			backendURL, _ := url.Parse(backend.URL)
+			backendURL, _ := url.Parse(backendTarget)
 			request, err = http.NewRequestWithContext(t.Context(), http.MethodGet,
 				gateway.URL+"/_proxy/v1/http/"+backendURL.Host+"/media/final", nil)
 			if err != nil {
@@ -114,8 +116,8 @@ func TestPathTargetNestedCredentiallessRoutesKeepRestriction(t *testing.T) {
 		_, _ = io.WriteString(w, "ok")
 	}))
 	t.Cleanup(backend.Close)
-	backendURL, _ := url.Parse(backend.URL)
 	gateway := newPathTargetRegressionGateway(t)
+	backendURL, _ := url.Parse(gateway.publicURL(t, backend.URL))
 	for _, route := range []string{
 		"/_proxy/v1/_redirect/http/" + backendURL.Host + "/media",
 		"/http://frontend.invalid/emby/_proxy/v1/_redirect/http/" + backendURL.Host + "/media",
@@ -149,8 +151,8 @@ func TestPathTargetEncodedCredentiallessCompatibilityRoutes(t *testing.T) {
 		_, _ = io.WriteString(w, "cdef")
 	}))
 	t.Cleanup(backend.Close)
-	upstream, _ := url.Parse(backend.URL)
 	gateway := newPathTargetRegressionGateway(t)
+	upstream, _ := url.Parse(gateway.publicURL(t, backend.URL))
 	compatibility := "http://frontend.invalid/emby/_proxy/v1/_redirect/http/" + upstream.Host + "/media/video%20name%2Fpart.mkv"
 	encoded := url.QueryEscape(compatibility)
 	for _, test := range []struct {
@@ -256,8 +258,8 @@ func TestPathTargetSameAuthorityRedirectKeepsCredentials(t *testing.T) {
 		_, _ = io.WriteString(w, "ok")
 	}))
 	t.Cleanup(origin.Close)
-	upstream, _ := url.Parse(origin.URL)
 	gateway := newPathTargetRegressionGateway(t)
+	upstream, _ := url.Parse(gateway.publicURL(t, origin.URL))
 	request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, gateway.URL+"/http://"+upstream.Host+"/first", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -274,6 +276,7 @@ func TestPathTargetSameAuthorityRedirectKeepsCredentials(t *testing.T) {
 }
 
 func TestPathTargetCrossAuthority307PreservesRequestBody(t *testing.T) {
+	gateway := newPathTargetRegressionGateway(t)
 	observed := make(chan *http.Request, 1)
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		payload, err := io.ReadAll(r.Body)
@@ -284,14 +287,14 @@ func TestPathTargetCrossAuthority307PreservesRequestBody(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	t.Cleanup(backend.Close)
+	backendTarget := gateway.publicURL(t, backend.URL)
 	frontend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
-		w.Header().Set("Location", backend.URL+"/play?api_key=backend-token")
+		w.Header().Set("Location", backendTarget+"/play?api_key=backend-token")
 		w.WriteHeader(http.StatusTemporaryRedirect)
 	}))
 	t.Cleanup(frontend.Close)
-	upstream, _ := url.Parse(frontend.URL)
-	gateway := newPathTargetRegressionGateway(t)
+	upstream, _ := url.Parse(gateway.publicURL(t, frontend.URL))
 	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost,
 		gateway.URL+"/_proxy/v1/http/"+upstream.Host+"/play", strings.NewReader(`{"play":true}`))
 	if err != nil {

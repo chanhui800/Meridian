@@ -20,18 +20,20 @@ import (
 const pathTargetNodeTestVersion = "v1.11.10-pre.20261123.3"
 
 type pathTargetNodeFixture struct {
-	app      *App
-	node     ControlNode
-	token    string
-	now      time.Time
-	generic  Site
-	fixed    Site
-	upstream *httptest.Server
+	app            *App
+	node           ControlNode
+	token          string
+	now            time.Time
+	generic        Site
+	fixed          Site
+	upstream       *httptest.Server
+	upstreamTarget string
 }
 
 func newPathTargetNodeFixture(t *testing.T, version string) *pathTargetNodeFixture {
 	t.Helper()
 	fixture := &pathTargetNodeFixture{app: newTestApp(t), now: time.Now()}
+	pathTargetTestConfigureApp(t, fixture.app)
 	fixture.app.dynamicRouteKey = bytes.Repeat([]byte{0x71}, 32)
 	fixture.upstream = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/fixed-ping" {
@@ -49,6 +51,7 @@ func newPathTargetNodeFixture(t *testing.T, version string) *pathTargetNodeFixtu
 		_, _ = io.WriteString(w, "abcd")
 	}))
 	t.Cleanup(fixture.upstream.Close)
+	fixture.upstreamTarget = pathTargetTestPublicURL(t, fixture.app, fixture.upstream.URL)
 	node, enrollment, err := fixture.app.db.CreateControlNode(NodeCreateInput{
 		Name: "path-target-node", Address: "203.0.113.50", Port: 19090, Priority: 20,
 	}, fixture.now)
@@ -279,10 +282,11 @@ func TestPathTargetNodeScheduledFixedSiteRequiresAppliedAgentUpgradeBeforeModeCh
 	if len(newConfig.Routes) != 1 || newConfig.Routes[0].SiteID != fixture.fixed.ID || !siteUsesPathTarget(newConfig.Routes[0].Site) || newConfig.Routes[0].TargetURL != "" || newConfig.ConfigHash == oldConfig.ConfigHash {
 		t.Fatal("upgraded Agent did not receive the replacement generic route")
 	}
+	pathTargetTestConfigureEdgeRuntime(runtime)
 	if err := runtime.apply(newConfig); err != nil {
 		t.Fatalf("apply replacement generic config: %v", err)
 	}
-	request := httptest.NewRequest(http.MethodGet, "http://"+fixture.fixed.PublicHost+"/"+fixture.upstream.URL+"/media/movie.mkv?marker=source", nil)
+	request := httptest.NewRequest(http.MethodGet, "http://"+fixture.fixed.PublicHost+"/"+fixture.upstreamTarget+"/media/movie.mkv?marker=source", nil)
 	request.Header.Set("Range", "bytes=0-3")
 	response := httptest.NewRecorder()
 	runtime.ServeHTTP(response, request)
@@ -339,6 +343,7 @@ func TestPathTargetNodeControllerConfigAndAgentRangeEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	runtime := &edgeAgentRuntime{stateDir: t.TempDir()}
+	pathTargetTestConfigureEdgeRuntime(runtime)
 	if err := runtime.events.initWithRawKey(runtime.stateDir, bytes.Repeat([]byte{0x72}, 32), nil); err != nil {
 		t.Fatal(err)
 	}
@@ -351,8 +356,8 @@ func TestPathTargetNodeControllerConfigAndAgentRangeEndToEnd(t *testing.T) {
 	gateway := httptest.NewServer(bundle.handler)
 	t.Cleanup(gateway.Close)
 	for _, route := range []string{
-		"/" + fixture.upstream.URL + "/media/movie.mkv?marker=source",
-		pathTargetRoutePrefix + "http/" + strings.TrimPrefix(fixture.upstream.URL, "http://") + "/media/movie.mkv?marker=source",
+		"/" + fixture.upstreamTarget + "/media/movie.mkv?marker=source",
+		pathTargetRoutePrefix + "http/" + strings.TrimPrefix(fixture.upstreamTarget, "http://") + "/media/movie.mkv?marker=source",
 	} {
 		request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, gateway.URL+route, nil)
 		if err != nil {
@@ -391,7 +396,7 @@ func TestPathTargetNodeControllerConfigAndAgentRangeEndToEnd(t *testing.T) {
 			if event.SiteID != fixture.generic.ID || event.SkipRequestLog {
 				continue
 			}
-			if event.StatusCode != http.StatusPartialContent || event.Path != "/media/movie.mkv" || event.Query != "" || event.BackendAddress != fixture.upstream.URL {
+			if event.StatusCode != http.StatusPartialContent || event.Path != "/media/movie.mkv" || event.Query != "" || event.BackendAddress != fixture.upstreamTarget {
 				t.Fatal("Agent generic log did not identify its central site, path and actual upstream")
 			}
 			genericLogs++
@@ -423,6 +428,8 @@ func TestPathTargetNodePlaybackHistoryEventsSeparateSourcesEndToEnd(t *testing.T
 		return server
 	}
 	originA, originB := newOrigin(), newOrigin()
+	originATarget := pathTargetTestAliasURL(t, originA.URL)
+	originBTarget := pathTargetTestAliasURL(t, originB.URL)
 	config := fixture.httpConfig(t, pathTargetNodeTestVersion)
 	var genericRoute *AgentSiteRoute
 	for index := range config.Routes {
@@ -434,6 +441,7 @@ func TestPathTargetNodePlaybackHistoryEventsSeparateSourcesEndToEnd(t *testing.T
 		t.Fatal("controller config lost the generic route's watch-history setting")
 	}
 	runtime := &edgeAgentRuntime{stateDir: t.TempDir()}
+	pathTargetTestConfigureEdgeRuntime(runtime)
 	if err := runtime.events.initWithRawKey(runtime.stateDir, bytes.Repeat([]byte{0x74}, 32), nil); err != nil {
 		t.Fatal(err)
 	}
@@ -455,7 +463,11 @@ func TestPathTargetNodePlaybackHistoryEventsSeparateSourcesEndToEnd(t *testing.T
 		if err != nil {
 			t.Fatal(err)
 		}
-		request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, gateway.URL+"/"+origin.URL+"/emby/Sessions/Playing/Progress", bytes.NewReader(body))
+		originTarget := originATarget
+		if origin == originB {
+			originTarget = originBTarget
+		}
+		request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, gateway.URL+"/"+originTarget+"/emby/Sessions/Playing/Progress", bytes.NewReader(body))
 		if err != nil {
 			t.Fatal(err)
 		}

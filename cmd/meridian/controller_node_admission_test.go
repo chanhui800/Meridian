@@ -19,11 +19,12 @@ import (
 
 type controllerNodeAdmissionFixture struct {
 	*schedulerDNSFixture
-	upstream  *httptest.Server
-	hits      atomic.Int64
-	transport http.RoundTripper
-	client    *http.Client
-	router    http.Handler
+	upstream       *httptest.Server
+	upstreamTarget string
+	hits           atomic.Int64
+	transport      http.RoundTripper
+	client         *http.Client
+	router         http.Handler
 }
 
 func newControllerNodeAdmissionFixture(t *testing.T, generic bool, ingress string, handler http.Handler) *controllerNodeAdmissionFixture {
@@ -31,6 +32,9 @@ func newControllerNodeAdmissionFixture(t *testing.T, generic bool, ingress strin
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	t.Cleanup(transport.CloseIdleConnections)
 	f := newSchedulerDNSFixture(t, false)
+	if generic {
+		pathTargetTestConfigureApp(t, f.app)
+	}
 	fixture := &controllerNodeAdmissionFixture{schedulerDNSFixture: f, transport: transport, client: &http.Client{Transport: transport, Timeout: 5 * time.Second}}
 	fixture.upstream = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fixture.hits.Add(1)
@@ -45,6 +49,10 @@ func newControllerNodeAdmissionFixture(t *testing.T, generic bool, ingress strin
 		_, _ = io.WriteString(w, "controller-upstream")
 	}))
 	t.Cleanup(fixture.upstream.Close)
+	fixture.upstreamTarget = fixture.upstream.URL
+	if generic {
+		fixture.upstreamTarget = pathTargetTestPublicURL(t, f.app, fixture.upstream.URL)
+	}
 	f.site.TargetURL = fixture.upstream.URL
 	f.site.IngressMode = ingress
 	f.site.ListenPort = freePort(t)
@@ -98,7 +106,7 @@ func (f *controllerNodeAdmissionFixture) start(t *testing.T) {
 
 func (f *controllerNodeAdmissionFixture) sourcePath(path string) string {
 	if siteUsesPathTarget(f.site) {
-		return "/" + f.upstream.URL + path
+		return "/" + f.upstreamTarget + path
 	}
 	return path
 }
@@ -583,6 +591,9 @@ func TestControllerNodeAdmissionDoesNotAffectPanelOtherSitesOrAgentRuntime(t *te
 				t.Fatalf("site ownership affected another site: %d", response.Code)
 			}
 			runtime := &edgeAgentRuntime{stateDir: t.TempDir()}
+			if generic {
+				pathTargetTestConfigureEdgeRuntime(runtime)
+			}
 			config := AgentRuntimeConfig{SchemaVersion: agentConfigSchemaVersion, NodeGUID: f.node.GUID, HTTPSPort: 19090, DynamicKey: testEdgeRuntimeKey(t), Routes: []AgentSiteRoute{{SiteID: f.site.ID, Host: f.host, TargetURL: f.site.TargetURL, Site: f.site, FailoverTargets: "[]", StreamHostsRaw: "[]"}}}
 			http.DefaultTransport = f.transport
 			bundle, err := buildEdgeProxy(config, runtime)

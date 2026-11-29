@@ -12,6 +12,7 @@ import (
 
 func TestPathTargetHistorySettingSurvivesAPICreateEditAndRuntime(t *testing.T) {
 	app := newTestApp(t)
+	pathTargetTestConfigureApp(t, app)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		if request.URL.Path != "/emby/Sessions/Playing/Progress" || request.Method != http.MethodPost {
 			http.NotFound(w, request)
@@ -21,6 +22,7 @@ func TestPathTargetHistorySettingSurvivesAPICreateEditAndRuntime(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	t.Cleanup(upstream.Close)
+	upstreamTarget := pathTargetTestPublicURL(t, app, upstream.URL)
 
 	create := httptest.NewRecorder()
 	app.handleSites(create, httptest.NewRequest(http.MethodPost, "/api/sites", bytes.NewBufferString(`{
@@ -65,7 +67,7 @@ func TestPathTargetHistorySettingSurvivesAPICreateEditAndRuntime(t *testing.T) {
 			"ItemId": "generic-item", "PlaySessionId": session, "PositionTicks": 100, "RunTimeTicks": 1000,
 			"Item": map[string]any{"Id": "generic-item", "Name": "Generic Movie", "Type": "Movie"},
 		})
-		request := httptest.NewRequest(http.MethodPost, "http://"+site.PublicHost+"/"+upstream.URL+"/emby/Sessions/Playing/Progress", bytes.NewReader(payload))
+		request := httptest.NewRequest(http.MethodPost, "http://"+site.PublicHost+"/"+upstreamTarget+"/emby/Sessions/Playing/Progress", bytes.NewReader(payload))
 		request.Header.Set("Content-Type", "application/json")
 		recorder := httptest.NewRecorder()
 		handler.ServeHTTP(recorder, request)

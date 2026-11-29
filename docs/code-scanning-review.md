@@ -68,3 +68,7 @@
 - **#16 临时身份摘要：** `main_test.go` 没有修改账号保号摘要逻辑。保号身份仍只用于有容量与过期限制的内存计数；管理员密码仍由 bcrypt 校验。测试变化仅验证 WebSocket 报告中的 Controller 观察来源地址能够被识别。
 
 上述边界由对应的诊断、capability、healthcheck、账号保号、Agent 身份、代理来源、地址族及 WebSocket 测试覆盖。发布前 race 回归通过：诊断与 SSRF、防 XSS capability、loopback TLS healthcheck、保号、NAT 观察地址 admission/来源验证、Agent report fencing、WebSocket 与 Agent family probe。CodeQL 告警仍按原始指纹逐条记录；本次只刷新与这些实现、测试和本文直接相关的 `sha256-lf` 值，不关闭告警或扩大规则例外。
+
+## 2026-11-29 通用反代目标范围收紧
+
+通用反代不再允许匿名请求访问本机、私网或链路本地目标。回源地址和每次 DNS 解析均通过公网可路由策略校验；A/AAAA 结果含有不可路由地址时整次请求拒绝，并将实际连接固定到该次已验证的数字 IP。环境 HTTP(S) 代理不参与通用回源；媒体重定向、PlaybackInfo 与 HLS/DASH 改写后的后续请求，以及单独拨号的 WebSocket 隧道，都经过同一目标检查。通用入口可由访客调用，因此只应使用公开可访问的回源服务；确需访问内部服务时，使用面板中明确配置的固定回源。以上限制及绕过回归应与实现一同审查，不以解析阶段的单一主机名检查替代拨号时验证。

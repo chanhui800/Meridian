@@ -13,7 +13,7 @@ import (
 func TestPathTargetRelativePlaybackPreservesRequiredHeadersAndMount(t *testing.T) {
 	for _, test := range []struct {
 		name, mount, field, reference, expectedPath string
-		withSubtitle                               bool
+		withSubtitle                                bool
 	}{
 		{"root stream", "/emby", "DirectStreamUrl", "/videos/item/stream", "/videos/item/stream", false},
 		{"Emos mount", "/emby", "DirectStreamUrl", "/emya/video", "/emby/emya/video", false},
@@ -52,7 +52,8 @@ func TestPathTargetRelativePlaybackPreservesRequiredHeadersAndMount(t *testing.T
 				_, _ = io.WriteString(w, "cdef")
 			}))
 			t.Cleanup(upstream.Close)
-			upstreamURL, _ := url.Parse(upstream.URL)
+			upstreamTarget := gateway.publicURL(t, upstream.URL)
+			upstreamURL, _ := url.Parse(upstreamTarget)
 			response, err := gateway.Client().Get(gateway.URL + "/_proxy/v1/http/" + upstreamURL.Host + test.mount + "/Items/item/PlaybackInfo")
 			if err != nil {
 				t.Fatal(err)
@@ -82,7 +83,7 @@ func TestPathTargetRelativePlaybackPreservesRequiredHeadersAndMount(t *testing.T
 				}
 			}
 			// Clients can append the rewritten route to their configured API base.
-			for _, clientRoute := range []string{route, "/" + upstream.URL + test.mount + route} {
+			for _, clientRoute := range []string{route, "/" + upstreamTarget + test.mount + route} {
 				request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, gateway.URL+clientRoute, nil)
 				if err != nil {
 					t.Fatal(err)

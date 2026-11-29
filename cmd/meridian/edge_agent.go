@@ -315,10 +315,11 @@ type edgeAgentRuntime struct {
 	// trafficHosts keeps the Controller host alongside the process-stable
 	// counter. A route can disappear from the current bundle while an admitted
 	// stream is still draining; its counter must remain reportable.
-	trafficHosts map[int64]string
-	resolver     dynamicIPResolver
-	transport    dynamicTransportFactory
-	listen       func(string, string) (net.Listener, error)
+	trafficHosts     map[int64]string
+	resolver         dynamicIPResolver
+	transport        dynamicTransportFactory
+	pathTargetDialer dynamicDialContextFunc
+	listen           func(string, string) (net.Listener, error)
 }
 
 // beginBundleDrain rejects new work on an old generation but gives streams
@@ -1407,6 +1408,7 @@ func buildEdgeProxy(config AgentRuntimeConfig, runtime *edgeAgentRuntime) (*edge
 	if runtime.resolver != nil {
 		manager.dynamicRuntime.resolver = runtime.resolver
 	}
+	manager.pathTargetDialer = runtime.pathTargetDialer
 	manager.dynamicTransportFactory = runtime.transport
 	manager.SetHostOnlyIngressSafe(true)
 	cache := newAssetCache(filepath.Join(runtime.stateDir, "asset-cache"))

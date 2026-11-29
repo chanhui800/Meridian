@@ -17,6 +17,8 @@ type pathTargetPlaybackFixture struct {
 	gateway            *httptest.Server
 	frontend           *httptest.Server
 	backend            *httptest.Server
+	frontendTargetURL  string
+	backendTargetURL   string
 	frontendMediaCalls atomic.Int64
 	backendMediaCalls  atomic.Int64
 }
@@ -37,6 +39,7 @@ func newPathTargetPlaybackFixture(t *testing.T) *pathTargetPlaybackFixture {
 		_, _ = io.WriteString(w, "abcd")
 	}))
 	t.Cleanup(fixture.backend.Close)
+	fixture.backendTargetURL = pathTargetTestPublicURL(t, fixture.app, fixture.backend.URL)
 	fixture.frontend = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/emby/Items/3520299/PlaybackInfo":
@@ -44,7 +47,7 @@ func newPathTargetPlaybackFixture(t *testing.T) *pathTargetPlaybackFixture {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"MediaSources": []map[string]any{{
 					"Id": "test-media-source", "Protocol": "Http",
-					"DirectStreamUrl": fixture.frontend.URL + "/videos/3520299/original.mkv",
+					"DirectStreamUrl": fixture.frontendTargetURL + "/videos/3520299/original.mkv",
 				}},
 			})
 		case "/emby/Items/emos/PlaybackInfo":
@@ -57,17 +60,18 @@ func newPathTargetPlaybackFixture(t *testing.T) *pathTargetPlaybackFixture {
 				http.Error(w, "missing playback query", http.StatusBadRequest)
 				return
 			}
-			w.Header().Set("Location", fixture.backend.URL+"/media/movie.mkv")
+			w.Header().Set("Location", fixture.backendTargetURL+"/media/movie.mkv")
 			w.WriteHeader(http.StatusPermanentRedirect)
 		case "/videos/3520299/original.mkv":
 			fixture.frontendMediaCalls.Add(1)
-			w.Header().Set("Location", fixture.backend.URL+"/media/movie.mkv")
+			w.Header().Set("Location", fixture.backendTargetURL+"/media/movie.mkv")
 			w.WriteHeader(http.StatusFound)
 		default:
 			http.NotFound(w, r)
 		}
 	}))
 	t.Cleanup(fixture.frontend.Close)
+	fixture.frontendTargetURL = pathTargetTestPublicURL(t, fixture.app, fixture.frontend.URL)
 	created, err := fixture.app.db.CreateSiteRecord(Site{
 		Name: "generic playback integration", ListenPort: 8100,
 		PublicHost: "generic-playback.example.test", IngressMode: ingressModeHost,
@@ -95,7 +99,7 @@ func newPathTargetPlaybackFixture(t *testing.T) *pathTargetPlaybackFixture {
 func TestPathTargetPlaybackIntegrationPreservesEmosBasePrefixAndFollowsBackend(t *testing.T) {
 	fixture := newPathTargetPlaybackFixture(t)
 	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost,
-		fixture.gateway.URL+"/"+fixture.frontend.URL+"/emby/Items/emos/PlaybackInfo", strings.NewReader(`{}`))
+		fixture.gateway.URL+"/"+fixture.frontendTargetURL+"/emby/Items/emos/PlaybackInfo", strings.NewReader(`{}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +127,7 @@ func TestPathTargetPlaybackIntegrationPreservesEmosBasePrefixAndFollowsBackend(t
 		t.Fatalf("Emos DirectStreamUrl=%q, want canonical /emby/emya/video route", mediaRoute)
 	}
 	// CapyPlayer appends the canonical URL after the configured Emby API base.
-	nestedMediaPath := "/" + fixture.frontend.URL + "/emby" + mediaRoute
+	nestedMediaPath := "/" + fixture.frontendTargetURL + "/emby" + mediaRoute
 	status, body, contentRange := fixture.requestMedia(t, nestedMediaPath)
 	if status != http.StatusPartialContent || body != "abcd" || contentRange != "bytes 0-3/8" {
 		t.Fatalf("Emos media status/body/range=%d/%q/%q, want 206/abcd/bytes 0-3/8", status, body, contentRange)
@@ -134,8 +138,8 @@ func TestPathTargetPlaybackIntegrationPreservesEmosBasePrefixAndFollowsBackend(t
 	logs := fixture.requestLogs(t, 3)
 	var frontendRedirect, backendRange bool
 	for _, entry := range logs {
-		frontendRedirect = frontendRedirect || entry.Path == "/emby/emya/video" && entry.StatusCode == http.StatusPermanentRedirect && entry.BackendAddress == fixture.frontend.URL
-		backendRange = backendRange || entry.Path == "/media/movie.mkv" && entry.StatusCode == http.StatusPartialContent && entry.BackendAddress == fixture.backend.URL
+		frontendRedirect = frontendRedirect || entry.Path == "/emby/emya/video" && entry.StatusCode == http.StatusPermanentRedirect && entry.BackendAddress == fixture.frontendTargetURL
+		backendRange = backendRange || entry.Path == "/media/movie.mkv" && entry.StatusCode == http.StatusPartialContent && entry.BackendAddress == fixture.backendTargetURL
 	}
 	if !frontendRedirect || !backendRange {
 		t.Fatalf("Emos base-path redirect/range logs frontend308/backend206=%t/%t", frontendRedirect, backendRange)
@@ -145,7 +149,7 @@ func TestPathTargetPlaybackIntegrationPreservesEmosBasePrefixAndFollowsBackend(t
 func (fixture *pathTargetPlaybackFixture) playbackRoute(t *testing.T) string {
 	t.Helper()
 	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost,
-		fixture.gateway.URL+"/"+fixture.frontend.URL+"/emby/Items/3520299/PlaybackInfo", strings.NewReader(`{}`))
+		fixture.gateway.URL+"/"+fixture.frontendTargetURL+"/emby/Items/3520299/PlaybackInfo", strings.NewReader(`{}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,8 +233,8 @@ func TestPathTargetPlaybackIntegrationCanonicalRouteFollows302AndLogsBackend(t *
 	logs := fixture.requestLogs(t, 3)
 	var frontendRedirect, backendRange bool
 	for _, entry := range logs {
-		frontendRedirect = frontendRedirect || entry.Path == "/videos/3520299/original.mkv" && entry.StatusCode == http.StatusFound && entry.BackendAddress == fixture.frontend.URL
-		backendRange = backendRange || entry.Path == "/media/movie.mkv" && entry.StatusCode == http.StatusPartialContent && entry.BackendAddress == fixture.backend.URL
+		frontendRedirect = frontendRedirect || entry.Path == "/videos/3520299/original.mkv" && entry.StatusCode == http.StatusFound && entry.BackendAddress == fixture.frontendTargetURL
+		backendRange = backendRange || entry.Path == "/media/movie.mkv" && entry.StatusCode == http.StatusPartialContent && entry.BackendAddress == fixture.backendTargetURL
 	}
 	if !frontendRedirect || !backendRange {
 		t.Fatalf("generic redirect/range backend attribution frontend302/backend206=%t/%t", frontendRedirect, backendRange)
@@ -242,13 +246,13 @@ func TestPathTargetPlaybackIntegrationHillsNestedBaseRouteReachesMediaBackend(t 
 	mediaRoute := fixture.playbackRoute(t)
 	// Hills appends the root-relative canonical route after its configured
 	// direct-URL base plus /emby instead of resolving it at the gateway root.
-	nestedMediaPath := "/" + fixture.frontend.URL + "/emby" + mediaRoute
+	nestedMediaPath := "/" + fixture.frontendTargetURL + "/emby" + mediaRoute
 	status, body, contentRange := fixture.requestMedia(t, nestedMediaPath)
 	logs := fixture.requestLogs(t, 2)
 	var frontendRedirect, backendRange bool
 	for _, entry := range logs {
-		frontendRedirect = frontendRedirect || entry.Path == "/videos/3520299/original.mkv" && entry.StatusCode == http.StatusFound && entry.BackendAddress == fixture.frontend.URL && entry.RedirectCount != nil && *entry.RedirectCount == 0
-		backendRange = backendRange || entry.Path == "/media/movie.mkv" && entry.StatusCode == http.StatusPartialContent && entry.BackendAddress == fixture.backend.URL
+		frontendRedirect = frontendRedirect || entry.Path == "/videos/3520299/original.mkv" && entry.StatusCode == http.StatusFound && entry.BackendAddress == fixture.frontendTargetURL && entry.RedirectCount != nil && *entry.RedirectCount == 0
+		backendRange = backendRange || entry.Path == "/media/movie.mkv" && entry.StatusCode == http.StatusPartialContent && entry.BackendAddress == fixture.backendTargetURL
 	}
 	if !frontendRedirect {
 		t.Errorf("nested-base request was not logged at the frontend with a 302 and redirect_count=0; frontend calls=%d", fixture.frontendMediaCalls.Load())
@@ -264,7 +268,7 @@ func TestPathTargetPlaybackIntegrationHillsNestedBaseRouteReachesMediaBackend(t 
 func TestPathTargetPlaybackIntegrationCanonicalRouteBeforeNestedBasePath(t *testing.T) {
 	fixture := newPathTargetPlaybackFixture(t)
 	mediaRoute := fixture.playbackRoute(t)
-	frontendAuthority := strings.TrimPrefix(fixture.frontend.URL, "http://")
+	frontendAuthority := strings.TrimPrefix(fixture.frontendTargetURL, "http://")
 	nestedCanonicalPath := pathTargetRoutePrefix + "http/" + frontendAuthority + "/emby" + mediaRoute
 	status, body, contentRange := fixture.requestMedia(t, nestedCanonicalPath)
 	if status != http.StatusPartialContent || body != "abcd" || contentRange != "bytes 0-3/8" {
@@ -276,8 +280,8 @@ func TestPathTargetPlaybackIntegrationCanonicalRouteBeforeNestedBasePath(t *test
 	logs := fixture.requestLogs(t, 3)
 	var frontendRedirect, backendRange bool
 	for _, entry := range logs {
-		frontendRedirect = frontendRedirect || entry.Path == "/videos/3520299/original.mkv" && entry.StatusCode == http.StatusFound && entry.BackendAddress == fixture.frontend.URL
-		backendRange = backendRange || entry.Path == "/media/movie.mkv" && entry.StatusCode == http.StatusPartialContent && entry.BackendAddress == fixture.backend.URL
+		frontendRedirect = frontendRedirect || entry.Path == "/videos/3520299/original.mkv" && entry.StatusCode == http.StatusFound && entry.BackendAddress == fixture.frontendTargetURL
+		backendRange = backendRange || entry.Path == "/media/movie.mkv" && entry.StatusCode == http.StatusPartialContent && entry.BackendAddress == fixture.backendTargetURL
 	}
 	if !frontendRedirect || !backendRange {
 		t.Fatalf("nested canonical redirect/range backend attribution frontend302/backend206=%t/%t", frontendRedirect, backendRange)

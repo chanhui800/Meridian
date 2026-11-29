@@ -13,27 +13,28 @@ import (
 )
 
 func TestPathTargetMountedPlaybackInfoRewritesMediaBackend(t *testing.T) {
+	gateway := newPathTargetRegressionGateway(t)
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "video/mp4")
 		_, _ = io.WriteString(w, "synthetic-video")
 	}))
 	t.Cleanup(backend.Close)
-	backendURL, err := url.Parse(backend.URL)
+	backendTarget := gateway.publicURL(t, backend.URL)
+	backendURL, err := url.Parse(backendTarget)
 	if err != nil {
 		t.Fatal(err)
 	}
 	frontend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprintf(w, `{"MediaSources":[{"Protocol":"Http","DirectStreamUrl":"%s/media/file.mp4?token=synthetic"}]}`, backend.URL)
+		_, _ = fmt.Fprintf(w, `{"MediaSources":[{"Protocol":"Http","DirectStreamUrl":"%s/media/file.mp4?token=synthetic"}]}`, backendTarget)
 	}))
 	t.Cleanup(frontend.Close)
-	frontendURL, err := url.Parse(frontend.URL)
+	frontendURL, err := url.Parse(gateway.publicURL(t, frontend.URL))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, mount := range []string{"/emby", "/jellyfin", "/alpha/emby"} {
 		t.Run(mount, func(t *testing.T) {
-			gateway := newPathTargetRegressionGateway(t)
 			request, err := http.NewRequestWithContext(t.Context(), http.MethodGet,
 				gateway.URL+pathTargetRoutePrefix+"http/"+frontendURL.Host+mount+"/Items/1/PlaybackInfo", nil)
 			if err != nil {
@@ -60,6 +61,7 @@ func TestPathTargetMountedPlaybackInfoRewritesMediaBackend(t *testing.T) {
 }
 
 func TestPathTargetCrossAuthorityPlaybackInfoRouteDropsClientCredentials(t *testing.T) {
+	gateway := newPathTargetRegressionGateway(t)
 	observed := make(chan *http.Request, 1)
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		observed <- r.Clone(context.Background())
@@ -67,17 +69,17 @@ func TestPathTargetCrossAuthorityPlaybackInfoRouteDropsClientCredentials(t *test
 		_, _ = io.WriteString(w, "synthetic-video")
 	}))
 	t.Cleanup(backend.Close)
+	backendTarget := gateway.publicURL(t, backend.URL)
 	frontend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assertPathTargetRegressionCredentials(t, r.Header, true)
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprintf(w, `{"MediaSources":[{"Protocol":"Http","DirectStreamUrl":"%s/media/file.mp4?token=synthetic"}]}`, backend.URL)
+		_, _ = fmt.Fprintf(w, `{"MediaSources":[{"Protocol":"Http","DirectStreamUrl":"%s/media/file.mp4?token=synthetic"}]}`, backendTarget)
 	}))
 	t.Cleanup(frontend.Close)
-	frontendURL, err := url.Parse(frontend.URL)
+	frontendURL, err := url.Parse(gateway.publicURL(t, frontend.URL))
 	if err != nil {
 		t.Fatal(err)
 	}
-	gateway := newPathTargetRegressionGateway(t)
 	request, err := http.NewRequestWithContext(t.Context(), http.MethodGet,
 		gateway.URL+pathTargetRoutePrefix+"http/"+frontendURL.Host+"/emby/Items/1/PlaybackInfo", nil)
 	if err != nil {
@@ -128,8 +130,8 @@ func TestPathTargetMountedClassifierLeavesOtherMethodsAndPaths(t *testing.T) {
 		_, _ = io.WriteString(w, `{"MediaSources":[{"Protocol":"Http","DirectStreamUrl":"http://media.invalid/movie.mp4"}]}`)
 	}))
 	t.Cleanup(origin.Close)
-	upstream, _ := url.Parse(origin.URL)
 	gateway := newPathTargetRegressionGateway(t)
+	upstream, _ := url.Parse(gateway.publicURL(t, origin.URL))
 	for _, test := range []struct{ method, path string }{
 		{http.MethodGet, "/alpha/Items/1/PlaybackInfo/extra"},
 		{http.MethodGet, "/alpha/Items//PlaybackInfo"},
