@@ -9,7 +9,7 @@
 
 Meridian 是面向 Emby 和 Jellyfin 的多站点反向代理与节点调度面板，同时支持在请求路径中指定目标的通用 HTTP(S) 反代。它把站点入口、备用线路、播放地址改写、流量统计、请求日志、观看历史、TLS 和可选的边缘 Agent 放在一个控制面板里。
 
-当前正式版为 [v1.11.13](https://github.com/chanhui800/Meridian/releases/tag/v1.11.13)，安装文件和 `SHA256SUMS` 可从 Release 获取，变化见 [v1.11.13 发布说明](docs/releases/v1.11.13.md)。节点调度按站点启用，未启用的站点继续使用原面板入口。
+当前正式版为 [v1.11.15](https://github.com/chanhui800/Meridian/releases/tag/v1.11.15)，安装文件和 `SHA256SUMS` 可从 Release 获取，变化见 [v1.11.15 发布说明](docs/releases/v1.11.15.md)。节点调度按站点启用，未启用的站点继续使用原面板入口。
 
 ## 仓库结构
 
