@@ -572,12 +572,16 @@ func (d *DB) CreateControlNode(input NodeCreateInput, now time.Time) (ControlNod
 	}
 	nowMS := now.UnixMilli()
 	cycleStart := nodeCycleStart(now, input.ResetDay, d.currentSystemSettings().ScheduleTimezone)
+	addressV6Source := ""
+	if input.AddressV6 != "" {
+		addressV6Source = nodeAddressSourceManual
+	}
 	// address_source is left to its column default here: a row created from the
 	// panel always carries an operator-entered address.
 	result, err := d.db.Exec(`INSERT INTO control_nodes
-		(guid,name,address,address_v4,address_v6,dns_publish,entry_mode,http_port,https_port,priority,traffic_quota,billing_mode,reset_day,cycle_started_at_ms,
+		(guid,name,address,address_v4,address_v6,address_v6_source,dns_publish,entry_mode,http_port,https_port,priority,traffic_quota,billing_mode,reset_day,cycle_started_at_ms,
 		 enrollment_token_hash,enrollment_expires_at_ms,probe_secret_ciphertext,created_at_ms,updated_at_ms)
-		VALUES(?,?,?,?,?,?,'direct',0,?,?,?,?,?,?,?,?,?,?,?)`, guid, input.Name, input.Address, input.AddressV4, input.AddressV6, input.DNSPublish, input.Port, input.Priority, input.TrafficQuota,
+		VALUES(?,?,?,?,?,?,?,'direct',0,?,?,?,?,?,?,?,?,?,?,?)`, guid, input.Name, input.Address, input.AddressV4, input.AddressV6, addressV6Source, input.DNSPublish, input.Port, input.Priority, input.TrafficQuota,
 		input.BillingMode, input.ResetDay, cycleStart, hashNodeToken(enrollmentToken), now.Add(nodeEnrollmentLifetime).UnixMilli(), probeSecretCiphertext, nowMS, nowMS)
 	if err != nil {
 		if isSQLiteUniqueConstraintError(err) {
@@ -1399,13 +1403,49 @@ func (d *DB) AuthorizeEnrollmentToken(token string, now time.Time) error {
 
 // Address provenance values stored in control_nodes.address_source.
 const (
-	nodeAddressSourceManual     = "manual"
-	nodeAddressSourceEnrollment = "enrollment"
-	nodeAddressSourceReport     = "report"
+	nodeAddressSourceManual       = "manual"
+	nodeAddressSourceEnrollment   = "enrollment"
+	nodeAddressSourceReport       = "report"
+	agentIPv6CapabilityMinVersion = "v1.11.15"
 )
 
 func nodeAddressSourceIsAutomatic(value string) bool {
 	return value == nodeAddressSourceEnrollment || value == nodeAddressSourceReport
+}
+
+func agentSupportsIPv6CapabilityInventory(version string) bool {
+	major, minor, patch, ok := parseAgentVersion(version)
+	if !ok {
+		return false
+	}
+	requiredMajor, requiredMinor, requiredPatch, requiredOK := parseAgentVersion(agentIPv6CapabilityMinVersion)
+	if !requiredOK {
+		return false
+	}
+	if major != requiredMajor {
+		return major > requiredMajor
+	}
+	if minor != requiredMinor {
+		return minor > requiredMinor
+	}
+	return patch >= requiredPatch
+}
+
+func nodeReportsNoIPv6(version string, interfaces []NodeNetworkInterface, addresses []NodeNetAddress) bool {
+	if !agentSupportsIPv6CapabilityInventory(version) || len(interfaces) == 0 || len(interfaces) >= 64 {
+		return false
+	}
+	for _, iface := range interfaces {
+		if iface.IPv6 {
+			return false
+		}
+	}
+	for _, address := range normalizeReportedNodeNetAddresses(addresses) {
+		if address.Family == "v6" {
+			return false
+		}
+	}
+	return true
 }
 
 // nodeLegacyAddressProtectsFamily identifies an older manually entered
@@ -2120,12 +2160,12 @@ func (d *DB) recordNodeReportCommit(agentToken string, report NodeReport, now ti
 	var id, lastSequence, lastRX, lastTX int64
 	var previousApplyFailures int64
 	var cacheClearGeneration int64
-	var lastBootID, lastSessionID, activeSessionID, desiredConfigHash, previousApplyError, previousAgentVersion, agentLeaseID, previousInterfacesJSON string
+	var lastBootID, lastSessionID, activeSessionID, desiredConfigHash, previousApplyError, previousAgentVersion, agentLeaseID, previousInterfacesJSON, previousAddressesJSON string
 	var legacyAddress, addressSource, nodeDNSPublish, nodeAddressV4, nodeAddressV6, nodeAddressV6Source string
 	var activeSessionEpoch int64
 	var configDirty, configRevision, desiredConfigRevision, appliedConfigRevision int64
-	err = tx.QueryRow(`SELECT id,last_sequence,last_raw_rx_bytes,last_raw_tx_bytes,last_boot_id,last_report_session_id,active_agent_session_id,agent_session_epoch,agent_lease_id,cache_clear_generation,desired_config_hash,config_dirty,agent_apply_error,agent_apply_failures,config_revision,desired_config_revision,applied_config_revision,agent_version,address,address_source,reported_interfaces,dns_publish,address_v4,address_v6,address_v6_source FROM control_nodes WHERE agent_token_hash=?`, hashNodeToken(agentToken)).Scan(
-		&id, &lastSequence, &lastRX, &lastTX, &lastBootID, &lastSessionID, &activeSessionID, &activeSessionEpoch, &agentLeaseID, &cacheClearGeneration, &desiredConfigHash, &configDirty, &previousApplyError, &previousApplyFailures, &configRevision, &desiredConfigRevision, &appliedConfigRevision, &previousAgentVersion, &legacyAddress, &addressSource, &previousInterfacesJSON, &nodeDNSPublish, &nodeAddressV4, &nodeAddressV6, &nodeAddressV6Source)
+	err = tx.QueryRow(`SELECT id,last_sequence,last_raw_rx_bytes,last_raw_tx_bytes,last_boot_id,last_report_session_id,active_agent_session_id,agent_session_epoch,agent_lease_id,cache_clear_generation,desired_config_hash,config_dirty,agent_apply_error,agent_apply_failures,config_revision,desired_config_revision,applied_config_revision,agent_version,address,address_source,reported_interfaces,dns_publish,address_v4,address_v6,address_v6_source,reported_net_addresses FROM control_nodes WHERE agent_token_hash=?`, hashNodeToken(agentToken)).Scan(
+		&id, &lastSequence, &lastRX, &lastTX, &lastBootID, &lastSessionID, &activeSessionID, &activeSessionEpoch, &agentLeaseID, &cacheClearGeneration, &desiredConfigHash, &configDirty, &previousApplyError, &previousApplyFailures, &configRevision, &desiredConfigRevision, &appliedConfigRevision, &previousAgentVersion, &legacyAddress, &addressSource, &previousInterfacesJSON, &nodeDNSPublish, &nodeAddressV4, &nodeAddressV6, &nodeAddressV6Source, &previousAddressesJSON)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nodeReportCommitResult{}, errInvalidAgentToken
 	}
@@ -2197,6 +2237,17 @@ func (d *DB) recordNodeReportCommit(agentToken string, report NodeReport, now ti
 	if delayedFullReport {
 		deltaRX, deltaTX = 0, 0
 		report.RXBytes, report.TXBytes, report.Sequence = lastRX, lastTX, lastSequence
+		if previousAgentVersion != "" {
+			report.AgentVersion = previousAgentVersion
+		}
+		report.NetworkInterfaces, report.NetAddresses = nil, nil
+		if json.Unmarshal([]byte(previousInterfacesJSON), &report.NetworkInterfaces) != nil {
+			report.NetworkInterfaces = nil
+		}
+		if json.Unmarshal([]byte(previousAddressesJSON), &report.NetAddresses) != nil {
+			report.NetAddresses = nil
+		}
+		sourceIP = ""
 	}
 	reportedApplyError := strings.TrimSpace(report.ApplyError)
 	applyError := reportedApplyError
@@ -2287,6 +2338,24 @@ func (d *DB) recordNodeReportCommit(agentToken string, report NodeReport, now ti
 	// even when the Agent legitimately reports no public interface addresses.
 	manualLegacyV4 := nodeLegacyAddressProtectsFamily(legacyAddress, addressSource, nodeAddressV6Source, "v4")
 	manualLegacyV6 := nodeLegacyAddressProtectsFamily(legacyAddress, addressSource, nodeAddressV6Source, "v6")
+	oldListenerNode := ControlNode{Address: legacyAddress, AddressV4: nodeAddressV4, AddressV6: nodeAddressV6, DNSPublish: nodeDNSPublish}
+	noIPv6 := nodeReportsNoIPv6(report.AgentVersion, reportedInterfaces, report.NetAddresses)
+	if !delayedFullReport && noIPv6 && !manualLegacyV6 && nodeAddressSourceIsAutomatic(nodeAddressV6Source) {
+		automaticAddressV6 := nodeAddressV6
+		legacyV4, legacyV6 := publicNodeAddressFamilies(legacyAddress)
+		automaticLegacyIPv6 := nodeAddressSourceIsAutomatic(addressSource) &&
+			legacyV6 != "" && legacyV6 == strings.TrimSpace(automaticAddressV6)
+		nodeAddressV6, nodeAddressV6Source = "", ""
+		if automaticLegacyIPv6 {
+			legacyAddress = nodeAddressV4
+			if legacyAddress == "" && legacyV4 != "" && nodeAddressSourceIsAutomatic(addressSource) {
+				legacyAddress = legacyV4
+			}
+		}
+		if _, err := tx.Exec(`UPDATE control_nodes SET address=?,address_v6='',address_v6_source='' WHERE id=?`, legacyAddress, id); err != nil {
+			return nodeReportCommitResult{}, err
+		}
+	}
 	var hintedV4, hintedV6 string
 	var inferredV4Source, inferredV6Source string
 	for _, candidate := range report.NetAddresses {
@@ -2320,6 +2389,10 @@ func (d *DB) recordNodeReportCommit(agentToken string, report NodeReport, now ti
 		hintedV6, observedV6 = "", ""
 		inferredV6Source = ""
 	}
+	if noIPv6 {
+		hintedV6, observedV6 = "", ""
+		inferredV6Source = ""
+	}
 	// A real public interface hint takes precedence over an old observed
 	// enrollment address. The legacy value is only a fallback for NAT-only
 	// reports, not a replacement for newly observed public-family telemetry.
@@ -2348,7 +2421,7 @@ func (d *DB) recordNodeReportCommit(agentToken string, report NodeReport, now ti
 			inferredV6Source = nodeAddressSourceReport
 		}
 	}
-	if addressSource == nodeAddressSourceEnrollment {
+	if !delayedFullReport && addressSource == nodeAddressSourceEnrollment {
 		v4, v6 := publicNodeAddressFamilies(legacyAddress)
 		if hintedV4 == "" {
 			hintedV4 = v4
@@ -2356,7 +2429,7 @@ func (d *DB) recordNodeReportCommit(agentToken string, report NodeReport, now ti
 				inferredV4Source = nodeAddressSourceEnrollment
 			}
 		}
-		if hintedV6 == "" {
+		if hintedV6 == "" && !noIPv6 {
 			hintedV6 = v6
 			if v6 != "" {
 				inferredV6Source = nodeAddressSourceEnrollment
@@ -2397,7 +2470,6 @@ func (d *DB) recordNodeReportCommit(agentToken string, report NodeReport, now ti
 			return nodeReportCommitResult{}, err
 		}
 	}
-	oldListenerNode := ControlNode{Address: legacyAddress, AddressV4: nodeAddressV4, AddressV6: nodeAddressV6, DNSPublish: nodeDNSPublish}
 	newAddressV4, newAddressV6 := nodeAddressV4, nodeAddressV6
 	if newAddressV4 == "" || replaceObservedV4 {
 		newAddressV4 = hintedV4
@@ -2690,12 +2762,18 @@ func (d *DB) RecordNodeObservedAddress(agentToken, family, sourceIP string, now 
 
 	var id int64
 	var legacyAddress, addressSource, addressV4, addressV6, addressV6Source string
-	var dnsPublish string
-	if err := tx.QueryRow(`SELECT id,address,address_source,address_v4,address_v6,address_v6_source,dns_publish FROM control_nodes WHERE agent_token_hash=?`, hashNodeToken(agentToken)).Scan(
-		&id, &legacyAddress, &addressSource, &addressV4, &addressV6, &addressV6Source, &dnsPublish); errors.Is(err, sql.ErrNoRows) {
+	var dnsPublish, agentVersion, interfacesJSON, addressesJSON string
+	if err := tx.QueryRow(`SELECT id,address,address_source,address_v4,address_v6,address_v6_source,dns_publish,agent_version,reported_interfaces,reported_net_addresses FROM control_nodes WHERE agent_token_hash=?`, hashNodeToken(agentToken)).Scan(
+		&id, &legacyAddress, &addressSource, &addressV4, &addressV6, &addressV6Source, &dnsPublish, &agentVersion, &interfacesJSON, &addressesJSON); errors.Is(err, sql.ErrNoRows) {
 		return "", errInvalidAgentToken
 	} else if err != nil {
 		return "", err
+	}
+	var interfaces []NodeNetworkInterface
+	var addresses []NodeNetAddress
+	if family == "v6" && json.Unmarshal([]byte(interfacesJSON), &interfaces) == nil && json.Unmarshal([]byte(addressesJSON), &addresses) == nil &&
+		nodeReportsNoIPv6(agentVersion, normalizeReportedNetworkInterfaces(interfaces), addresses) {
+		return "", nil
 	}
 
 	oldNode := ControlNode{Address: legacyAddress, AddressV4: addressV4, AddressV6: addressV6, DNSPublish: dnsPublish}

@@ -2539,10 +2539,13 @@ func edgeCachedControllerObservedAddress(ctx context.Context, controller, token,
 	return NodeNetAddress{Family: family, Address: address, Interface: "controller"}, true
 }
 
-func edgeDiscoverControllerObservedAddresses(ctx context.Context, controller, token string, existing []NodeNetAddress) {
+func edgeDiscoverControllerObservedAddresses(ctx context.Context, controller, token string, existing []NodeNetAddress, interfaces []NodeNetworkInterface) {
 	var probes sync.WaitGroup
 	for _, family := range []string{"v4", "v6"} {
 		if hasNetworkAddressFamily(existing, family) {
+			continue
+		}
+		if family == "v6" && nodeReportsNoIPv6(appVersion, interfaces, existing) {
 			continue
 		}
 		probes.Add(1)
@@ -2554,6 +2557,10 @@ func edgeDiscoverControllerObservedAddresses(ctx context.Context, controller, to
 	probes.Wait()
 }
 
+func edgeNetworkInterfaceReportsIPv6(ip net.IP) bool {
+	return ip != nil && ip.To4() == nil && ip.IsGlobalUnicast()
+}
+
 func edgeNetworkInterfaceEligible(iface net.Interface) bool {
 	if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
 		return false
@@ -2561,7 +2568,9 @@ func edgeNetworkInterfaceEligible(iface net.Interface) bool {
 	name := strings.ToLower(iface.Name)
 	return !strings.HasPrefix(name, "docker") && !strings.HasPrefix(name, "br-") &&
 		!strings.HasPrefix(name, "veth") && !strings.HasPrefix(name, "virbr") &&
-		!strings.HasPrefix(name, "tun") && !strings.HasPrefix(name, "tap")
+		!strings.HasPrefix(name, "tun") && !strings.HasPrefix(name, "tap") &&
+		!strings.HasPrefix(name, "wg") && !strings.HasPrefix(name, "warp") &&
+		!strings.HasPrefix(name, "cloudflarewarp") && !strings.HasPrefix(name, "cloudflare-warp")
 }
 
 func edgeCollectNetworkInterfaces() []NodeNetworkInterface {
@@ -2592,7 +2601,7 @@ func edgeCollectNetworkInterfaces() []NodeNetworkInterface {
 				reported.IPv4 = true
 				continue
 			}
-			if ip.IsGlobalUnicast() && !ip.IsPrivate() {
+			if edgeNetworkInterfaceReportsIPv6(ip) {
 				reported.IPv6 = true
 			}
 		}
@@ -3258,7 +3267,7 @@ func runEdgeAgent() (runErr error) {
 		if collectErr != nil {
 			fmt.Fprintf(os.Stderr, "Meridian Agent traffic collection failed: %v\n", collectErr)
 		} else {
-			edgeDiscoverControllerObservedAddresses(ctx, controller, state.Token, report.NetAddresses)
+			edgeDiscoverControllerObservedAddresses(ctx, controller, state.Token, report.NetAddresses, report.NetworkInterfaces)
 			report.AppliedConfigHash, report.AppliedConfigRevision, report.ListenerError, report.ApplyError, report.ApplyErrorAtMS, report.ApplyFailures = runtime.status()
 			report.AgentLeaseID, report.SessionEpoch = runtime.reportIdentity()
 			runtime.mu.RLock()

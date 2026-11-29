@@ -9,7 +9,7 @@
 
 Meridian 是面向 Emby 和 Jellyfin 的多站点反向代理与节点调度面板，同时支持在请求路径中指定目标的通用 HTTP(S) 反代。它把站点入口、备用线路、播放地址改写、流量统计、请求日志、观看历史、TLS 和可选的边缘 Agent 放在一个控制面板里。
 
-当前正式版为 [v1.11.13](https://github.com/chanhui800/Meridian/releases/tag/v1.11.13)，安装文件和 `SHA256SUMS` 可从 Release 获取，变化见 [v1.11.13 发布说明](docs/releases/v1.11.13.md)。节点调度按站点启用，未启用的站点继续使用原面板入口。
+当前正式版为 [v1.11.15](https://github.com/chanhui800/Meridian/releases/tag/v1.11.15)，安装文件和 `SHA256SUMS` 可从 Release 获取，变化见 [v1.11.15 发布说明](docs/releases/v1.11.15.md)。节点调度按站点启用，未启用的站点继续使用原面板入口。
 
 ## 仓库结构
 
@@ -336,9 +336,9 @@ v1.11.12 Agent 的监听范围跟随 DNS 发布策略，所有调度站点共用
 
 正式版本、校验文件和变更说明见 [GitHub Releases](https://github.com/chanhui800/Meridian/releases)。固定版本镜像格式为 `ghcr.io/chanhui800/meridian:<版本号>`，`latest` 只指向最新成功的正式 Release。
 
-v1.11.14 修复站点列表刷新或删除后页面跳回顶部的问题，并保留关闭确认弹窗时的当前滚动位置。固定镜像为 `ghcr.io/chanhui800/meridian:v1.11.14`。此前 v1.11.13 加入节点删除后自动卸载 Agent、删除与站点迁移并发保护，以及 WebSocket 上游握手响应头限制；v1.11.12 的 Agent 公网发现、DNS 与监听地址族、Cloudflare 记录恢复、月度请求与周期流量展示，以及通用反代跨回源播放凭据修复仍然适用。
+v1.11.15 修复 WARP / WireGuard 出口 IPv6 被误作节点公网入站地址的问题，自动清理新版 Agent 明确确认不支持 IPv6 的自动地址，并保留 NAT IPv4、NAT66 与手工地址行为。固定镜像为 `ghcr.io/chanhui800/meridian:v1.11.15`。Agent 公网发现的地址族能力与 VPN 接口处理见[节点调度说明](docs/node-scheduling.md)。v1.11.14 的站点管理滚动位置修复、v1.11.13 的节点删除后自动卸载 Agent 与并发保护，以及 v1.11.12 的 Agent 公网发现、DNS 地址族、Cloudflare 记录恢复、流量统计和通用反代播放凭据修复仍然适用。
 
-升级前保存数据库及需要的 TLS 备份。从正式版 v1.11.12 的 schema 61 升级到 v1.11.13 时，数据库自动迁移至 schema 63；旧版二进制不能直接打开已升级的数据库。回退到 v1.11.12 时，先停止服务，再恢复升级前的 schema 61 数据库及配套 TLS 状态；不要只替换旧版程序。更早版本需恢复该版本支持的备份。Agent 删除和重新注册的行为见 [v1.11.13 发布说明](docs/releases/v1.11.13.md) 和上方 [Agent 节点](#agent-节点)。
+升级前保存数据库及需要的 TLS 备份。从正式版 v1.11.12 的 schema 61 升级到 v1.11.13 时，数据库自动迁移至 schema 63；v1.11.14 和 v1.11.15 不更改数据库结构。schema 63 数据库不能直接交给 v1.11.12 或更早版本使用。回退到 v1.11.12 时，先停止服务，再恢复升级前的 schema 61 数据库及配套 TLS 状态；不要只替换旧版程序。更早版本需恢复该版本支持的备份。Agent 地址发现与节点删除行为见 [发布说明](docs/releases/v1.11.15.md) 和上方 [Agent 节点](#agent-节点)。
 
 Agent 事件队列使用有界的加密追加日志，必要的观看事件接收和 ACK 仍需持久化；普通事件批量写入以减少请求路径的磁盘开销。正常停止和自动更新会等待写入完成，并导出兼容旧版的队列。降级时应先正常停止 Agent；队列导出失败会阻止程序替换，积压超过旧格式上限时需先恢复上报并等待队列消化。
 
