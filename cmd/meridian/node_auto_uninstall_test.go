@@ -277,7 +277,7 @@ func TestPrepareNodeDeletionRereadsScheduleAfterAcquiringSiteLock(t *testing.T) 
 	}
 }
 
-func TestSchema63AddsPendingDeletionStateToSchema62(t *testing.T) {
+func TestSchema64AddsPendingDeletionStateToSchema63(t *testing.T) {
 	app := newTestApp(t)
 	node, _, err := app.db.CreateControlNode(NodeCreateInput{Name: "schema 63", Address: "203.0.113.51"}, time.Now().UTC())
 	if err != nil {
@@ -289,15 +289,15 @@ func TestSchema63AddsPendingDeletionStateToSchema62(t *testing.T) {
 	if _, err := app.db.db.Exec(`ALTER TABLE control_nodes DROP COLUMN deletion_pending`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := app.db.db.Exec(`PRAGMA user_version=62`); err != nil {
+	if _, err := app.db.db.Exec(`PRAGMA user_version=63`); err != nil {
 		t.Fatal(err)
 	}
 	if err := app.db.migrate(); err != nil {
 		t.Fatal(err)
 	}
 	var schema int
-	if err := app.db.db.QueryRow(`PRAGMA user_version`).Scan(&schema); err != nil || schema != 63 {
-		t.Fatalf("schema=%d err=%v, want 63", schema, err)
+	if err := app.db.db.QueryRow(`PRAGMA user_version`).Scan(&schema); err != nil || schema != 64 {
+		t.Fatalf("schema=%d err=%v, want 64", schema, err)
 	}
 	upgraded, err := app.db.controlNodeByID(node.ID, time.Now().UTC())
 	if err != nil || upgraded.UninstallPending || upgraded.UninstallRequestedAtMS != 0 || upgraded.DeletionPending {

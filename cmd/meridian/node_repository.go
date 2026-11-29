@@ -864,6 +864,37 @@ func nodeAssignmentEligible(node ControlNode) bool {
 		strings.TrimSpace(node.AgentListenerError) == ""
 }
 
+const nodeAgentConfigNotAppliedMessage = "Agent has not applied the site configuration"
+
+// globalSchedulerNodeCooldowns returns nodes with a recent node-wide Agent
+// configuration failure reported by an enabled global schedule. Host-specific
+// entry probe failures stay scoped to their site and do not move the global
+// egress node.
+func (d *DB) globalSchedulerNodeCooldowns(now time.Time) (map[int64]bool, error) {
+	rows, err := d.db.Query(`SELECT DISTINCT f.node_id
+		FROM site_node_probe_failures f
+		JOIN site_node_schedules s ON s.site_id=f.site_id
+		JOIN sites ON sites.id=s.site_id
+		WHERE s.enabled=1 AND s.mode='global' AND sites.enabled=1
+		  AND f.failed_until_ms>?
+		  AND (f.last_error=? OR f.last_error LIKE 'Agent configuration apply failed:%')`,
+		now.UnixMilli(), nodeAgentConfigNotAppliedMessage)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	values := make(map[int64]bool)
+	for rows.Next() {
+		var nodeID int64
+		if err := rows.Scan(&nodeID); err != nil {
+			return nil, err
+		}
+		values[nodeID] = true
+	}
+	return values, rows.Err()
+}
+
 func nodeRuntimeReady(node ControlNode) bool {
 	return nodeAssignmentEligible(node) &&
 		strings.TrimSpace(node.AgentListenerError) == "" &&
@@ -905,17 +936,33 @@ func (d *DB) NodeControlSnapshot(now time.Time) (NodeControlSnapshot, error) {
 			}
 		}
 	} else {
+		cooldowns, err := d.globalSchedulerNodeCooldowns(now)
+		if err != nil {
+			return NodeControlSnapshot{}, err
+		}
 		sort.SliceStable(nodes, func(i, j int) bool {
 			if nodes[i].Priority != nodes[j].Priority {
 				return nodes[i].Priority > nodes[j].Priority
 			}
 			return nodes[i].TrafficUsed < nodes[j].TrafficUsed
 		})
+		fallback := int64(0)
 		for _, node := range nodes {
-			if nodeEligible(node) {
+			if !nodeEligible(node) {
+				continue
+			}
+			if fallback == 0 {
+				fallback = node.ID
+			}
+			if !cooldowns[node.ID] {
 				desired = node.ID
 				break
 			}
+		}
+		if desired == 0 {
+			// Keep a single-node deployment selected while it is cooling down;
+			// the retry timer still lets it recover without an operator action.
+			desired = fallback
 		}
 	}
 	if desired != scheduler.ActiveNodeID {

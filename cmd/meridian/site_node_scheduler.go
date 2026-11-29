@@ -512,6 +512,28 @@ func (d *DB) SaveSiteNodeSchedule(siteID int64, enabled bool, mode string, fixed
 
 const siteNodeProbeCooldown = 2 * time.Minute
 
+func siteNodeProbeRetryDelay(previousFailures int) time.Duration {
+	switch previousFailures {
+	case 0:
+		return siteNodeProbeCooldown
+	case 1:
+		return 4 * time.Minute
+	case 2:
+		return 8 * time.Minute
+	case 3:
+		return 16 * time.Minute
+	case 4:
+		return 32 * time.Minute
+	default:
+		return time.Hour
+	}
+}
+
+func siteNodeFailureIsNodeWide(errorText string) bool {
+	errorText = strings.TrimSpace(errorText)
+	return errorText == nodeAgentConfigNotAppliedMessage || strings.HasPrefix(errorText, "Agent configuration apply failed:")
+}
+
 const (
 	readinessCertificate = "certificate"
 	readinessConfig      = "config"
@@ -585,9 +607,32 @@ func (d *DB) recordSiteNodeProbeFailure(siteID, nodeID int64, probeErr error, no
 	if siteID <= 0 || nodeID <= 0 || probeErr == nil {
 		return nil
 	}
-	_, err := d.db.Exec(`INSERT INTO site_node_probe_failures(site_id,node_id,failed_until_ms,last_error,updated_at_ms)
-		VALUES(?,?,?,?,?) ON CONFLICT(site_id,node_id) DO UPDATE SET failed_until_ms=excluded.failed_until_ms,last_error=excluded.last_error,updated_at_ms=excluded.updated_at_ms`,
-		siteID, nodeID, now.Add(siteNodeProbeCooldown).UnixMilli(), probeErr.Error(), now.UnixMilli())
+	errorText := probeErr.Error()
+	if !siteNodeFailureIsNodeWide(errorText) {
+		// Entry health failures can be specific to one public host or route.
+		// Keep those site-scoped and retain their existing fixed retry interval.
+		_, err := d.db.Exec(`INSERT INTO site_node_probe_failures(site_id,node_id,failed_until_ms,last_error,updated_at_ms,failure_count)
+			VALUES(?,?,?,?,?,0) ON CONFLICT(site_id,node_id) DO UPDATE SET
+			failed_until_ms=excluded.failed_until_ms,last_error=excluded.last_error,
+			updated_at_ms=excluded.updated_at_ms,failure_count=0`,
+			siteID, nodeID, now.Add(siteNodeProbeCooldown).UnixMilli(), errorText, now.UnixMilli())
+		return err
+	}
+	_, err := d.db.Exec(`INSERT INTO site_node_probe_failures(site_id,node_id,failed_until_ms,last_error,updated_at_ms,failure_count)
+		VALUES(?,?,?,?,?,1) ON CONFLICT(site_id,node_id) DO UPDATE SET
+		failed_until_ms=excluded.updated_at_ms+CASE
+			WHEN site_node_probe_failures.failure_count<=0 THEN ?
+			WHEN site_node_probe_failures.failure_count=1 THEN ?
+			WHEN site_node_probe_failures.failure_count=2 THEN ?
+			WHEN site_node_probe_failures.failure_count=3 THEN ?
+			WHEN site_node_probe_failures.failure_count=4 THEN ?
+			ELSE ? END,
+		last_error=excluded.last_error,updated_at_ms=excluded.updated_at_ms,
+		failure_count=MIN(site_node_probe_failures.failure_count+1,6)`,
+		siteID, nodeID, now.Add(siteNodeProbeCooldown).UnixMilli(), errorText, now.UnixMilli(),
+		siteNodeProbeRetryDelay(0).Milliseconds(), siteNodeProbeRetryDelay(1).Milliseconds(),
+		siteNodeProbeRetryDelay(2).Milliseconds(), siteNodeProbeRetryDelay(3).Milliseconds(),
+		siteNodeProbeRetryDelay(4).Milliseconds(), siteNodeProbeRetryDelay(5).Milliseconds())
 	return err
 }
 
@@ -2826,7 +2871,7 @@ func (a *App) reconcileOneSiteScheduleWithProbeLocked(ctx context.Context, sched
 		return readinessError(readinessListener, errors.New(listenerErr))
 	}
 	if !siteScheduleConfigReady(schedule, node) {
-		return readinessError(readinessConfig, errors.New("Agent has not applied the site configuration"))
+		return readinessError(readinessConfig, errors.New(nodeAgentConfigNotAppliedMessage))
 	}
 	desiredAddresses, err := desiredNodeDNSAddresses(node)
 	if err != nil {

@@ -21,7 +21,7 @@ const (
 	// databaseSchemaVersion is independent from the application and backup
 	// format versions. It is persisted in SQLite so restores can reject a
 	// database whose columns/state are newer than this binary understands.
-	databaseSchemaVersion                      = 63
+	databaseSchemaVersion                      = 64
 	watchHistorySourceBackfillSiteLimit        = 128
 	watchHistorySourceBackfillSourceLimit      = 4096
 	watchHistorySourceBackfillPerCategoryLimit = 256
@@ -860,6 +860,7 @@ func (d *DB) migrateOnce() error {
 		{"site_node_schedules", "config_pending_since_ms", "ALTER TABLE site_node_schedules ADD COLUMN config_pending_since_ms INTEGER NOT NULL DEFAULT 0"},
 		{"site_node_schedules", "schedule_revision", "ALTER TABLE site_node_schedules ADD COLUMN schedule_revision BIGINT NOT NULL DEFAULT 1"},
 		{"site_node_schedules", "applied_node_port", "ALTER TABLE site_node_schedules ADD COLUMN applied_node_port INTEGER NOT NULL DEFAULT 0"},
+		{"site_node_probe_failures", "failure_count", "ALTER TABLE site_node_probe_failures ADD COLUMN failure_count INTEGER NOT NULL DEFAULT 0"},
 	} {
 		var exists int
 		if err := conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM pragma_table_info(?) WHERE name=?", migration.table, migration.column).Scan(&exists); err != nil {
