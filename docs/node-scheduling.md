@@ -67,6 +67,8 @@ curl --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 5 --retry-delay 2
 
 回环、私网、链路本地和 `100.64.0.0/10` CGNAT 地址不会用于 DNS，也不会作为公网候选出现在节点地址中。Agent 上报的网卡能力摘要只包含名称和支持的地址族。已填写或在面板保存确认的手工地址不会被自动发现覆盖；自动来源地址可以随 Controller 重新观察到的来源变化更新。节点详情会提示“地址由 Agent 自动发现，请核对后再用于 DNS 发布”。
 
+v1.11.15 及更新版本会排除 `warp*`、`CloudflareWARP`、`cloudflare-warp*` 和 `wg*` 隧道接口，避免把 WARP / WireGuard 出口地址当作公网入站地址。ULA IPv6 只用于表明节点具有 IPv6 网络能力，不会作为公网 DNS 地址。新版 Agent 提交非空且未达到 64 项上限的网卡清单、明确表示没有 IPv6 时，Controller 会拒绝 IPv6 出口探测并清理自动发现来源的 IPv6；手工地址、旧版 Agent、缺失清单和可能被截断的清单不会触发清理。
+
 NAT/CGNAT 公网出口并不保证允许外部主动连入。节点仍需对应公网端口映射、防火墙和入站路由；Controller 会在发布 DNS 前验证入口，无法连入时保持等待。Controller 若位于前置代理后面，必须正确配置 `TRUSTED_PROXY_CIDRS`，由可信代理覆盖并提供规范化的单值 `X-Real-IP`。不可信或含糊的转发信息不会用于地址发现。
 
 ### DNS 发布与端口隔离

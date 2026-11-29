@@ -318,7 +318,7 @@ func TestEdgeDiscoverControllerObservedAddressOnlyProbesMissingFamily(t *testing
 	cancel()
 	edgeDiscoverControllerObservedAddresses(ctx, controller, "agent-token", []NodeNetAddress{
 		{Family: "v6", Address: "2606:4700:4700::1111", Interface: "eth0"},
-	})
+	}, nil)
 	edgeControllerAddressCache.Lock()
 	defer edgeControllerAddressCache.Unlock()
 	if got := edgeControllerAddressCache.entries[v4Key]; got.address != "140.245.35.86" {
@@ -326,6 +326,68 @@ func TestEdgeDiscoverControllerObservedAddressOnlyProbesMissingFamily(t *testing
 	}
 	if got := edgeControllerAddressCache.entries[v6Key]; got.address != "2606:4700:4700::1111" || !got.checkedAt.Equal(checkedAt) {
 		t.Fatalf("existing-family entry was unexpectedly probed: %+v", got)
+	}
+}
+
+func TestIPv4OnlyAgentDoesNotProbeIPv6(t *testing.T) {
+	controller, token := "https://ipv4-only.example.test", "ipv4-test-token"
+	key := edgeControllerAddressCacheKey(controller, token, "v6")
+	edgeControllerAddressCache.Lock()
+	previous := edgeControllerAddressCache.entries
+	edgeControllerAddressCache.entries = make(map[string]edgeControllerAddressCacheEntry)
+	edgeControllerAddressCache.Unlock()
+	t.Cleanup(func() {
+		edgeControllerAddressCache.Lock()
+		edgeControllerAddressCache.entries = previous
+		edgeControllerAddressCache.Unlock()
+	})
+	previousVersion := appVersion
+	appVersion = agentIPv6CapabilityMinVersion
+	t.Cleanup(func() { appVersion = previousVersion })
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	edgeDiscoverControllerObservedAddresses(ctx, controller, token,
+		[]NodeNetAddress{{Family: "v4", Address: "198.51.100.24", Interface: "eth0"}},
+		[]NodeNetworkInterface{{Name: "eth0", IPv4: true}},
+	)
+	edgeControllerAddressCache.Lock()
+	defer edgeControllerAddressCache.Unlock()
+	if _, probed := edgeControllerAddressCache.entries[key]; probed {
+		t.Fatal("IPv4-only interface inventory triggered an IPv6 address probe")
+	}
+}
+
+func TestEdgeNetworkInterfaceReportsIPv6CapabilityForULA(t *testing.T) {
+	for _, testCase := range []struct {
+		address string
+		want    bool
+	}{
+		{address: "2001:db8::24", want: true},
+		{address: "fd12:3456::24", want: true},
+		{address: "fe80::24", want: false},
+		{address: "::1", want: false},
+		{address: "192.0.2.24", want: false},
+	} {
+		if got := edgeNetworkInterfaceReportsIPv6(net.ParseIP(testCase.address)); got != testCase.want {
+			t.Errorf("edgeNetworkInterfaceReportsIPv6(%q)=%v, want %v", testCase.address, got, testCase.want)
+		}
+	}
+}
+
+func TestEdgeNetworkInterfaceEligibilityExcludesEgressTunnels(t *testing.T) {
+	for _, testCase := range []struct {
+		name string
+		want bool
+	}{
+		{name: "ens17", want: true},
+		{name: "warp0", want: false},
+		{name: "CloudflareWARP", want: false},
+		{name: "wg0", want: false},
+		{name: "wgcf", want: false},
+	} {
+		if got := edgeNetworkInterfaceEligible(net.Interface{Name: testCase.name, Flags: net.FlagUp}); got != testCase.want {
+			t.Errorf("edgeNetworkInterfaceEligible(%q)=%v, want %v", testCase.name, got, testCase.want)
+		}
 	}
 }
 
