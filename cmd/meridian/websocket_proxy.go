@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -105,12 +106,35 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request, target, primaryTarg
 	}
 	host := net.JoinHostPort(target.Hostname(), port)
 	if scheme == "wss" {
-		upstreamConn, err = tls.DialWithDialer(dialer, "tcp", host, secureTLSConfig(target.Hostname()))
+		if siteUsesPathTarget(inst.Site) {
+			upstreamConn, err = dialPathTargetWebSocket(r.Context(), target, pm)
+			if err == nil {
+				secureConn := tls.Client(upstreamConn, secureTLSConfig(target.Hostname()))
+				handshakeCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+				err = secureConn.HandshakeContext(handshakeCtx)
+				cancel()
+				if err != nil {
+					_ = upstreamConn.Close()
+				} else {
+					upstreamConn = secureConn
+				}
+			}
+		} else {
+			upstreamConn, err = tls.DialWithDialer(dialer, "tcp", host, secureTLSConfig(target.Hostname()))
+		}
 	} else {
-		upstreamConn, err = dialer.Dial("tcp", host)
+		if siteUsesPathTarget(inst.Site) {
+			upstreamConn, err = dialPathTargetWebSocket(r.Context(), target, pm)
+		} else {
+			upstreamConn, err = dialer.Dial("tcp", host)
+		}
 	}
 	if err != nil {
-		log.Printf("[WS] upstream dial error: %v", err)
+		if siteUsesPathTarget(inst.Site) {
+			log.Printf("[WS] path-target destination unavailable")
+		} else {
+			log.Printf("[WS] upstream dial error: %v", err)
+		}
 		writeWebSocketGatewayError(clientConn)
 		return
 	}

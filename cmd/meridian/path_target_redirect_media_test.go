@@ -2,12 +2,15 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/xml"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"golang.org/x/net/websocket"
@@ -21,6 +24,7 @@ func TestPathTargetRedirectedManifestsKeepCredentiallessChildren(t *testing.T) {
 		{"DASH", "manifest.mpd", "application/dash+xml", `<MPD xmlns="urn:mpeg:dash:schema:mpd:2011"><Period><AdaptationSet><SegmentTemplate media="chunk-$Number$.m4s?api_key=backend-token" initialization="init.mp4"/><Representation id="main" bandwidth="1000"/></AdaptationSet></Period></MPD>`, "/media/chunk-1.m4s"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			gateway := newPathTargetRegressionGateway(t)
 			observed := make(chan http.Header, 2)
 			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				observed <- r.Header.Clone()
@@ -38,13 +42,13 @@ func TestPathTargetRedirectedManifestsKeepCredentiallessChildren(t *testing.T) {
 				_, _ = io.WriteString(w, "cdef")
 			}))
 			t.Cleanup(backend.Close)
+			backendTarget := gateway.publicURL(t, backend.URL)
 			frontend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Location", backend.URL+"/media/"+test.filename)
+				w.Header().Set("Location", backendTarget+"/media/"+test.filename)
 				w.WriteHeader(http.StatusTemporaryRedirect)
 			}))
 			t.Cleanup(frontend.Close)
-			upstream, _ := url.Parse(frontend.URL)
-			gateway := newPathTargetRegressionGateway(t)
+			upstream, _ := url.Parse(gateway.publicURL(t, frontend.URL))
 			request, err := http.NewRequestWithContext(t.Context(), http.MethodGet,
 				gateway.URL+"/_proxy/v1/http/"+upstream.Host+"/emya/video", nil)
 			if err != nil {
@@ -126,8 +130,8 @@ func TestPathTargetCredentiallessWebSocketKeepsNegotiation(t *testing.T) {
 		}),
 	})
 	t.Cleanup(origin.Close)
-	upstream, _ := url.Parse(origin.URL)
 	gateway := newPathTargetRegressionGateway(t)
+	upstream, _ := url.Parse(gateway.publicURL(t, origin.URL))
 	config, err := websocket.NewConfig("ws"+strings.TrimPrefix(gateway.URL, "http")+"/_proxy/v1/_redirect/http/"+upstream.Host+"/socket?api_key=backend-token", gateway.URL)
 	if err != nil {
 		t.Fatal(err)
@@ -148,4 +152,23 @@ func TestPathTargetCredentiallessWebSocketKeepsNegotiation(t *testing.T) {
 		t.Fatalf("websocket echo=%q err=%v", echoed, err)
 	}
 	assertPathTargetRegressionCredentials(t, <-observed, false)
+}
+
+func TestPathTargetWebSocketRejectsPrivateDestinationBeforeDial(t *testing.T) {
+	gateway := newPathTargetRegressionGateway(t)
+	var dialCalls atomic.Int64
+	gateway.app.pm.pathTargetDialer = func(ctx context.Context, network, address string) (net.Conn, error) {
+		dialCalls.Add(1)
+		return pathTargetTestDialer(ctx, network, address)
+	}
+	config, err := websocket.NewConfig("ws"+strings.TrimPrefix(gateway.URL, "http")+pathTargetRedirectRoutePrefix+"http/169.254.169.254/latest/meta-data/", gateway.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := websocket.DialConfig(config); err == nil {
+		t.Fatal("generic WebSocket connected to a private link-local destination")
+	}
+	if got := dialCalls.Load(); got != 0 {
+		t.Fatalf("private WebSocket target reached the dialer %d times", got)
+	}
 }

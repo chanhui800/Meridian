@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -226,11 +228,11 @@ func TestPathTargetSiteRewritesOrDropsUpstreamRedirectLocation(t *testing.T) {
 		http.NotFound(w, r)
 	}))
 	t.Cleanup(upstream.Close)
-	upstreamURL, err := url.Parse(upstream.URL)
+	app := newTestApp(t)
+	upstreamURL, err := url.Parse(pathTargetTestPublicURL(t, app, upstream.URL))
 	if err != nil {
 		t.Fatal(err)
 	}
-	app := newTestApp(t)
 	site, err := app.db.CreateSiteRecord(Site{
 		Name: "generic redirect boundary", ListenPort: 8101,
 		PublicHost: "generic-redirect.example.test", IngressMode: ingressModeHost,
@@ -287,7 +289,7 @@ func TestPathTargetSiteRewritesOrDropsUpstreamRedirectLocation(t *testing.T) {
 	}
 }
 
-func TestPathTargetSiteProxiesLocalRangeRequestAndMetersIt(t *testing.T) {
+func TestPathTargetSiteProxiesPublicRangeRequestAndMetersIt(t *testing.T) {
 	app := newTestApp(t)
 	type receivedRequest struct {
 		path, query, rangeHeader, cookie string
@@ -302,7 +304,7 @@ func TestPathTargetSiteProxiesLocalRangeRequestAndMetersIt(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	target, err := url.Parse(upstream.URL)
+	target, err := url.Parse(pathTargetTestPublicURL(t, app, upstream.URL))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -385,6 +387,135 @@ func TestPathTargetSiteProxiesLocalRangeRequestAndMetersIt(t *testing.T) {
 	}
 	if got := app.pm.LiveSiteTraffic([]Site{*site})[site.ID].TrafficUsed; got == 0 {
 		t.Fatal("path-target traffic was not accounted to its site")
+	}
+}
+
+func TestPathTargetHandlerBlocksPrivateDestinationsAndRewrittenTargets(t *testing.T) {
+	app := newTestApp(t)
+	pathTargetTestConfigureApp(t, app)
+	var upstreamCalls atomic.Int64
+	frontend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		switch r.URL.Path {
+		case "/emby/Items/1/PlaybackInfo":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"MediaSources":[{"Protocol":"Http","DirectStreamUrl":"http://10.0.0.8:8096/media/movie.mkv"}]}`)
+		case "/redirect":
+			http.Redirect(w, r, "http://169.254.169.254/latest/meta-data/", http.StatusFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(frontend.Close)
+	frontendTarget, err := url.Parse(pathTargetTestPublicURL(t, app, frontend.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.pm.dynamicRuntime.resolver = pathTargetResolverFunc(func(_ context.Context, host string) ([]net.IPAddr, error) {
+		switch host {
+		case "mixed.example.net":
+			return []net.IPAddr{{IP: net.ParseIP("8.8.8.8")}, {IP: net.ParseIP("10.0.0.8")}}, nil
+		case "path-target.test":
+			return []net.IPAddr{{IP: net.ParseIP("8.8.8.8")}}, nil
+		default:
+			return nil, nil
+		}
+	})
+	var dialCalls atomic.Int64
+	app.pm.pathTargetDialer = func(ctx context.Context, network, address string) (net.Conn, error) {
+		dialCalls.Add(1)
+		return pathTargetTestDialer(ctx, network, address)
+	}
+	site, err := app.db.CreateSiteRecord(Site{
+		Name: "path-target destination guard", ListenPort: freePort(t),
+		PublicHost: "path-target-guard.example.test", IngressMode: ingressModeHost,
+		UpstreamMode: upstreamModePathTarget, PlaybackMode: "direct", StreamHosts: "[]", UAMode: passthroughUAMode,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.pm.StartSite(*site); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.pm.StopSite(site.ID) })
+	handler, ok := app.pm.PublicHostHandler(site.PublicHost)
+	if !ok || handler == nil {
+		t.Fatal("path-target guard site is not registered")
+	}
+	gateway := httptest.NewServer(handler)
+	t.Cleanup(gateway.Close)
+
+	for _, target := range []string{
+		"http://127.0.0.1:9090/",
+		"http://10.0.0.8:8096/",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://[::1]:8920/",
+		"http://[fd00::8]:8920/",
+		"http://mixed.example.net:8096/",
+	} {
+		request, err := http.NewRequestWithContext(t.Context(), http.MethodGet,
+			gateway.URL+pathTargetRoutePrefix+"http/"+strings.TrimPrefix(target, "http://"), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response, err := gateway.Client().Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, response.Body)
+		_ = response.Body.Close()
+		if response.StatusCode != http.StatusBadGateway {
+			t.Fatalf("private target %q returned %d, want 502", target, response.StatusCode)
+		}
+	}
+	if dialCalls.Load() != 0 {
+		t.Fatalf("private or mixed-DNS targets reached the dialer %d times", dialCalls.Load())
+	}
+
+	playbackRequest := gateway.URL + pathTargetRoutePrefix + "http/" + frontendTarget.Host + "/emby/Items/1/PlaybackInfo"
+	playbackResponse, err := gateway.Client().Get(playbackRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var playback map[string]any
+	if err := json.NewDecoder(playbackResponse.Body).Decode(&playback); err != nil {
+		_ = playbackResponse.Body.Close()
+		t.Fatal(err)
+	}
+	_ = playbackResponse.Body.Close()
+	if playbackResponse.StatusCode != http.StatusOK {
+		t.Fatalf("PlaybackInfo status=%d", playbackResponse.StatusCode)
+	}
+	mediaURL := playback["MediaSources"].([]any)[0].(map[string]any)["DirectStreamUrl"].(string)
+	mediaResponse, err := gateway.Client().Get(gateway.URL + mediaURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, mediaResponse.Body)
+	_ = mediaResponse.Body.Close()
+	if mediaResponse.StatusCode != http.StatusBadGateway {
+		t.Fatalf("rewritten private PlaybackInfo target returned %d, want 502", mediaResponse.StatusCode)
+	}
+
+	redirectRequest, err := http.NewRequestWithContext(t.Context(), http.MethodGet,
+		gateway.URL+pathTargetRoutePrefix+"http/"+frontendTarget.Host+"/redirect", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	redirectResponse, err := gateway.Client().Do(redirectRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, redirectResponse.Body)
+	_ = redirectResponse.Body.Close()
+	if redirectResponse.StatusCode != http.StatusBadGateway {
+		t.Fatalf("rewritten private redirect returned %d, want 502", redirectResponse.StatusCode)
+	}
+	if got := dialCalls.Load(); got == 0 {
+		t.Fatal("public frontend was not reached through the guarded dialer")
+	}
+	if upstreamCalls.Load() != 2 {
+		t.Fatalf("upstream frontend requests=%d, want PlaybackInfo and redirect only", upstreamCalls.Load())
 	}
 }
 

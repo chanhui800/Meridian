@@ -16,9 +16,20 @@ import (
 	"time"
 )
 
-func newPathTargetRegressionGateway(t *testing.T) *httptest.Server {
+type pathTargetRegressionGateway struct {
+	*httptest.Server
+	app *App
+}
+
+func (g *pathTargetRegressionGateway) publicURL(t *testing.T, serverURL string) string {
+	t.Helper()
+	return pathTargetTestAliasURL(t, serverURL)
+}
+
+func newPathTargetRegressionGateway(t *testing.T) *pathTargetRegressionGateway {
 	t.Helper()
 	app := newTestApp(t)
+	pathTargetTestConfigureAppEgress(app)
 	site, err := app.db.CreateSiteRecord(Site{
 		Name: "generic boundary regression", ListenPort: 8101,
 		PublicHost: "generic-boundary.example.test", IngressMode: ingressModeHost,
@@ -38,7 +49,7 @@ func newPathTargetRegressionGateway(t *testing.T) *httptest.Server {
 	}
 	gateway := httptest.NewServer(handler)
 	t.Cleanup(gateway.Close)
-	return gateway
+	return &pathTargetRegressionGateway{Server: gateway, app: app}
 }
 
 func TestAssetCacheSeparatesRepeatedCookieAuthentication(t *testing.T) {
@@ -157,6 +168,8 @@ func TestPathTargetRedirectDoesNotForwardOriginAuthorization(t *testing.T) {
 				_, _ = io.WriteString(w, "synthetic-media")
 			}))
 			t.Cleanup(backend.Close)
+			gateway := newPathTargetRegressionGateway(t)
+			backendTarget := gateway.publicURL(t, backend.URL)
 			backendURL := "http://localhost:" + strings.Split(strings.TrimPrefix(backend.URL, "http://"), ":")[1] + "/media/file.mp4"
 			frontend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Location", backendURL)
@@ -177,8 +190,12 @@ func TestPathTargetRedirectDoesNotForwardOriginAuthorization(t *testing.T) {
 			if got := <-authorizations; got != "" {
 				t.Fatalf("direct-origin control retained authorization: %q", got)
 			}
-			gateway := newPathTargetRegressionGateway(t)
-			frontendTarget, err := url.Parse(frontend.URL)
+			gatewayFrontend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Location", backendTarget+"/media/file.mp4")
+				w.WriteHeader(status)
+			}))
+			t.Cleanup(gatewayFrontend.Close)
+			frontendTarget, err := url.Parse(gateway.publicURL(t, gatewayFrontend.URL))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -215,13 +232,13 @@ func TestPathTargetCookieLoginAcrossRouteFormats(t *testing.T) {
 		_, _ = io.WriteString(w, "authenticated")
 	}))
 	t.Cleanup(upstream.Close)
-	upstreamTarget, err := url.Parse(upstream.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
 	for _, format := range []string{"canonical", "compatibility"} {
 		t.Run(format, func(t *testing.T) {
 			gateway := newPathTargetRegressionGateway(t)
+			upstreamTarget, err := url.Parse(gateway.publicURL(t, upstream.URL))
+			if err != nil {
+				t.Fatal(err)
+			}
 			prefix := pathTargetRoutePrefix + "http/" + upstreamTarget.Host
 			if format == "compatibility" {
 				prefix = "/http://" + upstreamTarget.Host

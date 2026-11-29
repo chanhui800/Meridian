@@ -27,9 +27,9 @@ func TestPathTargetCookieAliasesRemainTargetScoped(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	t.Cleanup(other.Close)
-	firstURL, _ := url.Parse(origin.URL)
-	otherURL, _ := url.Parse(other.URL)
 	gateway := newPathTargetRegressionGateway(t)
+	firstURL, _ := url.Parse(gateway.publicURL(t, origin.URL))
+	otherURL, _ := url.Parse(gateway.publicURL(t, other.URL))
 	jar, err := cookiejar.New(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -67,8 +67,8 @@ func TestPathTargetDefaultCookiePathAndDeletionMatchBothFormats(t *testing.T) {
 		}
 	}))
 	t.Cleanup(origin.Close)
-	upstream, _ := url.Parse(origin.URL)
 	gateway := newPathTargetRegressionGateway(t)
+	upstream, _ := url.Parse(gateway.publicURL(t, origin.URL))
 	jar, err := cookiejar.New(nil)
 	if err != nil {
 		t.Fatal(err)

@@ -232,8 +232,17 @@ func (pm *ProxyManager) StartSite(site Site) error {
 	proxyTransport.TLSClientConfig = secureTLSConfig("")
 	proxyTransport.ResponseHeaderTimeout = 30 * time.Second
 	proxyTransport.MaxIdleConnsPerHost = 32
+	var proxyRoundTripper http.RoundTripper = proxyTransport
+	if pathTargetMode {
+		guardedTransport, guardErr := newPathTargetTransport(proxyTransport, pm.dynamicRuntime.resolver, &pm.dynamicRuntime.selfTargets, pm.pathTargetDialer)
+		if guardErr != nil {
+			return fmt.Errorf("initialize path-target destination guard: %w", guardErr)
+		}
+		proxyTransport = guardedTransport.transport
+		proxyRoundTripper = guardedTransport
+	}
 	inst.transport = proxyTransport
-	configuredTransport := &requestDiagnosticsTransport{base: proxyTransport, sourceRole: "configured"}
+	configuredTransport := &requestDiagnosticsTransport{base: proxyRoundTripper, sourceRole: "configured"}
 	if dynamicIssuer != nil {
 		dynamicIssuer.configuredTransport = configuredTransport
 	}

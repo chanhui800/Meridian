@@ -46,8 +46,8 @@ func TestPathTargetDASHProducesValidNamespacesAndSignedTemplates(t *testing.T) {
 				_, _ = io.WriteString(w, test.manifest)
 			}))
 			t.Cleanup(upstream.Close)
-			upstreamURL, _ := url.Parse(upstream.URL)
 			gateway := newPathTargetRegressionGateway(t)
+			upstreamURL, _ := url.Parse(gateway.publicURL(t, upstream.URL))
 			response, err := gateway.Client().Get(gateway.URL + "/_proxy/v1/http/" + upstreamURL.Host + "/media/manifest.mpd")
 			if err != nil {
 				t.Fatal(err)

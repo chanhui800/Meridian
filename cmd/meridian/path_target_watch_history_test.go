@@ -130,6 +130,7 @@ func TestWatchHistoryFixedSourceKeepsExistingHistoryAPI(t *testing.T) {
 
 func TestPathTargetWatchHistorySeparatesOriginsWithSameItemAndSession(t *testing.T) {
 	app := newTestApp(t)
+	pathTargetTestConfigureApp(t, app)
 	newOrigin := func(title string) *httptest.Server {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
@@ -173,7 +174,7 @@ func TestPathTargetWatchHistorySeparatesOriginsWithSameItemAndSession(t *testing
 		if body != nil {
 			method = http.MethodPost
 		}
-		req := httptest.NewRequest(method, "/"+origin.URL+path, bytes.NewReader(body))
+		req := httptest.NewRequest(method, "/"+pathTargetTestAliasURL(t, origin.URL)+path, bytes.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("X-Emby-Authorization", `MediaBrowser Token="synthetic-watch-token", Client="TestPlayer", DeviceId="same-device"`)
 		recorder := httptest.NewRecorder()
@@ -243,8 +244,8 @@ func TestPathTargetWatchHistorySeparatesOriginsWithSameItemAndSession(t *testing
 		t.Fatal("history response exposed a credential")
 	}
 	wantAddresses := map[string]string{
-		byTitle["Origin A Movie"].SourceKey: originA.URL,
-		byTitle["Origin B Movie"].SourceKey: originB.URL,
+		byTitle["Origin A Movie"].SourceKey: pathTargetTestAliasURL(t, originA.URL),
+		byTitle["Origin B Movie"].SourceKey: pathTargetTestAliasURL(t, originB.URL),
 	}
 	withoutAddresses := append([]WatchHistoryEntry(nil), history...)
 	for index, entry := range history {
@@ -277,6 +278,7 @@ func TestPathTargetWatchHistoryMountCanContainAPIResourceNames(t *testing.T) {
 func testPathTargetWatchHistorySeparateMounts(t *testing.T, mountA, mountB string) {
 	t.Helper()
 	app := newTestApp(t)
+	pathTargetTestConfigureApp(t, app)
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var mount, title string
 		switch {
@@ -327,7 +329,7 @@ func testPathTargetWatchHistorySeparateMounts(t *testing.T, mountA, mountB strin
 		if body != nil {
 			method = http.MethodPost
 		}
-		target, _ := url.Parse(origin.URL)
+		target, _ := url.Parse(pathTargetTestAliasURL(t, origin.URL))
 		target.Path = mount + path
 		req := httptest.NewRequest(method, pathTargetRouteURL(target), bytes.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")

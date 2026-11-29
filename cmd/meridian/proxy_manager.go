@@ -166,6 +166,7 @@ type ProxyManager struct {
 	dynamicRuntime               *dynamicRuntime
 	dynamicRouteKey              []byte
 	dynamicTransportFactory      dynamicTransportFactory
+	pathTargetDialer             dynamicDialContextFunc
 	dynamicAvailable             bool
 	dynamicPanelHost             string
 	dynamicPanelPort             int
@@ -507,16 +508,34 @@ func (pm *ProxyManager) buildDynamicSelfTargetPolicy() (*dynamicSelfTargetPolicy
 	panelHost := pm.dynamicPanelHost
 	panelPort := pm.dynamicPanelPort
 	interfaceAddrs := pm.dynamicInterfaceAddrs
-	pm.mu.RUnlock()
-	if !available {
-		return nil, nil
+	publicHosts := make([]string, 0, len(pm.publicHosts))
+	for host := range pm.publicHosts {
+		publicHosts = append(publicHosts, host)
 	}
-	if pm.database == nil {
+	pm.mu.RUnlock()
+	// Generic path-target egress uses the same public-address and self-target
+	// boundary as dynamic media capabilities, even when DYNAMIC_ROUTE_KEY is
+	// unset and those capabilities are disabled.
+	if panelPort < 1 || panelPort > 65535 {
+		if available {
+			return nil, fmt.Errorf("panel listener port must be between 1 and 65535")
+		}
+		panelPort = 1
+	}
+	var sites []Site
+	if pm.database != nil {
+		var err error
+		sites, err = pm.database.ListSites()
+		if err != nil {
+			return nil, fmt.Errorf("snapshot configured sites for self-target policy: %w", err)
+		}
+	} else if available {
 		return nil, fmt.Errorf("dynamic self-target policy requires proxy manager database state")
 	}
-	sites, err := pm.database.ListSites()
-	if err != nil {
-		return nil, fmt.Errorf("snapshot configured sites for dynamic self-target policy: %w", err)
+	if pm.database == nil {
+		for _, host := range publicHosts {
+			sites = append(sites, Site{PublicHost: host})
+		}
 	}
 	return newDynamicSelfTargetPolicy(panelHost, panelPort, sites, interfaceAddrs)
 }
