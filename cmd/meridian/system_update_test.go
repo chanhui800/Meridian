@@ -18,13 +18,62 @@ func TestReleaseVersionComparison(t *testing.T) {
 		{"v1.10.9", "v1.11.0", true},
 		{"v2.0.0", "v1.99.99", false},
 		{"dev", "v1.11.18", false},
-		{"v1.11.18-pre.1", "v1.11.18", false},
+		{"v1.11.18-pre.1", "v1.11.18", true},
+		{"v1.11.19-pre1", "v1.11.19", true},
+		{"v1.11.19", "v1.11.19-pre1", false},
+		{"v1.11.19-pre1", "v1.11.19-pre2", true},
+		{"v1.11.19-pre10", "v1.11.19-pre2", false},
 		{"", "v1.11.18", false},
 	}
 	for _, tc := range cases {
 		if got := versionLess(tc.a, tc.b); got != tc.want {
 			t.Errorf("versionLess(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.want)
 		}
+	}
+}
+
+func TestParseVersionPreRelease(t *testing.T) {
+	cases := []struct {
+		in       string
+		wantBase [3]int
+		wantPre  string
+		valid    bool
+	}{
+		{"v1.11.19-pre1", [3]int{1, 11, 19}, "pre1", true},
+		{"v1.11.19", [3]int{1, 11, 19}, "", true},
+		{"v1.11.19-pre10", [3]int{1, 11, 19}, "pre10", true},
+		{"v1.11.19-", [3]int{}, "", false},
+		{"v1.11.19-alpha", [3]int{1, 11, 19}, "alpha", true},
+		{"v1.11.18-pre", [3]int{1, 11, 18}, "pre", true},
+	}
+	for _, tc := range cases {
+		got, ok := parseVersion(tc.in)
+		if ok != tc.valid {
+			t.Errorf("parseVersion(%q) valid=%v want %v", tc.in, ok, tc.valid)
+			continue
+		}
+		if !ok {
+			continue
+		}
+		if got.major != tc.wantBase[0] || got.minor != tc.wantBase[1] || got.patch != tc.wantBase[2] || got.prerelease != tc.wantPre {
+			t.Errorf("parseVersion(%q) = %+v want base=%v pre=%q", tc.in, got, tc.wantBase, tc.wantPre)
+		}
+	}
+}
+
+func TestBuildSystemUpdateStatusPreReleaseToStable(t *testing.T) {
+	previous := appVersion
+	previousDetect := detectSystemUpdateDeployment
+	appVersion = "v1.11.19-pre1"
+	detectSystemUpdateDeployment = func() systemUpdateDeployment { return systemUpdateDeploymentUnknown }
+	t.Cleanup(func() {
+		appVersion = previous
+		detectSystemUpdateDeployment = previousDetect
+	})
+
+	status := buildSystemUpdateStatus("v1.11.19")
+	if !status.UpdateAvailable {
+		t.Fatalf("UpdateAvailable = false for pre-release -> stable, want true: %+v", status)
 	}
 }
 
