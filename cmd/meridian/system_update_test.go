@@ -45,8 +45,13 @@ func TestParseReleaseVersionParts(t *testing.T) {
 
 func TestBuildSystemUpdateStatus(t *testing.T) {
 	previous := appVersion
+	previousDetect := detectSystemUpdateDeployment
 	appVersion = "v1.11.18"
-	t.Cleanup(func() { appVersion = previous })
+	detectSystemUpdateDeployment = func() systemUpdateDeployment { return systemUpdateDeploymentUnknown }
+	t.Cleanup(func() {
+		appVersion = previous
+		detectSystemUpdateDeployment = previousDetect
+	})
 
 	status := buildSystemUpdateStatus("v1.11.19")
 	if status.CurrentVersion != "v1.11.18" {
@@ -72,6 +77,10 @@ func TestBuildSystemUpdateStatus(t *testing.T) {
 }
 
 func TestSystemUpdateApplyRejectedOutsideSystemd(t *testing.T) {
+	previousDetect := detectSystemUpdateDeployment
+	detectSystemUpdateDeployment = func() systemUpdateDeployment { return systemUpdateDeploymentUnknown }
+	t.Cleanup(func() { detectSystemUpdateDeployment = previousDetect })
+
 	app := newTestApp(t)
 	request := httptest.NewRequest(http.MethodPost, "/api/system/update", nil)
 	response := httptest.NewRecorder()

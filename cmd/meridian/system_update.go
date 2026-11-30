@@ -32,7 +32,8 @@ const (
 const systemUpdateRepository = "chanhui800/Meridian"
 
 // detectSystemUpdateDeployment reports how this Controller process is hosted.
-func detectSystemUpdateDeployment() systemUpdateDeployment {
+// It is a variable so tests can pin a deterministic deployment shape.
+var detectSystemUpdateDeployment = func() systemUpdateDeployment {
 	if _, err := os.Stat("/.dockerenv"); err == nil {
 		return systemUpdateDeploymentDocker
 	}
