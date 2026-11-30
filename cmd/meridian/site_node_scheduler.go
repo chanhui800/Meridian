@@ -501,6 +501,15 @@ func (d *DB) SaveSiteNodeSchedule(siteID int64, enabled bool, mode string, fixed
 	if oldApplied.Valid {
 		nodeIDs = append(nodeIDs, oldApplied.Int64)
 	}
+	if enabled {
+		// Re-enabling scheduling puts the site back into rotation. Clear any
+		// stale force-stop tombstones so a route that is (re)assigned to this
+		// node is not immediately stopped by a leftover revocation. This mirrors
+		// SetSiteEnabled, which already drops tombstones for a re-enabled site.
+		if _, err := tx.Exec("DELETE FROM agent_route_revocations WHERE site_id=?", siteID); err != nil {
+			return SiteNodeSchedule{}, err
+		}
+	}
 	if err := markAgentConfigsDirtyForNodeIDsTx(tx, nodeIDs...); err != nil {
 		return SiteNodeSchedule{}, err
 	}
@@ -1596,7 +1605,11 @@ func (a *App) buildAgentConfigForRequest(ctx context.Context, token string, now 
 		config.ListenFamily = ""
 		config.ListenInterface = ""
 	}
-	forceRows, forceErr := tx.Query("SELECT site_id FROM agent_route_revocations WHERE node_id=? ORDER BY site_id", node.ID)
+	// ForceStopSiteIDs is a one-shot command: once the Agent acknowledges a
+	// revocation it has already stopped the route, so do not re-send it. Keeping
+	// acknowledged tombstones out of the command set also prevents a re-enabled
+	// site that is back in Routes from being force-stopped right after apply.
+	forceRows, forceErr := tx.Query("SELECT site_id FROM agent_route_revocations WHERE node_id=? AND acked_at_ms<=0 ORDER BY site_id", node.ID)
 	if forceErr != nil {
 		return AgentRuntimeConfig{}, forceErr
 	}
