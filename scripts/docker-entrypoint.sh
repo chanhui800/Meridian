@@ -140,7 +140,24 @@ if [ "$setup_generated" -eq 1 ]; then
     printf '请打开面板创建管理员；以后可用 docker compose logs meridian 查找此令牌。\n\n'
 fi
 
+# su-exec drops supplementary groups, so the panel cannot reach a mounted
+# Docker socket through the docker group. When the socket is present, run the
+# app with the socket's group as its primary group instead. The app user is
+# still the owner of the data directory, so data access is unaffected.
+primary_group="$meridian_group"
+if [ -S /var/run/docker.sock ]; then
+    docker_gid=$(stat -c '%g' /var/run/docker.sock 2>/dev/null || echo 0)
+    if [ -n "$docker_gid" ] && [ "$docker_gid" != "0" ] 2>/dev/null; then
+        group_name=$(getent group "$docker_gid" | cut -d: -f1)
+        if [ -z "$group_name" ]; then
+            addgroup -g "$docker_gid" docker 2>/dev/null || true
+            group_name=docker
+        fi
+        primary_group="$group_name"
+    fi
+fi
+
 if [ "$(id -u)" -eq 0 ]; then
-    exec su-exec "$meridian_user:$meridian_group" "$@"
+    exec su-exec "$meridian_user:$primary_group" "$@"
 fi
 exec "$@"
