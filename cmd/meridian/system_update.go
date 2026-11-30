@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"runtime"
@@ -166,7 +167,11 @@ func buildSystemUpdateStatus(latestVersion string) systemUpdateStatus {
 	case systemUpdateDeploymentBinary:
 		status.UpdateSupported = true
 	case systemUpdateDeploymentDocker:
-		status.ManualCommand = "docker pull ghcr.io/chanhui800/meridian:" + latestVersion
+		if dockerSelfUpdateSupported() {
+			status.UpdateSupported = true
+		} else {
+			status.ManualCommand = "docker pull ghcr.io/chanhui800/meridian:" + latestVersion
+		}
 	default:
 		status.ManualCommand = "Run install.sh update to upgrade this installation."
 	}
@@ -203,6 +208,10 @@ func (a *App) handleSystemUpdateApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	deployment := detectSystemUpdateDeployment()
+	if deployment == systemUpdateDeploymentDocker && dockerSelfUpdateSupported() {
+		a.handleSystemUpdateApplyDocker(w, r)
+		return
+	}
 	if deployment != systemUpdateDeploymentBinary {
 		a.jsonErr(w, http.StatusConflict, "online update is only available for a systemd binary installation")
 		return
@@ -230,6 +239,37 @@ func (a *App) handleSystemUpdateApply(w http.ResponseWriter, r *http.Request) {
 		"updating":       true,
 		"target_version": latest,
 	})
+}
+
+func (a *App) handleSystemUpdateApplyDocker(w http.ResponseWriter, r *http.Request) {
+	latest, err := fetchSystemUpdateLatestVersion(r.Context())
+	if err != nil {
+		a.jsonErr(w, http.StatusBadGateway, "failed to check for updates")
+		return
+	}
+	current := strings.TrimSpace(appVersion)
+	if _, ok := parseReleaseVersionParts(current); !ok {
+		a.jsonErr(w, http.StatusConflict, "this build cannot update itself")
+		return
+	}
+	if !versionLess(current, latest) {
+		a.jsonErr(w, http.StatusConflict, "already on the latest version")
+		return
+	}
+	a.jsonOK(w, map[string]interface{}{
+		"updating":       true,
+		"target_version": latest,
+	})
+	// Recreating the container destroys this process, so the pull + recreate
+	// must run detached after the response has been delivered.
+	go func() {
+		time.Sleep(1500 * time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer cancel()
+		if err := applyDockerUpdate(ctx, latest); err != nil {
+			log.Printf("docker self-update to %s failed: %v", latest, err)
+		}
+	}()
 }
 
 func applyControllerUpdate(ctx context.Context, version string) error {

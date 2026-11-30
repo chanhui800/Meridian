@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -87,5 +88,47 @@ func TestSystemUpdateMethodDispatch(t *testing.T) {
 	app.handleSystemUpdate(response, request)
 	if response.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("PUT /api/system/update status = %d, want %d", response.Code, http.StatusMethodNotAllowed)
+	}
+}
+
+func TestDockerSelfContainerReferenceFromEnvironment(t *testing.T) {
+	t.Setenv("MERIDIAN_SELF_CONTAINER", "meridian")
+	if got := dockerSelfContainerReference(); got != "meridian" {
+		t.Fatalf("dockerSelfContainerReference() = %q, want %q", got, "meridian")
+	}
+}
+
+func TestDockerSelfContainerReferenceEmptyWithoutEnvironment(t *testing.T) {
+	t.Setenv("MERIDIAN_SELF_CONTAINER", "")
+	// On a non-Docker host there is no /proc/self/mountinfo Docker entry, so the
+	// reference should stay empty rather than fabricate a container.
+	if got := dockerSelfContainerReference(); got != "" {
+		t.Fatalf("dockerSelfContainerReference() = %q, want empty", got)
+	}
+}
+
+func TestDockerJSONObject(t *testing.T) {
+	object, err := dockerJSONObject(json.RawMessage(`{"Image":"x","Env":["a=b"]}`))
+	if err != nil {
+		t.Fatalf("dockerJSONObject(valid) error: %v", err)
+	}
+	if object["Image"] != "x" {
+		t.Fatalf("dockerJSONObject(valid) Image = %v, want x", object["Image"])
+	}
+
+	if _, err := dockerJSONObject(json.RawMessage(``)); err == nil {
+		t.Fatalf("dockerJSONObject(empty) should fail")
+	}
+	if _, err := dockerJSONObject(json.RawMessage(`{`)); err == nil {
+		t.Fatalf("dockerJSONObject(invalid) should fail")
+	}
+}
+
+func TestDockerSelfUpdateUnavailableWithoutSocket(t *testing.T) {
+	// The local Unix socket does not exist in the test environment, and no
+	// container reference can be discovered. The capability must therefore be
+	// reported as unavailable rather than half-configured.
+	if dockerSelfUpdateSupported() {
+		t.Fatalf("dockerSelfUpdateSupported() = true without a Docker socket")
 	}
 }
