@@ -146,10 +146,23 @@ function restoreNodesFocus(identity) {
   if (element && !element.disabled && typeof element.focus === 'function') element.focus({ preventScroll: true });
 }
 
+function siteRouteCleanupPending(site) {
+  if (!site) return false;
+  const inactive = site.site_enabled === false || site.enabled !== true;
+  return inactive && (String(site.dns_status || 'disabled') !== 'disabled'
+    || Number(site.applied_node_id || 0) > 0
+    || Number(site.desired_node_id || 0) > 0);
+}
+
 function siteScheduleFeedback(site, now = Date.now()) {
   const enabled = site?.enabled === true;
   const lastError = String(site?.last_error || '').trim();
   const pendingSince = Number(site?.config_pending_since_ms || 0);
+  if (siteRouteCleanupPending(site)) {
+    if (lastError) return { kind: 'error', className: 'is-error', text: `节点路由或 DNS 清理失败：${lastError}` };
+    return { kind: 'pending', className: 'is-pending', text: '正在撤销节点路由并清理 DNS' };
+  }
+  if (site?.site_enabled === false) return { kind: 'disabled', className: '', text: '站点已停用，调度设置已保留' };
   if (!enabled) return { kind: 'disabled', className: '', text: '未启用节点调度，继续使用主控入口' };
 
   // The scheduler uses this readiness error while an Agent is still fetching
@@ -539,6 +552,7 @@ function renderSiteSchedules() {
     const savedEnabled = site.enabled === true;
     const dirty = !!draft;
     const feedback = siteScheduleFeedback(site);
+    const cleanupPending = siteRouteCleanupPending(site);
     const stateLabel = dirty
       ? `${savedEnabled ? '调度已启用' : '使用主控入口'} · 待保存`
       : (feedback.kind === 'pending' || feedback.kind === 'warning' || feedback.kind === 'error'
@@ -549,9 +563,23 @@ function renderSiteSchedules() {
     const dirtyNote = dirty ? '<small class="node-site-dirty">当前修改尚未保存，保存后才会生效</small>' : '';
     const open = siteScheduleOpen.has(id);
     const saving = siteScheduleSaving.has(id);
-    const compactStatus = dirty ? '待保存' : ({ pending: '配置应用中', warning: '等待时间较长', error: '调度异常', ready: '已启用', disabled: '主控模式' }[feedback.kind] || '—');
+    const compactStatus = dirty ? '待保存' : (cleanupPending
+      ? feedback.kind === 'error' ? '清理失败' : '撤销中'
+      : ({ pending: '配置应用中', warning: '等待时间较长', error: '调度异常', ready: '已启用', disabled: site?.site_enabled === false ? '站点已停用' : '主控模式' }[feedback.kind] || '—'));
+    const appliedNodeName = esc(site.applied_node_name || nodeName(site.applied_node_id));
+    const routeDestination = cleanupPending
+      ? `正在撤销 · ${appliedNodeName}`
+      : savedEnabled ? (site.site_enabled === false ? '站点已停用' : appliedNodeName) : '主控入口';
+    const routePolicy = cleanupPending ? '清理中' : savedEnabled ? (site.mode === 'fixed' ? '固定节点' : '跟随全局') : '—';
+    const routeEditorStatus = cleanupPending
+      ? `原节点 ${appliedNodeName} · 正在撤销路由 · DNS ${esc(site.dns_status || 'waiting')}`
+      : savedEnabled && site.site_enabled === false
+        ? '站点已停用 · 节点调度偏好已保留'
+        : savedEnabled
+          ? `期望 ${esc(site.desired_node_name || nodeName(site.desired_node_id))} · 生效 ${appliedNodeName}${site.applied_node_port ? ` :${esc(site.applied_node_port)}` : ''} · DNS ${esc(site.dns_status || 'disabled')}`
+          : site.site_enabled === false ? '站点已停用 · 节点调度未启用' : '主控模式 · 节点调度未启用';
     return `<article class="node-site-row route-row" data-site-id="${id}">
-      <div class="route-summary"><div class="route-identity"><strong>${esc(site.site_name)}</strong><span class="console-mono">${esc(site.public_host || '未配置域名')}</span></div><div class="route-destination"><strong>${savedEnabled ? esc(site.applied_node_name || nodeName(site.applied_node_id)) : '主控入口'}</strong>${savedEnabled && Number(site.desired_node_id) !== Number(site.applied_node_id) ? `<small>正在切换至 ${esc(site.desired_node_name || nodeName(site.desired_node_id))}</small>` : ''}</div><span class="route-policy">${savedEnabled ? (site.mode === 'fixed' ? '固定节点' : '跟随全局') : '—'}</span><span class="console-status route-state is-${dirty || feedback.kind === 'pending' || feedback.kind === 'warning' ? 'warning' : feedback.kind === 'error' ? 'error' : savedEnabled ? 'online' : 'muted'}" data-role="site-state" aria-label="${esc(stateLabel)}">${compactStatus}</span><button type="button" class="console-button route-edit-button" data-action="edit-site" aria-expanded="${open}" aria-controls="site-editor-${id}">${open ? '收起' : '调整'}</button></div>
+      <div class="route-summary"><div class="route-identity"><strong>${esc(site.site_name)}</strong><span class="console-mono">${esc(site.public_host || '未配置域名')}</span></div><div class="route-destination"><strong>${routeDestination}</strong>${!cleanupPending && savedEnabled && site.site_enabled !== false && Number(site.desired_node_id) !== Number(site.applied_node_id) ? `<small>正在切换至 ${esc(site.desired_node_name || nodeName(site.desired_node_id))}</small>` : ''}</div><span class="route-policy">${routePolicy}</span><span class="console-status route-state is-${dirty || feedback.kind === 'pending' || feedback.kind === 'warning' ? 'warning' : feedback.kind === 'error' ? 'error' : feedback.kind === 'disabled' || !savedEnabled ? 'muted' : 'online'}" data-role="site-state" aria-label="${esc(stateLabel)}">${compactStatus}</span><button type="button" class="console-button route-edit-button" data-action="edit-site" aria-expanded="${open}" aria-controls="site-editor-${id}">${open ? '收起' : '调整'}</button></div>
       <div class="route-editor" id="site-editor-${id}" ${open ? '' : 'hidden'}>
         <div class="route-editor-heading"><strong>调整 ${esc(site.site_name)} 的访问出口</strong><span class="console-muted">保存后生效</span></div>
         <div class="route-editor-fields">
@@ -559,7 +587,7 @@ function renderSiteSchedules() {
           <label class="route-field">调度方式<select class="form-input" data-field="mode" ${formEnabled && !saving ? '' : 'disabled'}><option value="global" ${view.mode !== 'fixed' ? 'selected' : ''}>跟随全局调度</option><option value="fixed" ${view.mode === 'fixed' ? 'selected' : ''}>固定节点</option></select></label>
           <label class="route-field">固定节点<select class="form-input" data-field="fixed-node" ${formEnabled && view.mode === 'fixed' && !saving ? '' : 'disabled'}><option value="">选择节点</option>${nodeOptions}</select></label>
         </div>
-        <div class="node-site-status"><span>${savedEnabled ? `期望 ${esc(site.desired_node_name || nodeName(site.desired_node_id))} · 生效 ${esc(site.applied_node_name || nodeName(site.applied_node_id))}${site.applied_node_port ? ` :${esc(site.applied_node_port)}` : ''} · DNS ${esc(site.dns_status || 'disabled')}` : '主控模式 · 节点调度未启用'}</span>${savedEnabled && site.agent_last_request_at_ms ? `<small>最近请求 ${esc(meridianFormatDateTime(site.agent_last_request_at_ms))} · ${Number(site.agent_request_count || 0)} 次 · HTTP ${Number(site.agent_last_status || 0)}</small>` : ''}${error}${dirtyNote}</div>
+        <div class="node-site-status"><span>${routeEditorStatus}</span>${savedEnabled && site.agent_last_request_at_ms ? `<small>最近请求 ${esc(meridianFormatDateTime(site.agent_last_request_at_ms))} · ${Number(site.agent_request_count || 0)} 次 · HTTP ${Number(site.agent_last_status || 0)}</small>` : ''}${error}${dirtyNote}</div>
         <div class="route-editor-actions"><button type="button" class="console-button" data-action="cancel-site" ${saving ? 'disabled' : ''}>取消修改</button><button type="button" class="console-button is-primary" data-action="save-site" ${saving ? 'disabled' : ''}>${saving ? '保存中…' : '保存站点设置'}</button></div>
       </div>
     </article>`;

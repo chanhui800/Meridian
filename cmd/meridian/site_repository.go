@@ -917,10 +917,14 @@ func (d *DB) SetSiteEnabled(id int64, enabled bool) error {
 	nowMS := time.Now().UnixMilli()
 	if _, err := tx.Exec(`UPDATE site_node_schedules
 		SET config_hash='',
+			dns_status=CASE WHEN ?=0 AND (enabled=1 OR desired_node_id IS NOT NULL OR applied_node_id IS NOT NULL OR
+				COALESCE(cf_zone_id,'')<>'' OR COALESCE(cf_record_id,'')<>'' OR COALESCE(cf_record_type,'')<>'' OR
+				COALESCE(applied_address,'')<>'' OR dns_status<>'disabled') THEN 'waiting' ELSE dns_status END,
+			last_error=CASE WHEN ?=0 THEN '' ELSE last_error END,
 			config_pending_since_ms=CASE WHEN enabled=1 AND ?=1 THEN ? ELSE 0 END,
 			schedule_revision=schedule_revision+1,
 			updated_at_ms=?
-		WHERE site_id=?`, value, nowMS, nowMS, id); err != nil {
+		WHERE site_id=?`, value, value, value, nowMS, nowMS, id); err != nil {
 		return err
 	}
 	if enabled {

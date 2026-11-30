@@ -549,6 +549,9 @@ func readinessError(kind string, err error) error {
 // to receive traffic. A node-level hash can still match while a newly moved
 // site is waiting for the Agent to fetch and apply its next configuration.
 func siteScheduleConfigReady(schedule SiteNodeSchedule, node ControlNode) bool {
+	if !schedule.Enabled || !schedule.SiteEnabled {
+		return false
+	}
 	if schedule.UpstreamMode == upstreamModePathTarget && !agentSupportsPathTargetUpstream(node.AgentVersion) {
 		return false
 	}
