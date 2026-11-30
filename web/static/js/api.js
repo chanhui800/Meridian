@@ -151,8 +151,6 @@ const API = {
   savePanelSettings(data) { return this.request('POST', '/api/panel-settings', data); },
   requestPanelCertificate(data) { return this.request('POST', '/api/panel-certificate/issue', data); },
   restartSystem() { return this.request('POST', '/api/system/restart', {}); },
-  systemUpdate() { return this.request('GET', '/api/system/update'); },
-  applySystemUpdate() { return this.request('POST', '/api/system/update', {}); },
   async exportBackup(password, includeTLS) {
     const res = await fetch('/api/backup/export', {
       method: 'POST',

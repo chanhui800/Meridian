@@ -318,7 +318,6 @@ func main() {
 	mux.HandleFunc("/api/panel-settings", cors(app.authMiddleware(app.handlePanelSettings)))
 	mux.HandleFunc("/api/panel-certificate/issue", cors(app.authMiddleware(app.handlePanelCertificateIssue)))
 	mux.HandleFunc("/api/system/restart", cors(app.authMiddleware(app.handleSystemRestart)))
-	mux.HandleFunc("/api/system/update", cors(app.authMiddleware(app.handleSystemUpdate)))
 	mux.HandleFunc("/api/backup/export", cors(app.authMiddleware(app.handleBackupExport)))
 	mux.HandleFunc("/api/backup/restore", cors(app.authMiddleware(app.handleBackupRestore)))
 	mux.HandleFunc("/api/sites", cors(app.authMiddleware(app.handleSites)))

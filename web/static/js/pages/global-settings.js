@@ -75,7 +75,7 @@ function globalSettingsNav(active) {
   const current = id => active === id ? ' aria-current="page"' : '';
   const button = (id, label) => `<button type="button" class="settings-nav-item ${active === id ? 'active' : ''}" data-settings-section="${id}"${current(id)}>${label}</button>`;
   return `<nav class="settings-section-nav settings-category-nav" aria-label="设置分类">
-    ${button('system-ui', '基础设置')}${button('logs', '日志')}${button('update', '更新')}
+    ${button('system-ui', '基础设置')}${button('logs', '日志')}
     <a href="#settings-tmdb" class="settings-nav-item ${active === 'tmdb' ? 'active' : ''}"${current('tmdb')}>媒体资料</a>
     <a href="#settings-tls" class="settings-nav-item ${active === 'tls' ? 'active' : ''}"${current('tls')}>TLS 与域名</a>
     <a href="#telegram-report" class="settings-nav-item ${active === 'telegram' ? 'active' : ''}"${current('telegram')}>通知</a>
@@ -86,87 +86,6 @@ function globalSettingsNav(active) {
 
 function settingsPageFrame(active, title, description, content) {
   return `<div class="console-page settings-console"><header class="console-heading"><div><p class="console-eyebrow">面板管理</p><h1>${esc(title)}</h1><p class="console-lead">${esc(description)}</p></div></header>${globalSettingsNav(active)}<div class="settings-content">${content}</div></div>`;
-}
-
-function renderUpdateForm() {
-  return `<section class="console-panel settings-panel">
-    <header><h2>检查更新</h2><span class="console-status is-online">版本信息</span></header>
-    <p class="settings-panel-help">查看当前安装版本与最新正式版。有新版时，systemd 二进制安装可在此一键在线更新；Docker 部署需按提示在宿主机执行命令。</p>
-    <div class="update-status-box" id="update-status" role="status">正在检查更新…</div>
-    <div class="settings-save-bar">
-      <button class="console-button" type="button" id="update-check">检查更新</button>
-      <button class="console-button is-primary" type="button" id="update-apply" hidden>更新到最新版</button>
-    </div>
-  </section>`;
-}
-
-function renderUpdateStatus(status) {
-  if (!status || !status.latest_version) {
-    return '<p class="settings-panel-help">无法获取最新版本信息，请稍后重试。</p>';
-  }
-  const current = status.current_version || '未知';
-  const latest = status.latest_version;
-  if (!status.update_available) {
-    return `<p class="settings-panel-help">当前已是最新版本（${esc(current)}）。</p>`;
-  }
-  let action = '';
-  if (status.update_supported) {
-    action = '';
-  } else if (status.manual_command) {
-    action = `<p class="settings-panel-help">此部署方式无法在面板内自动更新，请在宿主机执行：</p><pre class="update-command">${esc(status.manual_command)}</pre>`;
-  }
-  return `<p class="settings-panel-help">发现新版本 <strong>${esc(latest)}</strong>（当前 ${esc(current)}）。</p>${action}`;
-}
-
-function bindUpdateForm(root) {
-  const statusBox = root.querySelector('#update-status');
-  const checkButton = root.querySelector('#update-check');
-  const applyButton = root.querySelector('#update-apply');
-  let latestStatus = null;
-
-  const paint = () => {
-    if (!statusBox) return;
-    statusBox.innerHTML = renderUpdateStatus(latestStatus);
-    if (applyButton) {
-      applyButton.hidden = !(latestStatus && latestStatus.update_available && latestStatus.update_supported);
-    }
-  };
-
-  const check = async () => {
-    if (checkButton) checkButton.disabled = true;
-    if (statusBox) statusBox.innerHTML = '正在检查更新…';
-    try {
-      latestStatus = await API.systemUpdate();
-      paint();
-    } catch (error) {
-      if (statusBox) statusBox.innerHTML = `<p class="settings-panel-help">检查更新失败：${esc(error.message)}</p>`;
-      if (applyButton) applyButton.hidden = true;
-    } finally {
-      if (checkButton) checkButton.disabled = false;
-    }
-  };
-
-  if (checkButton) checkButton.onclick = check;
-  if (applyButton) {
-    applyButton.onclick = async () => {
-      const target = latestStatus && latestStatus.latest_version;
-      if (!target) return;
-      if (!window.confirm(`确定更新到 ${target}？更新完成后服务会自动重启。`)) return;
-      applyButton.disabled = true;
-      applyButton.textContent = '正在更新…';
-      try {
-        await API.applySystemUpdate();
-        Toast.success('更新已开始，服务正在重启…');
-        setTimeout(() => window.location.reload(), 6000);
-      } catch (error) {
-        Toast.error(error.message);
-        applyButton.disabled = false;
-        applyButton.textContent = '更新到最新版';
-      }
-    };
-  }
-
-  check();
 }
 
 function backupPasswordField(id, label) {
@@ -320,19 +239,7 @@ async function loadGlobalSettings(page = document.getElementById('page-global-se
 }
 
 function paintGlobalSettings(page = document.getElementById('page-global-settings')) {
-  if (!page) return;
-  if (globalSettingsSection === 'update') {
-    const updateNav = page.querySelector('.settings-section-nav');
-    if (updateNav) updateNav.outerHTML = globalSettingsNav('update');
-    bindGlobalSettingsNav(page);
-    const updateContent = page.querySelector('.settings-content');
-    if (updateContent) {
-      updateContent.innerHTML = renderUpdateForm();
-      bindUpdateForm(updateContent);
-    }
-    return;
-  }
-  if (!globalSettingsCache) return;
+  if (!globalSettingsCache || !page) return;
   const nav = page.querySelector('.settings-section-nav');
   if (nav) nav.outerHTML = globalSettingsNav(globalSettingsSection);
   bindGlobalSettingsNav(page);
