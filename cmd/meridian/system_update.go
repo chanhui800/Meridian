@@ -263,6 +263,7 @@ func (a *App) handleSystemUpdateApplyDocker(w http.ResponseWriter, r *http.Reque
 	})
 	// Recreating the container destroys this process, so the pull + recreate
 	// must run detached after the response has been delivered.
+	// #nosec G118 -- the request context is gone by the time the detached pull runs.
 	go func() {
 		time.Sleep(1500 * time.Millisecond)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
@@ -309,6 +310,7 @@ func applyControllerUpdate(ctx context.Context, version string) error {
 	if err != nil {
 		return err
 	}
+	// #nosec G302 -- the staged controller binary must be executable.
 	if err := os.Chmod(tmpPath, 0o755); err != nil {
 		return err
 	}
@@ -351,6 +353,7 @@ func downloadControllerReleaseBinary(ctx context.Context, version, asset, destin
 	if response.StatusCode != http.StatusOK {
 		return fmt.Errorf("controller release download returned %s", response.Status)
 	}
+	// #nosec G304 -- destination is a process-owned temporary path from os.CreateTemp.
 	out, err := os.Create(destination)
 	if err != nil {
 		return err
@@ -361,6 +364,7 @@ func downloadControllerReleaseBinary(ctx context.Context, version, asset, destin
 }
 
 func fileSHA256(path string) (string, error) {
+	// #nosec G304 -- path is a process-owned temporary file.
 	file, err := os.Open(path)
 	if err != nil {
 		return "", err
@@ -374,11 +378,13 @@ func fileSHA256(path string) (string, error) {
 }
 
 func copyFile(source, destination string) error {
+	// #nosec G304 -- source is a process-owned temporary file.
 	input, err := os.Open(source)
 	if err != nil {
 		return err
 	}
 	defer input.Close()
+	// #nosec G304 G302 -- destination is the staged executable path and needs the exec bit.
 	output, err := os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o755)
 	if err != nil {
 		return err
