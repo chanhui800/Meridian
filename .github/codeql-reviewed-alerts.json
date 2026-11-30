@@ -17,7 +17,7 @@
       "files": [
         {
           "path": "cmd/meridian/main.go",
-          "sha256": "12c689f0a5dfa6e12808e706429748c38cc1d31cc8333652e1740721efd55c67"
+          "sha256": "09163440e3cc1cd9c5a5936b8114d8c92f5a0fe1a0657e69b9b72a355c583d64"
         },
         {
           "path": "cmd/meridian/app_http.go",
