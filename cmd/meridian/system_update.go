@@ -65,18 +65,97 @@ func parseReleaseVersionParts(version string) ([3]int, bool) {
 	return out, true
 }
 
+type parsedVersion struct {
+	major      int
+	minor      int
+	patch      int
+	prerelease string
+}
+
+// parseVersion parses a version tag with an optional pre-release suffix such as
+// v1.11.19-pre1. A stable release of the same base sorts after every
+// pre-release, so a test build can update in place to the formal release.
+func parseVersion(version string) (parsedVersion, bool) {
+	var out parsedVersion
+	version = strings.TrimSpace(version)
+	if !strings.HasPrefix(version, "v") {
+		return out, false
+	}
+	rest := strings.TrimPrefix(version, "v")
+	base := rest
+	if idx := strings.Index(rest, "-"); idx >= 0 {
+		base = rest[:idx]
+		out.prerelease = rest[idx+1:]
+		if out.prerelease == "" {
+			return out, false
+		}
+	}
+	parts := strings.Split(base, ".")
+	if len(parts) != 3 {
+		return out, false
+	}
+	var nums [3]int
+	for i, part := range parts {
+		if part == "" {
+			return out, false
+		}
+		value, err := strconv.Atoi(part)
+		if err != nil || value < 0 {
+			return out, false
+		}
+		nums[i] = value
+	}
+	out.major, out.minor, out.patch = nums[0], nums[1], nums[2]
+	return out, true
+}
+
 func versionLess(a, b string) bool {
-	pa, okA := parseReleaseVersionParts(a)
-	pb, okB := parseReleaseVersionParts(b)
+	pa, okA := parseVersion(a)
+	pb, okB := parseVersion(b)
 	if !okA || !okB {
 		return false
 	}
-	for i := 0; i < 3; i++ {
-		if pa[i] != pb[i] {
-			return pa[i] < pb[i]
+	if pa.major != pb.major {
+		return pa.major < pb.major
+	}
+	if pa.minor != pb.minor {
+		return pa.minor < pb.minor
+	}
+	if pa.patch != pb.patch {
+		return pa.patch < pb.patch
+	}
+	return prereleaseLess(pa.prerelease, pb.prerelease)
+}
+
+func prereleaseLess(a, b string) bool {
+	if a == b {
+		return false
+	}
+	if a == "" {
+		return false
+	}
+	if b == "" {
+		return true
+	}
+	an, aok := prereleaseNumber(a)
+	bn, bok := prereleaseNumber(b)
+	if aok && bok {
+		if an != bn {
+			return an < bn
 		}
 	}
-	return false
+	return a < b
+}
+
+func prereleaseNumber(s string) (int, bool) {
+	if !strings.HasPrefix(s, "pre") {
+		return 0, false
+	}
+	value, err := strconv.Atoi(strings.TrimPrefix(s, "pre"))
+	if err != nil || value < 0 {
+		return 0, false
+	}
+	return value, true
 }
 
 func controllerReleaseAssetName(goos, goarch string) (string, error) {
@@ -156,7 +235,7 @@ type systemUpdateStatus struct {
 func buildSystemUpdateStatus(latestVersion string) systemUpdateStatus {
 	current := strings.TrimSpace(appVersion)
 	deployment := detectSystemUpdateDeployment()
-	_, currentValid := parseReleaseVersionParts(current)
+	_, currentValid := parseVersion(current)
 	updateAvailable := currentValid && versionLess(current, latestVersion)
 	status := systemUpdateStatus{
 		CurrentVersion:  current,
@@ -223,7 +302,7 @@ func (a *App) handleSystemUpdateApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	current := strings.TrimSpace(appVersion)
-	if _, ok := parseReleaseVersionParts(current); !ok {
+	if _, ok := parseVersion(current); !ok {
 		a.jsonErr(w, http.StatusConflict, "this build cannot update itself")
 		return
 	}
@@ -249,7 +328,7 @@ func (a *App) handleSystemUpdateApplyDocker(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	current := strings.TrimSpace(appVersion)
-	if _, ok := parseReleaseVersionParts(current); !ok {
+	if _, ok := parseVersion(current); !ok {
 		a.jsonErr(w, http.StatusConflict, "this build cannot update itself")
 		return
 	}

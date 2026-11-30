@@ -166,7 +166,6 @@ function bindUpdateForm(root) {
     };
   }
 
-  check();
 }
 
 function backupPasswordField(id, label) {
