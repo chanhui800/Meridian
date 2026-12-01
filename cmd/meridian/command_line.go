@@ -43,6 +43,11 @@ func runCommandLine(args []string, input io.Reader, output io.Writer) (bool, err
 			return true, errors.New("healthcheck command does not accept arguments")
 		}
 		return true, runHealthcheckCommand()
+	case "--docker-update-takeover":
+		if len(args) != 1 {
+			return true, errors.New("docker-update-takeover command does not accept arguments")
+		}
+		return true, runDockerUpdateTakeoverCommand()
 	case "admin":
 		return true, runAdminCommand(args[1:], input, output)
 	default:

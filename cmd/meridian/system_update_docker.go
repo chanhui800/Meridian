@@ -232,24 +232,65 @@ func applyDockerUpdate(ctx context.Context, version string) error {
 	createBody["HostConfig"] = hostConfig
 
 	// Create the replacement under a temporary name first so a failed create
-	// leaves the running container untouched. Only after the new container has
-	// been created do we remove the old one and rename the replacement back to
-	// the configured name.
+	// leaves the running container untouched. The replacement must not be
+	// started from inside this process: this process lives in the old container,
+	// so removing or stopping the old container would kill the orchestrator
+	// before it can rename and start the replacement. Instead, a short-lived
+	// helper container performs the stop/remove/rename/start sequence through
+	// the same Docker socket, detached from the old container's lifecycle.
 	tempName := name + "-update-" + strconv.FormatInt(time.Now().UnixNano(), 36)
 	created, err := dockerCreateContainer(ctx, apiPrefix, tempName, createBody)
 	if err != nil {
 		return err
 	}
-	if err := dockerRemoveContainer(ctx, apiPrefix, inspected.ID); err != nil {
+
+	helperName := tempName + "-helper"
+	helperBody := map[string]interface{}{
+		"Image": imageRef,
+		"Env": []string{
+			"MERIDIAN_TAKEOVER_OLD=" + inspected.ID,
+			"MERIDIAN_TAKEOVER_NEW=" + created,
+			"MERIDIAN_TAKEOVER_NAME=" + name,
+		},
+		"Cmd": []string{"./meridian", "--docker-update-takeover"},
+		"HostConfig": map[string]interface{}{
+			"Binds":      []string{dockerSocketPath + ":" + dockerSocketPath + ":rw"},
+			"AutoRemove": true,
+		},
+	}
+	helper, err := dockerCreateContainer(ctx, apiPrefix, helperName, helperBody)
+	if err != nil {
 		return err
 	}
-	if err := dockerRenameContainer(ctx, apiPrefix, created, name); err != nil {
+	return dockerStartContainer(ctx, apiPrefix, helper)
+}
+
+// runDockerUpdateTakeoverCommand is the hidden helper entrypoint used during a
+// Docker self-update. It runs in a detached helper container so the operations
+// below survive the removal of the container that requested the update.
+func runDockerUpdateTakeoverCommand() error {
+	oldReference := strings.TrimSpace(os.Getenv("MERIDIAN_TAKEOVER_OLD"))
+	newReference := strings.TrimSpace(os.Getenv("MERIDIAN_TAKEOVER_NEW"))
+	finalName := strings.TrimSpace(os.Getenv("MERIDIAN_TAKEOVER_NAME"))
+	if oldReference == "" || newReference == "" || finalName == "" {
+		return errors.New("docker update takeover requires MERIDIAN_TAKEOVER_OLD, MERIDIAN_TAKEOVER_NEW and MERIDIAN_TAKEOVER_NAME")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	apiPrefix, err := dockerAPIPrefix(ctx)
+	if err != nil {
 		return err
 	}
-	if err := dockerStartContainer(ctx, apiPrefix, created); err != nil {
+	if err := dockerStopContainer(ctx, apiPrefix, oldReference, 10); err != nil {
 		return err
 	}
-	return nil
+	if err := dockerRemoveContainer(ctx, apiPrefix, oldReference); err != nil {
+		return err
+	}
+	if err := dockerRenameContainer(ctx, apiPrefix, newReference, finalName); err != nil {
+		return err
+	}
+	return dockerStartContainer(ctx, apiPrefix, newReference)
 }
 
 func dockerJSONObject(raw json.RawMessage) (map[string]interface{}, error) {
@@ -344,6 +385,21 @@ func dockerStartContainer(ctx context.Context, apiPrefix, reference string) erro
 	requestCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	response, err := dockerAPIRequest(requestCtx, http.MethodPost, apiPrefix+"/containers/"+url.PathEscape(reference)+"/start", nil, "")
+	if err != nil {
+		return err
+	}
+	response.Body.Close()
+	return nil
+}
+
+func dockerStopContainer(ctx context.Context, apiPrefix, reference string, timeoutSeconds int) error {
+	requestCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	path := apiPrefix + "/containers/" + url.PathEscape(reference) + "/stop"
+	if timeoutSeconds > 0 {
+		path += fmt.Sprintf("?t=%d", timeoutSeconds)
+	}
+	response, err := dockerAPIRequest(requestCtx, http.MethodPost, path, nil, "")
 	if err != nil {
 		return err
 	}

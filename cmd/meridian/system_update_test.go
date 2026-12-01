@@ -190,3 +190,12 @@ func TestDockerSelfUpdateUnavailableWithoutSocket(t *testing.T) {
 		t.Fatalf("dockerSelfUpdateSupported() = true without a Docker socket")
 	}
 }
+
+func TestDockerUpdateTakeoverRequiresEnvironment(t *testing.T) {
+	t.Setenv("MERIDIAN_TAKEOVER_OLD", "")
+	t.Setenv("MERIDIAN_TAKEOVER_NEW", "")
+	t.Setenv("MERIDIAN_TAKEOVER_NAME", "")
+	if err := runDockerUpdateTakeoverCommand(); err == nil {
+		t.Fatalf("runDockerUpdateTakeoverCommand() with empty environment should fail")
+	}
+}
