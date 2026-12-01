@@ -96,7 +96,7 @@ func dockerAPIPrefix(ctx context.Context) (string, error) {
 
 // dockerAPIRequest performs a request against the local Docker daemon.
 func dockerAPIRequest(ctx context.Context, method, path string, body io.Reader, registryAuth string) (*http.Response, error) {
-	request, err := http.NewRequestWithContext(ctx, method, "http://docker"+path, body)
+	request, err := http.NewRequestWithContext(ctx, method, "http://docker"+path, body) // #nosec G704 -- every request targets the fixed Docker socket pseudo-host; path components are escaped or come from this module's own constants.
 	if err != nil {
 		return nil, err
 	}
@@ -106,7 +106,7 @@ func dockerAPIRequest(ctx context.Context, method, path string, body io.Reader, 
 	if registryAuth != "" {
 		request.Header.Set("X-Registry-Auth", registryAuth)
 	}
-	response, err := dockerHTTPClient().Do(request)
+	response, err := dockerHTTPClient().Do(request) // #nosec G704 -- the transport dials the local Unix Docker socket only.
 	if err != nil {
 		return nil, err
 	}
