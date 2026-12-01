@@ -155,7 +155,7 @@
       "files": [
         {
           "path": "cmd/meridian/command_line.go",
-          "sha256": "cde0b57a5bd2c3adde8049366d382ef9c3599626c76bde39c9134246b9ead3b7"
+          "sha256": "07e0633980d668f51e4e30b540cf7527f3be9f1727b46c14b73265c93d651679"
         },
         {
           "path": "cmd/meridian/app_core.go",
