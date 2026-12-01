@@ -75,12 +75,13 @@ function globalSettingsNav(active) {
   const current = id => active === id ? ' aria-current="page"' : '';
   const button = (id, label) => `<button type="button" class="settings-nav-item ${active === id ? 'active' : ''}" data-settings-section="${id}"${current(id)}>${label}</button>`;
   return `<nav class="settings-section-nav settings-category-nav" aria-label="设置分类">
-    ${button('system-ui', '基础设置')}${button('logs', '日志')}${button('update', '更新')}
+    ${button('system-ui', '基础设置')}${button('logs', '日志')}
     <a href="#settings-tmdb" class="settings-nav-item ${active === 'tmdb' ? 'active' : ''}"${current('tmdb')}>媒体资料</a>
     <a href="#settings-tls" class="settings-nav-item ${active === 'tls' ? 'active' : ''}"${current('tls')}>TLS 与域名</a>
     <a href="#telegram-report" class="settings-nav-item ${active === 'telegram' ? 'active' : ''}"${current('telegram')}>通知</a>
     <a href="#diagnostics" class="settings-nav-item ${active === 'diagnostics' ? 'active' : ''}"${current('diagnostics')}>诊断</a>
     <a href="#backup-restore" class="settings-nav-item ${active === 'backup' ? 'active' : ''}"${current('backup')}>备份与恢复</a>
+    ${button('update', '更新')}
   </nav>`;
 }
 
@@ -91,7 +92,7 @@ function settingsPageFrame(active, title, description, content) {
 function renderUpdateForm() {
   return `<section class="console-panel settings-panel">
     <header><h2>检查更新</h2><span class="console-status is-online">版本信息</span></header>
-    <p class="settings-panel-help">查看当前安装版本与最新正式版。有新版时，systemd 二进制安装可在此一键在线更新；Docker 部署需按提示在宿主机执行命令。</p>
+    <p class="settings-panel-help">查看当前安装版本与最新正式版。有新版时，systemd 二进制安装和已挂载 Docker socket 的容器部署可在此一键在线更新。</p>
     <div class="update-status-box" id="update-status" role="status">正在检查更新…</div>
     <div class="settings-save-bar">
       <button class="console-button" type="button" id="update-check">检查更新</button>
