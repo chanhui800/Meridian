@@ -182,7 +182,9 @@ run_helper
 assert_target 'verified apply'
 assert_state
 cmp -s "$mock_case/old" "$mock_case/bin/meridian.previous" || fail 'previous executable backup was not preserved'
-[ ! -e "$mock_case/data/update/pending.json" ] && [ ! -e "$mock_case/data/update/meridian.new" ] || fail 'applied request was not cleared'
+if [ -e "$mock_case/data/update/pending.json" ] || [ -e "$mock_case/data/update/meridian.new" ]; then
+  fail 'applied request was not cleared'
+fi
 [ ! -e "$mock_case/executed" ] || fail 'apply executed an untrusted binary'
 echo 'PASS: apply independently downloads and verifies a release without executing staged bytes'
 
@@ -224,7 +226,9 @@ printf '{"version":"../../untrusted"}\n' > "$mock_case/data/update/pending.json"
 run_helper
 assert_old 'invalid request'
 assert_no_state
-[ ! -e "$mock_case/data/update/pending.json" ] && [ ! -e "$mock_case/data/update/meridian.new" ] || fail 'invalid request was not cleared'
+if [ -e "$mock_case/data/update/pending.json" ] || [ -e "$mock_case/data/update/meridian.new" ]; then
+  fail 'invalid request was not cleared'
+fi
 echo 'PASS: invalid versions are cleared without execution or download'
 
 reset_case untrusted-staging

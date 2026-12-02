@@ -217,10 +217,12 @@ reset_audit
 DATA_DIR=/srv/meridian-data
 audit_marker_present=1; audit_update_state_present=1
 do_uninstall >/dev/null
-[ "${#audit_recursive[@]}" -eq 2 ] \
-  && [ "${audit_recursive[0]}" = "${INSTALL_DIR}/.meridian-update-state" ] \
-  && [ "${audit_recursive[1]}" = "$DATA_DIR" ] \
-  || { echo 'FAIL: trusted recovery state was not removed before the dedicated data directory' >&2; exit 1; }
+if [ "${#audit_recursive[@]}" -ne 2 ] \
+  || [ "${audit_recursive[0]}" != "${INSTALL_DIR}/.meridian-update-state" ] \
+  || [ "${audit_recursive[1]}" != "$DATA_DIR" ]; then
+  echo 'FAIL: trusted recovery state was not removed before the dedicated data directory' >&2
+  exit 1
+fi
 
 reset_audit
 DATA_DIR=/srv/meridian-data
