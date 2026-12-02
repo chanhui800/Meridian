@@ -16,7 +16,8 @@ TEST_ROOT=$(mktemp -d)
 
 cleanup() {
     if [ "${EUID}" -eq 0 ] || [ "${MERIDIAN_INSTALL_TEST_FOCUS:-}" = bundled-update ] \
-        || [ "${MERIDIAN_INSTALL_TEST_FOCUS:-}" = nginx ]; then
+        || [ "${MERIDIAN_INSTALL_TEST_FOCUS:-}" = nginx ] \
+        || [ "${MERIDIAN_INSTALL_TEST_FOCUS:-}" = migration ]; then
         rm -rf -- "$TEST_ROOT"
     else
         sudo rm -rf -- "$TEST_ROOT"
@@ -119,6 +120,35 @@ run_test_root_command() {
         esac
     done
     command install "${install_args[@]}"
+}
+
+# Systemd migration fixtures stay user-owned. Model only the root identity,
+# but keep real modes, file operations, service mocks and rollback behavior.
+run_migration_root_command() {
+    case "$1" in
+        install) run_test_root_command "$@" ;;
+        chown)
+            [ "$#" -eq 3 ] && [ "$2" = "root:$ROOT_GROUP" ] || return 1
+            case "$3" in
+                "$INSTALL_DIR/meridian-update-helper"|"$UPDATE_SERVICE_FILE"|"$UPDATE_ACCEPT_SERVICE_FILE") return 0 ;;
+                *) return 1 ;;
+            esac
+            ;;
+        stat)
+            if [ "$#" -eq 4 ] && [ "$2" = -c ] && [ "$3" = '%u:%a' ]; then
+                case "$4" in
+                    "$INSTALL_DIR/meridian-update-helper"|"$UPDATE_SERVICE_FILE"|"$UPDATE_ACCEPT_SERVICE_FILE")
+                        local mode
+                        mode=$(command stat -c %a "$4") || return 1
+                        printf '0:%s\n' "$mode"
+                        return
+                        ;;
+                esac
+            fi
+            "$@"
+            ;;
+        *) "$@" ;;
+    esac
 }
 
 run_as_test_root() {
@@ -880,7 +910,7 @@ write_legacy_systemd_service
 cp "$SERVICE_FILE" "${TEST_ROOT}/legacy-systemd.before"
 (
     as_root() {
-        if [ "$1" = install ]; then run_test_root_command "$@"; else "$@"; fi
+        run_migration_root_command "$@"
     }
     is_systemd() { return 0; }
     systemctl() { printf '%s\n' "$*" >> "$systemd_calls"; }
@@ -898,7 +928,7 @@ cmp -s "$SERVICE_FILE" "${TEST_ROOT}/legacy-systemd.before" \
     || { echo 'FAIL: systemd rollback kept a newly installed acceptance unit' >&2; exit 1; }
 (
     as_root() {
-        if [ "$1" = install ]; then run_test_root_command "$@"; else "$@"; fi
+        run_migration_root_command "$@"
     }
     is_systemd() { return 0; }
     systemctl() { return 0; }
@@ -934,7 +964,7 @@ accept_unit_before=$(sha256_file "$UPDATE_ACCEPT_SERVICE_FILE")
 main_unit_before=$(sha256_file "$SERVICE_FILE")
 (
     as_root() {
-        if [ "$1" = install ]; then run_test_root_command "$@"; else "$@"; fi
+        run_migration_root_command "$@"
     }
     is_systemd() { return 0; }
     systemctl() { return 0; }
@@ -948,7 +978,7 @@ cp "$SERVICE_FILE" "${TEST_ROOT}/valid-systemd.before"
 sed '/^ExecStart=/d' "${TEST_ROOT}/valid-systemd.before" > "$SERVICE_FILE"
 cp "$SERVICE_FILE" "${TEST_ROOT}/invalid-systemd.before"
 if (
-    as_root() { if [ "$1" = install ]; then run_test_root_command "$@"; else "$@"; fi; }
+    as_root() { run_migration_root_command "$@"; }
     is_systemd() { return 0; }
     systemctl() { return 0; }
     migrate_update_systemd_service "$systemd_migration_tmp"
@@ -966,7 +996,7 @@ for invalid_setting in ExecStart EnvironmentFile; do
         "${TEST_ROOT}/valid-systemd.before" > "$SERVICE_FILE"
     cp "$SERVICE_FILE" "${TEST_ROOT}/custom-systemd.before"
     if (
-        as_root() { if [ "$1" = install ]; then run_test_root_command "$@"; else "$@"; fi; }
+        as_root() { run_migration_root_command "$@"; }
         is_systemd() { return 0; }
         systemctl() { return 0; }
         migrate_update_systemd_service "$systemd_migration_tmp"
@@ -989,7 +1019,7 @@ for old_hook in \
     "ExecStartPre=+${INSTALL_DIR}/meridian-update-helper ${DATA_DIR} ${INSTALL_DIR}/${BIN_NAME} ${SERVICE_USER}"; do
     printf '%s\n' "$old_hook" >> "$SERVICE_FILE"
     (
-        as_root() { if [ "$1" = install ]; then run_test_root_command "$@"; else "$@"; fi; }
+        as_root() { run_migration_root_command "$@"; }
         is_systemd() { return 0; }
         systemctl() { return 0; }
         migrate_update_systemd_service "$systemd_migration_tmp"
@@ -1004,7 +1034,7 @@ printf 'previous helper\n' > "${INSTALL_DIR}/meridian-update-helper"
 printf 'previous update unit\n' > "$UPDATE_SERVICE_FILE"
 printf 'previous acceptance unit\n' > "$UPDATE_ACCEPT_SERVICE_FILE"
 (
-    as_root() { if [ "$1" = install ]; then run_test_root_command "$@"; else "$@"; fi; }
+    as_root() { run_migration_root_command "$@"; }
     is_systemd() { return 0; }
     systemctl() { return 1; }
     if migrate_update_systemd_service "$systemd_migration_tmp"; then
@@ -1031,7 +1061,7 @@ for fail_reload in 0 1; do
     rm -f -- "${INSTALL_DIR}/meridian-update-helper" "$UPDATE_SERVICE_FILE" "$UPDATE_ACCEPT_SERVICE_FILE"
     (
         init_privilege() { :; }
-        as_root() { if [ "$1" = install ]; then run_test_root_command "$@"; else "$@"; fi; }
+        as_root() { run_migration_root_command "$@"; }
         is_systemd() { return 0; }
         service_is_active() { return 1; }
         get_current_version() { printf '%s\n' "$MOCK_LATEST"; }
@@ -1070,6 +1100,11 @@ for fail_reload in 0 1; do
 done
 cp "${TEST_ROOT}/valid-systemd.before" "$SERVICE_FILE"
 rm -rf -- "$systemd_migration_tmp"
+
+if [ "${MERIDIAN_INSTALL_TEST_FOCUS:-}" = migration ]; then
+    echo 'Systemd migration installer tests passed'
+    exit 0
+fi
 
 is_systemd() { return 1; }
 service_is_active() { return 1; }
@@ -1278,6 +1313,11 @@ exit 1
 MOCKBIN
 chmod 0755 "$failing_binary"
 if (
+    # sudo cannot invoke shell functions. Keep the service boundary mocked,
+    # while filesystem operations retain the real privileged behavior.
+    as_root() {
+        if [ "$1" = systemctl ]; then "$@"; else run_as_test_root "$@"; fi
+    }
     is_systemd() { return 0; }
     service_is_active() { return 0; }
     systemctl() {
@@ -1286,7 +1326,7 @@ if (
             return 0
         fi
         case "$*" in
-            *restart*) "${INSTALL_DIR}/${BIN_NAME}" >/dev/null 2>&1 || true ;; # run the new binary like systemd would
+            *restart*) run_as_test_root env MOCK_DB_PATH="$MOCK_DB_PATH" "${INSTALL_DIR}/${BIN_NAME}" >/dev/null 2>&1 || true ;; # run the new binary like systemd would
         esac
         return 0
     }
@@ -1614,6 +1654,9 @@ exit 1
 MOCKBIN
 chmod 0755 "$retry_failing_binary"
 if (
+    as_root() {
+        if [ "$1" = systemctl ]; then "$@"; else run_as_test_root "$@"; fi
+    }
     is_systemd() { return 0; }
     service_is_active() { return 0; }
     systemctl() {
@@ -1678,7 +1721,7 @@ exit 1
 MOCKBIN
 chmod 0755 "$password_mock_binary"
 run_as_test_root install -m 0755 "$password_mock_binary" "${INSTALL_DIR}/${BIN_NAME}"
-touch "$SERVICE_FILE"
+run_as_test_root touch "$SERVICE_FILE"
 
 run_password_case() {
     local health_result="$1"
