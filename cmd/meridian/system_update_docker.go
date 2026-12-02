@@ -42,8 +42,22 @@ var dockerEngineState = struct {
 
 const dockerEngineStateTTL = 5 * time.Minute
 
+type dockerAPIError struct {
+	status  int
+	message string
+}
+
+func (e *dockerAPIError) Error() string {
+	return fmt.Sprintf("Docker Engine returned HTTP %d: %s", e.status, e.message)
+}
+
+func dockerAPIStatus(err error, status int) bool {
+	var apiErr *dockerAPIError
+	return errors.As(err, &apiErr) && apiErr.status == status
+}
+
 // dockerHTTPClient returns a client that talks to the local Docker socket.
-func dockerHTTPClient() *http.Client {
+var dockerHTTPClient = func() *http.Client {
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			dialer := &net.Dialer{Timeout: 5 * time.Second}
@@ -113,7 +127,7 @@ func dockerAPIRequest(ctx context.Context, method, path string, body io.Reader, 
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		defer response.Body.Close()
 		message, _ := io.ReadAll(io.LimitReader(response.Body, 64<<10))
-		return nil, fmt.Errorf("Docker Engine returned %s: %s", response.Status, strings.TrimSpace(string(message)))
+		return nil, &dockerAPIError{status: response.StatusCode, message: strings.TrimSpace(string(message))}
 	}
 	return response, nil
 }
@@ -178,10 +192,37 @@ func dockerRegistryAuth() string {
 }
 
 type dockerContainerInspect struct {
-	ID         string          `json:"Id"`
-	Name       string          `json:"Name"`
-	Config     json.RawMessage `json:"Config"`
-	HostConfig json.RawMessage `json:"HostConfig"`
+	ID              string                 `json:"Id"`
+	Name            string                 `json:"Name"`
+	Image           string                 `json:"Image"`
+	Config          json.RawMessage        `json:"Config"`
+	HostConfig      json.RawMessage        `json:"HostConfig"`
+	Mounts          []dockerContainerMount `json:"Mounts"`
+	NetworkSettings struct {
+		Networks map[string]dockerContainerNetworkEndpoint `json:"Networks"`
+	} `json:"NetworkSettings"`
+	State struct {
+		Running bool `json:"Running"`
+		Health  *struct {
+			Status string `json:"Status"`
+		} `json:"Health"`
+	} `json:"State"`
+}
+
+type dockerContainerMount struct {
+	Type        string `json:"Type"`
+	Name        string `json:"Name"`
+	Source      string `json:"Source"`
+	Destination string `json:"Destination"`
+	Mode        string `json:"Mode"`
+	RW          bool   `json:"RW"`
+	Propagation string `json:"Propagation"`
+}
+
+type dockerContainerNetworkEndpoint struct {
+	Aliases    []string               `json:"Aliases,omitempty"`
+	IPAMConfig map[string]interface{} `json:"IPAMConfig,omitempty"`
+	DriverOpts map[string]string      `json:"DriverOpts,omitempty"`
 }
 
 // applyDockerUpdate pulls the requested Controller image and recreates this
@@ -207,36 +248,21 @@ func applyDockerUpdate(ctx context.Context, version string) error {
 		return err
 	}
 	name := strings.TrimPrefix(inspected.Name, "/")
-	if name == "" {
-		return errors.New("Docker container has no name")
+	if name == "" || inspected.ID == "" || inspected.Image == "" {
+		return errors.New("Docker container identity or image is unavailable")
 	}
 
-	config, err := dockerJSONObject(inspected.Config)
+	createBody, err := dockerReplacementCreateBody(inspected, imageRef)
 	if err != nil {
-		return fmt.Errorf("parse Docker container config: %w", err)
+		return err
 	}
-	hostConfig, err := dockerJSONObject(inspected.HostConfig)
-	if err != nil {
-		return fmt.Errorf("parse Docker container host config: %w", err)
-	}
-	config["Image"] = imageRef
-	// Links reference peer containers by generated names and are not reusable
-	// when recreating a standalone container; drop them so the create call
-	// cannot fail on stale references.
-	delete(hostConfig, "Links")
-
-	createBody := make(map[string]interface{}, len(config)+1)
-	for key, value := range config {
-		createBody[key] = value
-	}
-	createBody["HostConfig"] = hostConfig
 
 	// Create the replacement under a temporary name first so a failed create
 	// leaves the running container untouched. The replacement must not be
 	// started from inside this process: this process lives in the old container,
 	// so removing or stopping the old container would kill the orchestrator
 	// before it can rename and start the replacement. Instead, a short-lived
-	// helper container performs the stop/remove/rename/start sequence through
+	// helper container performs the stop/rename/start sequence through
 	// the same Docker socket, detached from the old container's lifecycle.
 	tempName := name + "-update-" + strconv.FormatInt(time.Now().UnixNano(), 36)
 	created, err := dockerCreateContainer(ctx, apiPrefix, tempName, createBody)
@@ -246,7 +272,9 @@ func applyDockerUpdate(ctx context.Context, version string) error {
 
 	helperName := tempName + "-helper"
 	helperBody := map[string]interface{}{
-		"Image": imageRef,
+		// Run the already installed updater from its immutable local image.
+		// A target image that cannot start must not break the recovery helper.
+		"Image": inspected.Image,
 		"Env": []string{
 			"MERIDIAN_TAKEOVER_OLD=" + inspected.ID,
 			"MERIDIAN_TAKEOVER_NEW=" + created,
@@ -260,9 +288,31 @@ func applyDockerUpdate(ctx context.Context, version string) error {
 	}
 	helper, err := dockerCreateContainer(ctx, apiPrefix, helperName, helperBody)
 	if err != nil {
-		return err
+		return errors.Join(err, dockerRemoveContainer(ctx, apiPrefix, created))
 	}
-	return dockerStartContainer(ctx, apiPrefix, helper)
+	if err := dockerStartContainer(ctx, apiPrefix, helper); err != nil {
+		return errors.Join(err, dockerRemoveContainer(ctx, apiPrefix, helper), dockerRemoveContainer(ctx, apiPrefix, created))
+	}
+	return dockerWaitUpdateHelper(ctx, apiPrefix, helper)
+}
+
+// This runs in the original controller and normally disappears when takeover
+// stops that container. If the helper exits earlier, the original must report
+// failure and release its update guard so another update can be attempted.
+func dockerWaitUpdateHelper(ctx context.Context, apiPrefix, reference string) error {
+	for {
+		inspected, err := dockerInspectContainer(ctx, apiPrefix, reference)
+		if dockerAPIStatus(err, http.StatusNotFound) || (err == nil && !inspected.State.Running) {
+			return errors.New("Docker update helper exited while the original controller was still running")
+		}
+		timer := time.NewTimer(time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
 }
 
 // runDockerUpdateTakeoverCommand is the hidden helper entrypoint used during a
@@ -281,16 +331,205 @@ func runDockerUpdateTakeoverCommand() error {
 	if err != nil {
 		return err
 	}
-	if err := dockerStopContainer(ctx, apiPrefix, oldReference, 10); err != nil {
-		return err
+	return dockerUpdateTakeover(ctx, apiPrefix, oldReference, newReference, finalName)
+}
+
+func dockerUpdateTakeover(ctx context.Context, apiPrefix, oldReference, newReference, finalName string) error {
+	// Keep the stopped original until the replacement is healthy. Cleanup and
+	// recovery get a separate deadline even if the takeover request timed out.
+	recoverOld := func(cause error) error {
+		recoveryCtx, cancel := context.WithTimeout(context.Background(), time.Minute) // #nosec G118 -- recovery must survive expiry of the takeover context.
+		defer cancel()
+		removeErr := dockerRemoveContainer(recoveryCtx, apiPrefix, newReference)
+		if removeErr != nil {
+			// A failed delete may leave the replacement running under the
+			// final name. Confirm it is stopped before reusing shared data,
+			// and move it aside before restoring the original name.
+			replacement, inspectErr := dockerInspectContainer(recoveryCtx, apiPrefix, newReference)
+			if !dockerAPIStatus(inspectErr, http.StatusNotFound) {
+				if inspectErr != nil {
+					return errors.Join(cause, removeErr, inspectErr)
+				}
+				if replacement.State.Running {
+					stopErr := dockerStopContainer(recoveryCtx, apiPrefix, newReference, 10)
+					replacement, inspectErr = dockerInspectContainer(recoveryCtx, apiPrefix, newReference)
+					if inspectErr != nil || replacement.State.Running {
+						return errors.Join(cause, removeErr, stopErr, inspectErr, errors.New("cannot confirm failed replacement has stopped"))
+					}
+				}
+				if strings.TrimPrefix(replacement.Name, "/") == finalName {
+					failedName := finalName + "-failed-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+					if err := dockerRenameContainer(recoveryCtx, apiPrefix, newReference, failedName); err != nil {
+						return errors.Join(cause, removeErr, fmt.Errorf("isolate failed replacement: %w", err))
+					}
+				}
+			}
+			removeErr = fmt.Errorf("failed replacement retained for cleanup: %w", removeErr)
+		}
+		original, inspectErr := dockerInspectContainer(recoveryCtx, apiPrefix, oldReference)
+		if inspectErr != nil {
+			return errors.Join(cause, removeErr, inspectErr)
+		}
+		if strings.TrimPrefix(original.Name, "/") != finalName {
+			if err := dockerRenameContainer(recoveryCtx, apiPrefix, oldReference, finalName); err != nil {
+				return errors.Join(cause, removeErr, fmt.Errorf("restore original container name: %w", err))
+			}
+		}
+		if !original.State.Running {
+			if err := dockerStartContainer(recoveryCtx, apiPrefix, oldReference); err != nil {
+				return errors.Join(cause, removeErr, fmt.Errorf("restart original container: %w", err))
+			}
+		}
+		return errors.Join(cause, removeErr)
 	}
-	if err := dockerRemoveContainer(ctx, apiPrefix, oldReference); err != nil {
-		return err
+	if err := dockerStopContainer(ctx, apiPrefix, oldReference, 10); err != nil {
+		return recoverOld(err)
+	}
+	if err := dockerRenameContainer(ctx, apiPrefix, oldReference, finalName+"-previous-"+strconv.FormatInt(time.Now().UnixNano(), 36)); err != nil {
+		return recoverOld(err)
 	}
 	if err := dockerRenameContainer(ctx, apiPrefix, newReference, finalName); err != nil {
-		return err
+		return recoverOld(err)
 	}
-	return dockerStartContainer(ctx, apiPrefix, newReference)
+	if err := dockerStartContainer(ctx, apiPrefix, newReference); err != nil {
+		return recoverOld(err)
+	}
+	if err := dockerWaitContainerHealthy(ctx, apiPrefix, newReference); err != nil {
+		return recoverOld(err)
+	}
+	return dockerRemoveContainer(ctx, apiPrefix, oldReference)
+}
+
+func dockerReplacementCreateBody(inspected dockerContainerInspect, imageRef string) (map[string]interface{}, error) {
+	config, err := dockerJSONObject(inspected.Config)
+	if err != nil {
+		return nil, fmt.Errorf("parse Docker container config: %w", err)
+	}
+	hostConfig, err := dockerJSONObject(inspected.HostConfig)
+	if err != nil {
+		return nil, fmt.Errorf("parse Docker container host config: %w", err)
+	}
+	if autoRemove, _ := hostConfig["AutoRemove"].(bool); autoRemove {
+		return nil, errors.New("Docker containers using automatic removal require a manual update")
+	}
+	if health, ok := config["Healthcheck"].(map[string]interface{}); ok {
+		if command, ok := health["Test"].([]interface{}); ok && len(command) > 0 && command[0] == "NONE" {
+			return nil, errors.New("Docker containers with disabled health checks require a manual update")
+		}
+	}
+	config["Image"] = imageRef
+	// Docker only reports implicit anonymous volumes in Mounts, not in the
+	// original HostConfig. Reattach their current source or the replacement
+	// silently starts with a fresh empty /app/data volume.
+	explicitTargets := dockerExplicitMountTargets(hostConfig)
+	var recoveredMounts []interface{}
+	for _, mount := range inspected.Mounts {
+		if mount.Type != "volume" || mount.Destination == "" {
+			continue
+		}
+		if _, exists := explicitTargets[mount.Destination]; exists {
+			continue
+		}
+		source := mount.Name
+		if source == "" {
+			return nil, fmt.Errorf("Docker did not provide a source for volume mounted at %s", mount.Destination)
+		}
+		entry := map[string]interface{}{
+			"Type":     "volume",
+			"Source":   source,
+			"Target":   mount.Destination,
+			"ReadOnly": !mount.RW,
+		}
+		recoveredMounts = append(recoveredMounts, entry)
+	}
+	if len(recoveredMounts) > 0 {
+		if existing, ok := hostConfig["Mounts"].([]interface{}); ok {
+			hostConfig["Mounts"] = append(existing, recoveredMounts...)
+		} else {
+			hostConfig["Mounts"] = recoveredMounts
+		}
+	}
+	// Container links point at peer names and can be stale after a recreation.
+	delete(hostConfig, "Links")
+
+	createBody := make(map[string]interface{}, len(config)+2)
+	for key, value := range config {
+		createBody[key] = value
+	}
+	createBody["HostConfig"] = hostConfig
+	if len(inspected.NetworkSettings.Networks) > 0 {
+		mode, _ := hostConfig["NetworkMode"].(string)
+		if mode != "host" && mode != "none" && !strings.HasPrefix(mode, "container:") {
+			endpoints := make(map[string]dockerContainerNetworkEndpoint, len(inspected.NetworkSettings.Networks))
+			for name, endpoint := range inspected.NetworkSettings.Networks {
+				// An explicitly reserved address cannot be allocated twice while
+				// the original container is retained for rollback. Fail before
+				// stopping it rather than silently dropping its network settings.
+				if len(endpoint.IPAMConfig) > 0 {
+					return nil, errors.New("Docker containers with static network addresses require a manual update")
+				}
+				endpoints[name] = dockerContainerNetworkEndpoint{
+					Aliases:    endpoint.Aliases,
+					DriverOpts: endpoint.DriverOpts,
+				}
+			}
+			createBody["NetworkingConfig"] = map[string]interface{}{"EndpointsConfig": endpoints}
+		}
+	}
+	return createBody, nil
+}
+
+func dockerExplicitMountTargets(hostConfig map[string]interface{}) map[string]struct{} {
+	targets := make(map[string]struct{})
+	if binds, ok := hostConfig["Binds"].([]interface{}); ok {
+		for _, value := range binds {
+			bind, _ := value.(string)
+			parts := strings.Split(bind, ":")
+			if len(parts) >= 2 && parts[1] != "" {
+				targets[parts[1]] = struct{}{}
+			}
+		}
+	}
+	if mounts, ok := hostConfig["Mounts"].([]interface{}); ok {
+		for _, value := range mounts {
+			mount, _ := value.(map[string]interface{})
+			target, _ := mount["Target"].(string)
+			if target != "" {
+				targets[target] = struct{}{}
+			}
+		}
+	}
+	return targets
+}
+
+func dockerWaitContainerHealthy(ctx context.Context, apiPrefix, reference string) error {
+	readyCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	for {
+		inspected, err := dockerInspectContainer(readyCtx, apiPrefix, reference)
+		if err != nil {
+			return err
+		}
+		if !inspected.State.Running {
+			return errors.New("updated Docker container exited before becoming healthy")
+		}
+		if inspected.State.Health == nil {
+			return errors.New("updated Docker container has no health check")
+		}
+		switch inspected.State.Health.Status {
+		case "healthy":
+			return nil
+		case "unhealthy":
+			return errors.New("updated Docker container failed its health check")
+		}
+		timer := time.NewTimer(time.Second)
+		select {
+		case <-readyCtx.Done():
+			timer.Stop()
+			return readyCtx.Err()
+		case <-timer.C:
+		}
+	}
 }
 
 func dockerJSONObject(raw json.RawMessage) (map[string]interface{}, error) {
@@ -375,6 +614,9 @@ func dockerRemoveContainer(ctx context.Context, apiPrefix, reference string) err
 	defer cancel()
 	response, err := dockerAPIRequest(requestCtx, http.MethodDelete, apiPrefix+"/containers/"+url.PathEscape(reference)+"?force=true", nil, "")
 	if err != nil {
+		if dockerAPIStatus(err, http.StatusNotFound) {
+			return nil
+		}
 		return err
 	}
 	response.Body.Close()
@@ -386,6 +628,9 @@ func dockerStartContainer(ctx context.Context, apiPrefix, reference string) erro
 	defer cancel()
 	response, err := dockerAPIRequest(requestCtx, http.MethodPost, apiPrefix+"/containers/"+url.PathEscape(reference)+"/start", nil, "")
 	if err != nil {
+		if dockerAPIStatus(err, http.StatusNotModified) {
+			return nil
+		}
 		return err
 	}
 	response.Body.Close()
@@ -401,6 +646,9 @@ func dockerStopContainer(ctx context.Context, apiPrefix, reference string, timeo
 	}
 	response, err := dockerAPIRequest(requestCtx, http.MethodPost, path, nil, "")
 	if err != nil {
+		if dockerAPIStatus(err, http.StatusNotModified) {
+			return nil
+		}
 		return err
 	}
 	response.Body.Close()

@@ -17,6 +17,13 @@ const globalSettingsFormFields = {
     ['ping_cache_minutes', 'setting-ping-cache', 'number'],
     ['schedule_timezone_offset', 'setting-schedule-timezone', 'number'],
   ],
+  access: [
+    ['client_access_enabled', 'setting-client-access-enabled', 'checked'],
+    ['client_access_allowed_countries', 'setting-client-access-countries', 'text'],
+    ['client_access_allow_unknown', 'setting-client-access-unknown', 'checked'],
+    ['client_access_lookup_mode', 'setting-client-access-mode', 'text'],
+    ['client_access_relay_cidrs', 'setting-client-access-relays', 'text'],
+  ],
   logs: [
     ['log_enabled', 'setting-log-enabled', 'checked'],
     ['log_level', 'log-level-choice', 'choice'],
@@ -75,7 +82,7 @@ function globalSettingsNav(active) {
   const current = id => active === id ? ' aria-current="page"' : '';
   const button = (id, label) => `<button type="button" class="settings-nav-item ${active === id ? 'active' : ''}" data-settings-section="${id}"${current(id)}>${label}</button>`;
   return `<nav class="settings-section-nav settings-category-nav" aria-label="设置分类">
-    ${button('system-ui', '基础设置')}${button('logs', '日志')}
+    ${button('system-ui', '基础设置')}${button('logs', '日志')}${button('access', '访问控制')}
     <a href="#settings-tmdb" class="settings-nav-item ${active === 'tmdb' ? 'active' : ''}"${current('tmdb')}>媒体资料</a>
     <a href="#settings-tls" class="settings-nav-item ${active === 'tls' ? 'active' : ''}"${current('tls')}>TLS 与域名</a>
     <a href="#telegram-report" class="settings-nav-item ${active === 'telegram' ? 'active' : ''}"${current('telegram')}>通知</a>
@@ -90,7 +97,7 @@ function settingsPageFrame(active, title, description, content) {
 }
 
 function renderUpdateForm() {
-  return `<section class="console-panel settings-panel">
+  return `<section class="console-panel settings-panel settings-update-panel">
     <header><h2>检查更新</h2><span class="console-status is-online">版本信息</span></header>
     <p class="settings-panel-help">查看当前安装版本与最新正式版。有新版时，systemd 二进制安装和已挂载 Docker socket 的容器部署可在此一键在线更新。</p>
     <div class="update-status-box" id="update-status" role="status">正在检查更新…</div>
@@ -98,7 +105,35 @@ function renderUpdateForm() {
       <button class="console-button" type="button" id="update-check">检查更新</button>
       <button class="console-button is-primary" type="button" id="update-apply" hidden>更新到最新版</button>
     </div>
+  </section>
+  <section class="console-panel settings-panel update-notes-panel" aria-labelledby="update-notes-heading">
+    <header><h2 id="update-notes-heading">更新日志</h2><span class="console-status" id="update-notes-version">最新正式版</span></header>
+    <div class="update-release-notes" id="update-notes" aria-busy="true"><p class="settings-panel-help">正在获取更新日志…</p></div>
   </section>`;
+}
+
+// Render a small, text-only subset of release Markdown. Raw HTML, images and
+// links stay inert; release content never becomes executable markup.
+function renderUpdateNotes(notes) {
+  const text = typeof notes === 'string' ? notes.trim() : '';
+  if (!text) return '<p class="settings-panel-help">此版本暂无更新日志。</p>';
+  const inline = value => esc(value).replace(/`([^`]+)`/g, '<code>$1</code>').replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  let inList = false;
+  const lines = [];
+  for (const line of text.split(/\r?\n/)) {
+    const item = line.match(/^\s*[-*]\s+(.+)$/);
+    if (item) {
+      if (!inList) { lines.push('<ul>'); inList = true; }
+      lines.push(`<li>${inline(item[1])}</li>`);
+      continue;
+    }
+    if (inList) { lines.push('</ul>'); inList = false; }
+    const heading = line.match(/^#{1,6}\s+(.+)$/);
+    if (heading) lines.push(`<h3>${inline(heading[1])}</h3>`);
+    else if (line.trim()) lines.push(`<p>${inline(line)}</p>`);
+  }
+  if (inList) lines.push('</ul>');
+  return lines.join('');
 }
 
 function renderUpdateStatus(status) {
@@ -123,27 +158,84 @@ function bindUpdateForm(root) {
   const statusBox = root.querySelector('#update-status');
   const checkButton = root.querySelector('#update-check');
   const applyButton = root.querySelector('#update-apply');
+  const notesBox = root.querySelector('#update-notes');
+  const notesVersion = root.querySelector('#update-notes-version');
   let latestStatus = null;
+  let checking = false;
+  let updating = false;
+  const isCurrent = () => statusBox && statusBox.isConnected && Router.current === 'global-settings';
+
+  const waitForVersion = target => new Promise((resolve, reject) => {
+    let finished = false;
+    let pollTimer;
+    const finish = error => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(pollTimer);
+      clearTimeout(deadlineTimer);
+      if (error) reject(error);
+      else resolve();
+    };
+    const deadlineTimer = setTimeout(() => finish(new Error('等待更新完成超时，请检查服务状态后重新检查更新。')), 12 * 60 * 1000);
+    const poll = async () => {
+      if (!isCurrent()) { finish(); return; }
+      try {
+        const status = await API.systemUpdate();
+        if (finished) return;
+        if (!isCurrent()) { finish(); return; }
+        if (status && status.current_version === target) {
+          latestStatus = status;
+          finish();
+          return;
+        }
+      } catch (_) {
+        // The old process may still answer, or the service may be restarting.
+      }
+      if (!finished) pollTimer = setTimeout(poll, 2000);
+    };
+    poll();
+  });
 
   const paint = () => {
     if (!statusBox) return;
     statusBox.innerHTML = renderUpdateStatus(latestStatus);
+    if (notesBox) {
+      notesBox.innerHTML = renderUpdateNotes(latestStatus && latestStatus.release_notes);
+      notesBox.setAttribute('aria-busy', 'false');
+    }
+    if (notesVersion) notesVersion.textContent = (latestStatus && latestStatus.latest_version) || '最新正式版';
     if (applyButton) {
       applyButton.hidden = !(latestStatus && latestStatus.update_available && latestStatus.update_supported);
     }
   };
 
   const check = async () => {
+    if (checking || updating) return;
+    checking = true;
     if (checkButton) checkButton.disabled = true;
+    if (applyButton) applyButton.disabled = true;
     if (statusBox) statusBox.innerHTML = '正在检查更新…';
+    if (notesBox) {
+      notesBox.setAttribute('aria-busy', 'true');
+      notesBox.innerHTML = '<p class="settings-panel-help">正在获取更新日志…</p>';
+    }
+    if (notesVersion) notesVersion.textContent = '最新正式版';
     try {
       latestStatus = await API.systemUpdate();
-      paint();
+      if (isCurrent()) paint();
     } catch (error) {
-      if (statusBox) statusBox.innerHTML = `<p class="settings-panel-help">检查更新失败：${esc(error.message)}</p>`;
-      if (applyButton) applyButton.hidden = true;
+      if (isCurrent()) {
+        statusBox.innerHTML = `<p class="settings-panel-help">检查更新失败：${esc(error.message)}</p>`;
+        if (applyButton) applyButton.hidden = true;
+        if (notesBox) {
+          notesBox.setAttribute('aria-busy', 'false');
+          notesBox.innerHTML = '<p class="settings-panel-help">更新日志暂时无法获取，请点击“检查更新”重试。</p>';
+        }
+      }
     } finally {
+      checking = false;
       if (checkButton) checkButton.disabled = false;
+      if (applyButton) applyButton.disabled = false;
     }
   };
 
@@ -151,16 +243,30 @@ function bindUpdateForm(root) {
   if (applyButton) {
     applyButton.onclick = async () => {
       const target = latestStatus && latestStatus.latest_version;
-      if (!target) return;
+      if (checking || updating || !isCurrent() || !target || !latestStatus.update_available || !latestStatus.update_supported) return;
       if (!window.confirm(`确定更新到 ${target}？更新完成后服务会自动重启。`)) return;
+      updating = true;
+      if (checkButton) checkButton.disabled = true;
       applyButton.disabled = true;
       applyButton.textContent = '正在更新…';
+      statusBox.innerHTML = '正在提交更新…';
       try {
-        await API.applySystemUpdate();
-        Toast.success('更新已开始，服务正在重启…');
-        setTimeout(() => window.location.reload(), 6000);
+        const result = await API.applySystemUpdate();
+        const acceptedTarget = (result && result.target_version) || target;
+        if (!isCurrent()) return;
+        statusBox.innerHTML = `正在更新到 ${esc(acceptedTarget)}，等待服务就绪…`;
+        await waitForVersion(acceptedTarget);
+        if (!isCurrent()) return;
+        Toast.success(`已更新到 ${acceptedTarget}，正在刷新…`);
+        window.location.reload();
       } catch (error) {
-        Toast.error(error.message);
+        if (isCurrent()) {
+          statusBox.innerHTML = `<p class="settings-panel-help">更新未完成：${esc(error.message)}</p>`;
+          Toast.error(error.message);
+        }
+      } finally {
+        updating = false;
+        if (checkButton) checkButton.disabled = false;
         applyButton.disabled = false;
         applyButton.textContent = '更新到最新版';
       }
@@ -312,7 +418,7 @@ async function loadGlobalSettings(page = document.getElementById('page-global-se
     if (editRevision === globalSettingsEditRevision) paintGlobalSettings(page);
   } catch (error) {
     if (generation !== globalSettingsLoadGeneration || revision !== globalSettingsModificationRevision || Router.current !== 'global-settings' || !page) return;
-    if (globalSettingsCache) return;
+    if (globalSettingsCache || (globalSettingsSection === 'update' && page.querySelector('#update-status'))) return;
     const content = page.querySelector('.settings-content');
     if (content) content.innerHTML = `<section class="console-panel settings-panel"><p class="settings-load-error" role="alert">读取设置失败：${esc(error.message)}</p><button type="button" class="console-button" id="settings-retry">重新读取</button></section>`;
     const retry = page.querySelector('#settings-retry');
@@ -327,7 +433,7 @@ function paintGlobalSettings(page = document.getElementById('page-global-setting
     if (updateNav) updateNav.outerHTML = globalSettingsNav('update');
     bindGlobalSettingsNav(page);
     const updateContent = page.querySelector('.settings-content');
-    if (updateContent) {
+    if (updateContent && !updateContent.querySelector('#update-status')) {
       updateContent.innerHTML = renderUpdateForm();
       bindUpdateForm(updateContent);
     }
@@ -342,6 +448,7 @@ function paintGlobalSettings(page = document.getElementById('page-global-setting
   const focusedID = document.activeElement?.id;
   content.innerHTML = globalSettingsSection === 'logs'
     ? renderLogSettingsForm(globalSettingsCache)
+    : globalSettingsSection === 'access' ? renderClientAccessForm(globalSettingsCache)
     : renderSystemUIForm(globalSettingsCache);
   globalSettingsFormBaseline = { section: globalSettingsSection, values: globalSettingsFormValues(globalSettingsSection, true) };
   const draft = globalSettingsDrafts.get(globalSettingsSection) || {};
@@ -391,6 +498,36 @@ function renderSystemUIForm(s) {
   </section>${settingsSaveBar()}`;
 }
 
+function clientAccessRelayDisplay(value) {
+  return String(value || '').split(/([,\r\n])/).map(entry => {
+    const address = entry.trim();
+    let host = address;
+    if (/^(?:\d{1,3}\.){3}\d{1,3}\/32$/.test(address)) host = address.slice(0, -3);
+    else if (/^[0-9a-f:]+\/128$/i.test(address) && address.includes(':')) host = address.slice(0, -4);
+    return host === address ? entry : entry.replace(address, host);
+  }).join('');
+}
+
+function renderClientAccessForm(s) {
+  return `<section class="console-panel settings-panel"><header><h2>站点地区限制</h2><span>默认关闭 · 按请求判断</span></header>
+    <p class="settings-panel-help">启用后，主控和支持此功能的 Agent 在站点请求入口检查客户端所属国家或地区。面板登录、Agent 心跳与经过认证的探活沿用各自的认证规则。</p>
+    <div class="settings-access-fields">
+    ${settingsCheck('setting-client-access-enabled', '启用站点地区限制', s.client_access_enabled === true, '只影响启用后发起的新请求；已经建立的播放连接不会因此被主动中断。')}
+    <div class="settings-access-grid">
+    <label class="settings-field" for="setting-client-access-countries"><span>允许的国家或地区代码</span><div><input class="form-input" id="setting-client-access-countries" type="text" maxlength="768" value="${esc(s.client_access_allowed_countries || 'CN')}" autocomplete="off" spellcheck="false" aria-describedby="client-access-countries-help"></div><small id="client-access-countries-help">使用两位代码，以英文逗号分隔。例如 CN 仅允许中国大陆；HK、MO、TW 需单独填写。</small></label>
+    <label class="settings-field" for="setting-client-access-mode"><span>首次地区查询</span><div><select class="form-input" id="setting-client-access-mode" aria-describedby="client-access-mode-help"><option value="strict"${s.client_access_lookup_mode !== 'availability' ? ' selected' : ''}>严格模式：等待查询结果</option><option value="availability"${s.client_access_lookup_mode === 'availability' ? ' selected' : ''}>可用性优先：后台查询</option></select></div><small id="client-access-mode-help">严格模式首次最多等待 2 秒；后台模式首次按“允许未知地区”处理。已有结果直接使用，临时查询失败最多保留成功结果 7 天。</small></label>
+    </div>
+    ${settingsCheck('setting-client-access-unknown', '允许未知地区', s.client_access_allow_unknown === true, '默认拒绝。开启后，查询失败、超时或无法识别来源的请求也会放行，限制会随之放宽。')}
+    <label class="settings-field" for="setting-client-access-relays"><span>中转来源放行</span><div><textarea class="form-input" id="setting-client-access-relays" rows="3" maxlength="4096" autocomplete="off" spellcheck="false" aria-describedby="client-access-relays-help">${esc(clientAccessRelayDisplay(s.client_access_relay_cidrs))}</textarea></div><small id="client-access-relays-help">可选，填写 Agent 实际看到的中转来源。单个 IP 直接填写，如 192.0.2.10、2001:db8::10；网段使用 CIDR，如 10.0.0.0/8、2001:db8:1234::/64。多个以逗号或换行分隔，最多 32 项。仅跳过这些来源的地区检查，不会恢复真实客户端 IP；网段内所有来源均放行。默认留空。</small></label>
+    </div>
+  </section>
+  <section class="console-panel settings-panel"><header><h2>启用前确认</h2><span>真实来源与节点能力</span></header>
+    <p class="settings-panel-help">地区结果会缓存并提前刷新；成功记录在重启后仍可使用。启用前请先将承载站点的 Agent 升级至支持版本，并确认节点已经应用配置。</p>
+    <p class="settings-panel-help">内网转发必须保留客户端源地址，或由可信反代提供规范化的真实 IP。SNAT 或 TCP 中转一旦丢失来源，后端无法还原用户所在地区；TLS 透传也不能补写 HTTP 头。应在能看到真实来源的入口执行限制。</p>
+  </section>
+  ${settingsSaveBar('保存后立即通知在线 Agent 拉取；离线节点恢复后自动同步')}`;
+}
+
 function renderLogSettingsForm(s) {
   const categories = [
     ['playback', '播放信息与状态同步', s.log_write_playback !== false, '播放地址、会话进度与状态同步。'],
@@ -426,7 +563,7 @@ function renderLogSettingsForm(s) {
   <details class="console-panel settings-panel settings-disclosure"><summary><strong>展示字段</strong><span>仅影响日志页列</span></summary><p class="settings-panel-help">隐藏显示列不会删除已写入的数据。</p><div class="settings-check-list">${fields.map(([key, label, , display]) => settingsCheck('setting-display-' + key, label, display !== false)).join('')}</div></details></div>
   ${settingsSaveBar()}`;
 }
-function settingsSaveBar() { return '<div class="settings-save-bar"><span class="console-muted">保存后应用到当前面板</span><button class="console-button is-primary" type="button" id="settings-save">保存设置</button></div>'; }
+function settingsSaveBar(hint = '保存后应用到当前面板') { return `<div class="settings-save-bar"><span class="console-muted">${esc(hint)}</span><button class="console-button is-primary" type="button" id="settings-save">保存设置</button></div>`; }
 
 function activeSettingChoice(id, fallback) {
   const active = document.querySelector(`#${id} button.active`);
@@ -449,7 +586,7 @@ function globalSettingsFormValues(section = globalSettingsSection, rawNumbers = 
     const control = document.getElementById(id);
     if (!control) continue;
     values[key] = type === 'choice' ? activeSettingChoice(id, globalSettingsCache?.[key])
-      : type === 'checked' ? control.checked : rawNumbers ? control.value : Number(control.value);
+      : type === 'checked' ? control.checked : type === 'text' || rawNumbers ? control.value : Number(control.value);
   }
   return values;
 }
@@ -488,7 +625,7 @@ async function saveGlobalSettings() {
     else globalSettingsDrafts.delete(section);
     globalSettingsCache = settings;
     applySystemUISettings(globalSettingsCache);
-    Toast.success('全局设置已保存');
+    Toast.success(section === 'access' ? '地区策略已保存，已通知在线 Agent 拉取' : '全局设置已保存');
     if (Router.current === 'global-settings') paintGlobalSettings(document.getElementById('page-global-settings'));
   } catch (error) {
     Toast.error('保存失败：' + error.message);

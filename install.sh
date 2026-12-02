@@ -27,6 +27,10 @@ DATA_DIR="${MERIDIAN_DATA_DIR:-/opt/meridian}"
 BACKUP_DIR="${MERIDIAN_BACKUP_DIR:-/opt/meridian-backups}"
 SERVICE_FILE="${MERIDIAN_SERVICE_FILE:-/etc/systemd/system/meridian.service}"
 SERVICE_NAME="${MERIDIAN_SERVICE_NAME:-meridian}"
+UPDATE_SERVICE_FILE="${SERVICE_FILE%.service}-update.service"
+UPDATE_SERVICE_NAME="${UPDATE_SERVICE_FILE##*/}"
+UPDATE_ACCEPT_SERVICE_FILE="${SERVICE_FILE%.service}-update-accept.service"
+UPDATE_ACCEPT_SERVICE_NAME="${UPDATE_ACCEPT_SERVICE_FILE##*/}"
 NGINX_CONFIG="${MERIDIAN_NGINX_CONFIG:-/etc/nginx/conf.d/meridian-panel.conf}"
 NGINX_ROOT="${MERIDIAN_NGINX_ROOT:-/etc/nginx}"
 BIN_NAME="meridian"
@@ -98,6 +102,12 @@ UPDATE_SNAPSHOT_DIR=""
 UPDATE_SNAPSHOT_RESTORED=0
 UPDATE_SERVICE_SNAPSHOT=""
 UPDATE_SERVICE_CHANGED=0
+UPDATE_HELPER_SNAPSHOT=""
+UPDATE_HELPER_WAS_PRESENT=0
+UPDATE_UNIT_SNAPSHOT=""
+UPDATE_UNIT_WAS_PRESENT=0
+UPDATE_ACCEPT_UNIT_SNAPSHOT=""
+UPDATE_ACCEPT_UNIT_WAS_PRESENT=0
 PASSWORD_TMP_DIR=""
 PASSWORD_SNAPSHOT_DIR=""
 PASSWORD_DB_PATH=""
@@ -135,11 +145,11 @@ service_is_active() {
 }
 
 stop_and_confirm_meridian_service() {
-    local state
+    local state service_name="${1:-$SERVICE_NAME}"
     # A failed stop or failed health probe does not establish that the process
     # exited. Read all three properties together before touching live files.
-    as_root systemctl stop "$SERVICE_NAME" >/dev/null 2>&1 || true
-    state=$(as_root systemctl show "$SERVICE_NAME" \
+    as_root systemctl stop "$service_name" >/dev/null 2>&1 || true
+    state=$(as_root systemctl show "$service_name" \
         --property=ActiveState --property=MainPID --property=ControlPID 2>/dev/null) || {
         warn "无法确认 Meridian 已停止；程序、数据和恢复快照已保留"
         return 1
@@ -157,6 +167,32 @@ stop_and_confirm_meridian_service() {
         warn "Meridian 尚未确认停止；程序、数据和恢复快照已保留"
         return 1
     fi
+}
+
+stop_and_confirm_meridian_update_services() {
+    # Stop health/recovery first so it cannot race a manual update or uninstall.
+    if as_root test -e "$UPDATE_ACCEPT_SERVICE_FILE" || as_root test -L "$UPDATE_ACCEPT_SERVICE_FILE"; then
+        stop_and_confirm_meridian_service "$UPDATE_ACCEPT_SERVICE_NAME" || return 1
+    fi
+    stop_and_confirm_meridian_service || return 1
+    if as_root test -e "$UPDATE_SERVICE_FILE" || as_root test -L "$UPDATE_SERVICE_FILE"; then
+        stop_and_confirm_meridian_service "$UPDATE_SERVICE_NAME" || return 1
+    fi
+    # An interrupted online transaction must be settled before manual backups
+    # or replacement; the trusted helper only restores its root-owned backup.
+    if as_root test -d "${INSTALL_DIR}/.meridian-update-state"; then
+        as_root "${INSTALL_DIR}/meridian-update-helper" --cancel "$DATA_DIR" \
+            "${INSTALL_DIR}/${BIN_NAME}" "$SERVICE_USER" "$SERVICE_NAME" || return 1
+    fi
+    # A queued online request would otherwise run again through Wants= on the
+    # next start, potentially overwriting the manual update or its rollback.
+    # shellcheck disable=SC2016
+    as_root bash --noprofile --norc -c '
+        [ -d "$1/update" ] || exit 0
+        cd -P -- "$1/update" || exit 1
+        [ "$(stat -c %u .)" = "$(id -u "$2")" ] || exit 1
+        rm -f -- pending.json meridian.new
+    ' meridian-cancel-update "$DATA_DIR" "$SERVICE_USER"
 }
 
 ask_yes_no() {
@@ -208,6 +244,31 @@ validate_safe_directory() {
     if is_protected_system_directory "$resolved" && { [ "$purpose" != install ] || [ "$resolved" != /usr/local/bin ]; }; then
         fail "拒绝使用解析后不安全的${label}: $value"
     fi
+}
+
+validate_system_update_install_directory() {
+    local directory="$INSTALL_DIR" metadata owner mode
+    # Root executes the helper before the controller can check it. Every
+    # existing ancestor must prevent an unprivileged directory replacement.
+    while :; do
+        if as_root test -L "$directory"; then
+            warn "在线更新程序的安装路径不能包含符号链接: $directory"
+            return 1
+        fi
+        if as_root test -e "$directory"; then
+            as_root test -d "$directory" || return 1
+            metadata=$(as_root stat -c '%u:%a' -- "$directory") || return 1
+            owner="${metadata%%:*}"; mode="${metadata#*:}"
+            if [[ ! "$mode" =~ ^[0-7]{3,4}$ ]] || [ "$owner" != 0 ] \
+                || (( (8#$mode & 8#22) != 0 )); then
+                warn "在线更新程序的安装路径必须由 root 拥有且禁止其他用户写入: $directory"
+                return 1
+            fi
+        fi
+        [ "$directory" != / ] || break
+        directory="${directory%/*}"
+        [ -n "$directory" ] || directory=/
+    done
 }
 
 validate_data_dir() {
@@ -1032,15 +1093,313 @@ prepare_data_and_config() {
     ensure_data_directory_marker || return 1
 }
 
+write_system_update_helper() {
+    validate_system_update_install_directory || return 1
+    local tmp_dir="$1" helper_tmp="${1}/meridian-update-helper"
+    # Keep the privileged entry point independent of the replaced Controller.
+    # A release that predates online updating must still be able to restart.
+    cat > "$helper_tmp" <<'UPDATEHELPER' || return 1
+#!/bin/sh
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+umask 077
+
+# This state lives beside the root-owned executable, never in service-writable
+# staging. Keep it across restarts until an independent worker accepts health.
+update_state() {
+    printf '%s/.meridian-update-state\n' "$(dirname -- "$1")"
+}
+
+trusted_state() {
+    [ -d "$1" ] && [ ! -L "$1" ] && [ "$(stat -c '%u:%a' "$1")" = 0:700 ]
+}
+
+restore_update() (
+    executable=$1
+    state=$(update_state "$executable") || exit 1
+    [ -e "$state" ] || exit 0
+    trusted_state "$state" || exit 1
+    [ -f "$state/previous" ] && [ ! -L "$state/previous" ] || exit 1
+    cp -p -- "$state/previous" "$state/restore" || exit 1
+    mv -f -- "$state/restore" "$executable" || exit 1
+    rm -rf -- "$state" || exit 1
+)
+
+controller_stopped() {
+    systemctl show "$1" --property=ActiveState --property=MainPID --property=ControlPID \
+        | awk -F= '
+            $1=="ActiveState" { states++; state=$2 }
+            $1=="MainPID" { mains++; main=$2 }
+            $1=="ControlPID" { controls++; control=$2 }
+            END { if (states!=1 || mains!=1 || controls!=1 ||
+                (state!="inactive" && state!="failed") ||
+                main!~/^[0-9]+$/ || control!~/^[0-9]+$/ ||
+                (main+0)!=0 || (control+0)!=0) exit 1 }'
+}
+
+controller_healthy() (
+    data_dir=$1
+    executable=$2
+    service=$3
+    expected=$4
+    pid=$(systemctl show "$service" --property=MainPID --value) || exit 1
+    case "$pid" in ''|0|*[!0-9]*) exit 1 ;; esac
+    actual=$(sha256sum "/proc/$pid/exe") || exit 1
+    [ "${actual%% *}" = "$expected" ] || exit 1
+    systemctl is-active --quiet "$service" || exit 1
+    # Read only the DB location, never source the service's environment file.
+    db_path=$(sed -n 's/^DB_PATH=//p' "$data_dir/.env" | tail -n 1) || exit 1
+    case "$db_path" in
+        \"*\") db_path=${db_path#\"}; db_path=${db_path%\"} ;;
+        \'*\') db_path=${db_path#\'}; db_path=${db_path%\'} ;;
+    esac
+    [ -n "$db_path" ] || db_path="$data_dir/meridian.db"
+    port=$(head -c 16 "$(dirname -- "$db_path")/panel-port") || exit 1
+    case "$port" in ''|*[!0-9]*) exit 1 ;; esac
+    [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || exit 1
+    for scheme in https http; do
+        for host in 127.0.0.1 '[::1]'; do
+            # Fixed loopback endpoint; do not follow redirects or use proxy env.
+            status=$(curl --noproxy '*' --proto '=http,https' --insecure -fsS \
+                --connect-timeout 1 --max-time 2 --output /dev/null \
+                --write-out '%{http_code}' "$scheme://$host:$port/api/auth/check") || continue
+            case "$status" in 2[0-9][0-9])
+                [ "$(systemctl show "$service" --property=MainPID --value)" = "$pid" ] || exit 1
+                actual=$(sha256sum "/proc/$pid/exe") || exit 1
+                [ "${actual%% *}" = "$expected" ] || exit 1
+                systemctl is-active --quiet "$service" || exit 1
+                exit 0
+                ;;
+            esac
+        done
+    done
+    exit 1
+)
+
+accept_update() (
+    data_dir=$1
+    executable=$2
+    service=$4
+    state=$(update_state "$executable") || exit 1
+    [ -e "$state" ] || exit 0
+    trusted_state "$state" || exit 1
+    expected=$(cat "$state/target.sha256") || exit 1
+    printf '%s\n' "$expected" | grep -Eq '^[a-fA-F0-9]{64}$' || exit 1
+    attempt=0
+    while [ "$attempt" -lt 10 ]; do
+        if controller_healthy "$data_dir" "$executable" "$service" "$expected"; then
+            sleep 1
+            if controller_healthy "$data_dir" "$executable" "$service" "$expected"; then
+                rm -rf -- "$state" || exit 1
+                printf '%s\n' 'controller update: healthy release accepted'
+                exit 0
+            fi
+        fi
+        attempt=$((attempt + 1))
+        sleep 1
+    done
+    # A failed stop is not proof of process exit. Do not replace a live binary
+    # or erase recovery state when service-manager state cannot be established.
+    systemctl --no-block stop "$service" || true
+    attempt=0
+    until controller_stopped "$service"; do
+        attempt=$((attempt + 1))
+        [ "$attempt" -lt 100 ] || exit 1
+        sleep 1
+    done
+    restore_update "$executable" || exit 1
+    systemctl reset-failed "$service" || true
+    systemctl --no-block start "$service" || exit 1
+    printf '%s\n' 'controller update: health failed; previous release restored; restart queued' >&2
+)
+
+apply_update() (
+    data_dir=$1
+    executable=$2
+    service_user=$3
+    state=$(update_state "$executable") || exit 1
+    # Recovery owns an already installed but unaccepted transaction.
+    [ ! -e "$state" ] || { trusted_state "$state"; exit "$?"; }
+    [ -d "$data_dir/update" ] || exit 0
+    # Pin the staging directory before reading or clearing unprivileged files.
+    cd -P -- "$data_dir/update" || exit 1
+    owner_uid=$(stat -c %u .) || exit 1
+    service_uid=$(id -u "$service_user") || exit 1
+    [ "$owner_uid" = "$service_uid" ] || exit 1
+    [ -f pending.json ] && [ ! -L pending.json ] || exit 0
+    version=$(head -c 4096 pending.json | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p') || exit 1
+    if ! printf '%s\n' "$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+        rm -f -- pending.json meridian.new
+        printf '%s\n' 'controller update: invalid pending version cleared' >&2
+        exit 1
+    fi
+    case "$(uname -m)" in
+        x86_64|amd64) asset=meridian-linux-amd64 ;;
+        aarch64|arm64) asset=meridian-linux-arm64 ;;
+        *) printf '%s\n' 'controller update: unsupported architecture' >&2; exit 1 ;;
+    esac
+    [ -f "$executable" ] && [ ! -L "$executable" ] || exit 1
+    install_dir=$(dirname -- "$executable") || exit 1
+    work=$(mktemp -d "$install_dir/.meridian-update.XXXXXX") || exit 1
+    [ -n "$work" ] && [ -d "$work" ] || exit 1
+    trap 'rm -rf -- "$work"' EXIT
+    trap 'exit 1' HUP INT TERM
+    base="https://github.com/chanhui800/Meridian/releases/download/$version"
+    # Never trust a checksum or executable supplied by the service account.
+    # Both downloads and the final verification happen in a root-only folder.
+    curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 20 \
+        'https://api.github.com/repos/chanhui800/Meridian/releases/latest' -o "$work/latest.json" || exit 1
+    latest=$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$work/latest.json") || exit 1
+    [ "$version" = "$latest" ] || exit 1
+    curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 45 \
+        "$base/SHA256SUMS" -o "$work/SHA256SUMS" || exit 1
+    expected=$(awk -v name="$asset" '$2 == name || $2 == "*" name { print $1; count++ } END { if (count != 1) exit 1 }' "$work/SHA256SUMS") || exit 1
+    printf '%s\n' "$expected" | grep -Eq '^[a-fA-F0-9]{64}$' || exit 1
+    curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 90 \
+        "$base/$asset" -o "$work/meridian" || exit 1
+    printf '%s  %s\n' "$expected" "$work/meridian" | sha256sum -c --status || exit 1
+    chmod 0755 "$work/meridian" || exit 1
+    cp -p -- "$executable" "$work/previous" || exit 1
+    cp -p -- "$work/previous" "$work/backup" || exit 1
+    mv -f -- "$work/backup" "$executable.previous" || exit 1
+    mkdir -m 0700 "$work/state" || exit 1
+    mv -- "$work/previous" "$work/state/previous" || exit 1
+    printf '%s\n' "$expected" > "$work/state/target.sha256" || exit 1
+    # Recovery is ready. Consume the service request before publishing state
+    # so an interrupted publication/swap cannot retry itself automatically
+    # when recovery restarts the previous release.
+    rm -f -- pending.json meridian.new || exit 1
+    mv -- "$work/state" "$state" || exit 1
+    mv -f -- "$work/meridian" "$executable" || exit 1
+    printf 'controller update: installed %s\n' "$version"
+)
+
+if [ "${1:-}" = --accept ]; then
+    shift
+    [ "$#" -eq 4 ] || exit 1
+    accept_update "$@"
+    exit "$?"
+fi
+if [ "${1:-}" = --cancel ]; then
+    shift
+    [ "$#" -eq 4 ] || exit 1
+    controller_stopped "$4" || exit 1
+    restore_update "$2"
+    exit "$?"
+fi
+if [ "$#" -ne 4 ] || ! apply_update "$@"; then
+    # A failed download must leave the current executable available to start.
+    printf '%s\n' 'controller update: apply failed; starting the existing binary' >&2
+fi
+exit 0
+UPDATEHELPER
+    as_root install -d -o root -g "$ROOT_GROUP" -m 0755 "$INSTALL_DIR" || return 1
+    if ! as_root cmp -s "$helper_tmp" "${INSTALL_DIR}/meridian-update-helper"; then
+        UPDATE_SERVICE_CHANGED=1
+        as_root install -o root -g "$ROOT_GROUP" -m 0755 "$helper_tmp" "${INSTALL_DIR}/meridian-update-helper.new" || return 1
+        as_root mv -f -- "${INSTALL_DIR}/meridian-update-helper.new" "${INSTALL_DIR}/meridian-update-helper" || return 1
+    fi
+    if [ "$(as_root stat -c '%u:%a' "${INSTALL_DIR}/meridian-update-helper")" != '0:755' ]; then
+        UPDATE_SERVICE_CHANGED=1
+    fi
+    as_root chown root:"$ROOT_GROUP" "${INSTALL_DIR}/meridian-update-helper" || return 1
+    as_root chmod 0755 "${INSTALL_DIR}/meridian-update-helper" || return 1
+}
+
+write_system_update_unit() {
+    local tmp_dir="$1" unit_tmp="${1}/meridian-update.service"
+    cat > "$unit_tmp" <<SVCEOF || return 1
+[Unit]
+Description=Apply verified Meridian controller updates
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=${ROOT_GROUP}
+UMask=0077
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=${INSTALL_DIR}/meridian-update-helper ${DATA_DIR} ${INSTALL_DIR}/${BIN_NAME} ${SERVICE_USER} ${SERVICE_NAME}
+TimeoutStartSec=180
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=${SYSTEMD_PROTECT_HOME}
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+ReadWritePaths=${INSTALL_DIR} ${DATA_DIR}
+SVCEOF
+    if ! as_root cmp -s "$unit_tmp" "$UPDATE_SERVICE_FILE"; then
+        UPDATE_SERVICE_CHANGED=1
+        as_root install -o root -g "$ROOT_GROUP" -m 0644 "$unit_tmp" "$UPDATE_SERVICE_FILE" || return 1
+    fi
+    if [ "$(as_root stat -c '%u:%a' "$UPDATE_SERVICE_FILE")" != '0:644' ]; then
+        UPDATE_SERVICE_CHANGED=1
+    fi
+    as_root chown root:"$ROOT_GROUP" "$UPDATE_SERVICE_FILE" || return 1
+    as_root chmod 0644 "$UPDATE_SERVICE_FILE" || return 1
+}
+
+write_system_update_accept_unit() {
+    local tmp_dir="$1" unit_tmp="${1}/meridian-update-accept.service" controller_unit
+    controller_unit="${SERVICE_NAME%.service}.service"
+    cat > "$unit_tmp" <<SVCEOF || return 1
+[Unit]
+Description=Accept or recover a Meridian controller update
+After=${controller_unit}
+
+[Service]
+Type=oneshot
+User=root
+Group=${ROOT_GROUP}
+UMask=0077
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=${INSTALL_DIR}/meridian-update-helper --accept ${DATA_DIR} ${INSTALL_DIR}/${BIN_NAME} ${SERVICE_USER} ${SERVICE_NAME}
+# Ten pairs of bounded HTTP probes plus bounded Controller stop polling fit
+# inside this independent recovery worker's lifetime.
+TimeoutStartSec=300
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=${SYSTEMD_PROTECT_HOME}
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+ReadWritePaths=${INSTALL_DIR}
+SVCEOF
+    if ! as_root cmp -s "$unit_tmp" "$UPDATE_ACCEPT_SERVICE_FILE"; then
+        UPDATE_SERVICE_CHANGED=1
+        as_root install -o root -g "$ROOT_GROUP" -m 0644 "$unit_tmp" "$UPDATE_ACCEPT_SERVICE_FILE" || return 1
+    fi
+    if [ "$(as_root stat -c '%u:%a' "$UPDATE_ACCEPT_SERVICE_FILE")" != '0:644' ]; then
+        UPDATE_SERVICE_CHANGED=1
+    fi
+    as_root chown root:"$ROOT_GROUP" "$UPDATE_ACCEPT_SERVICE_FILE" || return 1
+    as_root chmod 0644 "$UPDATE_ACCEPT_SERVICE_FILE" || return 1
+}
+
 write_systemd_service() {
     local tmp_dir="$1" service_tmp
     is_systemd || return 0
+    write_system_update_helper "$tmp_dir" || return 1
+    write_system_update_unit "$tmp_dir" || return 1
+    write_system_update_accept_unit "$tmp_dir" || return 1
     service_tmp="${tmp_dir}/meridian.service"
     cat > "$service_tmp" <<SVCEOF
 [Unit]
 Description=Meridian Emby reverse proxy management panel
 Wants=network-online.target
 After=network-online.target
+Wants=${UPDATE_SERVICE_NAME}
+After=${UPDATE_SERVICE_NAME}
+Wants=${UPDATE_ACCEPT_SERVICE_NAME}
 
 [Service]
 Type=simple
@@ -1049,10 +1408,13 @@ Group=${SERVICE_GROUP}
 UMask=0077
 EnvironmentFile=${DATA_DIR}/.env
 Environment=MERIDIAN_AGENT_BINARY=${INSTALL_DIR}/${AGENT_BIN_NAME}
+Environment=MERIDIAN_DATA_DIR=${DATA_DIR}
+Environment=MERIDIAN_UPDATE_HELPER=${INSTALL_DIR}/meridian-update-helper
 ExecStart=${INSTALL_DIR}/${BIN_NAME}
 WorkingDirectory=${DATA_DIR}
 Restart=on-failure
 RestartSec=5
+TimeoutStartSec=180
 NoNewPrivileges=true
 PrivateTmp=true
 PrivateDevices=true
@@ -1077,19 +1439,55 @@ LimitNOFILE=65536
 [Install]
 WantedBy=multi-user.target
 SVCEOF
-    as_root install -o root -g root -m 0644 "$service_tmp" "$SERVICE_FILE"
-    as_root systemctl daemon-reload
-    as_root systemctl enable "$SERVICE_NAME" >/dev/null
+    as_root install -o root -g root -m 0644 "$service_tmp" "$SERVICE_FILE" || return 1
+    as_root systemctl daemon-reload || return 1
+    as_root systemctl enable "$SERVICE_NAME" >/dev/null || return 1
+}
+
+insert_line_after() {
+    local file="$1" anchor_re="$2" line="$3"
+    grep -Fqx -- "$line" "$file" && return 0
+    awk -v anchor="$anchor_re" -v ins="$line" '
+        { print }
+        $0 ~ anchor && !done { print ins; done=1 }
+    ' "$file" > "$file.tmp" || return 1
+    mv -f "$file.tmp" "$file" || return 1
+    grep -Fqx -- "$line" "$file"
 }
 
 migrate_update_systemd_service() {
-    local tmp_dir="$1" service_copy service_new legacy_line current_line configured_line agent_line
+    local tmp_dir="$1" service_copy service_new legacy_line current_line configured_line agent_line data_dir_line helper_line helper_env
     is_systemd || return 0
     service_copy="${tmp_dir}/meridian.service.current"
     service_new="${tmp_dir}/meridian.service.new"
     UPDATE_SERVICE_SNAPSHOT="${tmp_dir}/meridian.service.before"
-    as_root cp -p -- "$SERVICE_FILE" "$UPDATE_SERVICE_SNAPSHOT"
-    as_root cp -p -- "$SERVICE_FILE" "$service_copy"
+    UPDATE_HELPER_SNAPSHOT="${tmp_dir}/meridian-update-helper.before"
+    UPDATE_UNIT_SNAPSHOT="${tmp_dir}/meridian-update.service.before"
+    UPDATE_ACCEPT_UNIT_SNAPSHOT="${tmp_dir}/meridian-update-accept.service.before"
+    UPDATE_HELPER_WAS_PRESENT=0
+    UPDATE_UNIT_WAS_PRESENT=0
+    UPDATE_ACCEPT_UNIT_WAS_PRESENT=0
+    as_root cp -p -- "$SERVICE_FILE" "$UPDATE_SERVICE_SNAPSHOT" || return 1
+    as_root cp -p -- "$SERVICE_FILE" "$service_copy" || return 1
+    if as_root test -e "${INSTALL_DIR}/meridian-update-helper"; then
+        UPDATE_HELPER_WAS_PRESENT=1
+        as_root cp -p -- "${INSTALL_DIR}/meridian-update-helper" "$UPDATE_HELPER_SNAPSHOT" || return 1
+    fi
+    if as_root test -e "$UPDATE_SERVICE_FILE"; then
+        UPDATE_UNIT_WAS_PRESENT=1
+        as_root cp -p -- "$UPDATE_SERVICE_FILE" "$UPDATE_UNIT_SNAPSHOT" || return 1
+    fi
+    if as_root test -e "$UPDATE_ACCEPT_SERVICE_FILE"; then
+        UPDATE_ACCEPT_UNIT_WAS_PRESENT=1
+        as_root cp -p -- "$UPDATE_ACCEPT_SERVICE_FILE" "$UPDATE_ACCEPT_UNIT_SNAPSHOT" || return 1
+    fi
+    if [ "$(grep -c '^ExecStart=' "$service_copy")" != 1 ] \
+        || ! grep -Fqx "ExecStart=${INSTALL_DIR}/${BIN_NAME}" "$service_copy" \
+        || [ "$(grep -c '^EnvironmentFile=' "$service_copy")" != 1 ] \
+        || ! grep -Fqx "EnvironmentFile=${DATA_DIR}/.env" "$service_copy"; then
+        warn "现有 systemd 启动路径或配置路径不是安装器管理的格式；拒绝自动覆盖: $SERVICE_FILE"
+        return 1
+    fi
     configured_line=$(grep '^RestrictAddressFamilies=' "$service_copy" || true)
     agent_line=$(grep '^Environment=MERIDIAN_AGENT_BINARY=' "$service_copy" || true)
     legacy_line='RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6'
@@ -1102,16 +1500,39 @@ migrate_update_systemd_service() {
         warn "现有 systemd Agent 路径不是安装器管理的格式；拒绝自动覆盖: $SERVICE_FILE"
         return 1
     fi
-    if [ "$configured_line" = "$current_line" ] && [ -n "$agent_line" ]; then
-        return 0
+
+    data_dir_line="Environment=MERIDIAN_DATA_DIR=${DATA_DIR}"
+    helper_line="ExecStartPre=+${INSTALL_DIR}/meridian-update-helper ${DATA_DIR} ${INSTALL_DIR}/${BIN_NAME} ${SERVICE_USER}"
+    helper_env="Environment=MERIDIAN_UPDATE_HELPER=${INSTALL_DIR}/meridian-update-helper"
+
+    awk -v old="ExecStartPre=+${INSTALL_DIR}/${BIN_NAME} --update-apply-helper ${DATA_DIR}" \
+        -v helper="$helper_line" '$0 != old && $0 != helper' "$service_copy" > "$service_new" || return 1
+    if [ "$configured_line" != "$current_line" ]; then
+        sed -i "s/^RestrictAddressFamilies=.*/${current_line}/" "$service_new" || return 1
     fi
-    sed "s/^RestrictAddressFamilies=.*/${current_line}/" "$service_copy" > "$service_new"
     if [ -z "$agent_line" ]; then
-        sed -i "/^EnvironmentFile=/a Environment=MERIDIAN_AGENT_BINARY=${INSTALL_DIR}\/${AGENT_BIN_NAME}" "$service_new"
+        insert_line_after "$service_new" '^EnvironmentFile=' "Environment=MERIDIAN_AGENT_BINARY=${INSTALL_DIR}/${AGENT_BIN_NAME}" || return 1
     fi
-    UPDATE_SERVICE_CHANGED=1
-    as_root install -o root -g root -m 0644 "$service_new" "$SERVICE_FILE"
-    as_root systemctl daemon-reload
+    insert_line_after "$service_new" '^EnvironmentFile=' "$data_dir_line" || return 1
+    insert_line_after "$service_new" '^EnvironmentFile=' "$helper_env" || return 1
+    insert_line_after "$service_new" '^[[]Unit[]]$' "Wants=${UPDATE_SERVICE_NAME}" || return 1
+    insert_line_after "$service_new" '^[[]Unit[]]$' "After=${UPDATE_SERVICE_NAME}" || return 1
+    insert_line_after "$service_new" '^[[]Unit[]]$' "Wants=${UPDATE_ACCEPT_SERVICE_NAME}" || return 1
+    if ! grep -q '^TimeoutStartSec=' "$service_new"; then
+        insert_line_after "$service_new" '^ExecStart=' 'TimeoutStartSec=180' || return 1
+    fi
+
+    write_system_update_helper "$tmp_dir" || return 1
+    write_system_update_unit "$tmp_dir" || return 1
+    write_system_update_accept_unit "$tmp_dir" || return 1
+
+    if ! cmp -s "$service_copy" "$service_new"; then
+        UPDATE_SERVICE_CHANGED=1
+        as_root install -o root -g root -m 0644 "$service_new" "$SERVICE_FILE" || return 1
+    fi
+    if [ "$UPDATE_SERVICE_CHANGED" = 1 ]; then
+        as_root systemctl daemon-reload || return 1
+    fi
 }
 
 restore_update_systemd_service() {
@@ -1119,9 +1540,27 @@ restore_update_systemd_service() {
         return 0
     fi
     [ -n "$UPDATE_SERVICE_SNAPSHOT" ] && [ -f "$UPDATE_SERVICE_SNAPSHOT" ] || return 1
-    as_root cp -p -- "$UPDATE_SERVICE_SNAPSHOT" "${SERVICE_FILE}.restore"
-    as_root mv -f -- "${SERVICE_FILE}.restore" "$SERVICE_FILE"
-    as_root systemctl daemon-reload
+    as_root cp -p -- "$UPDATE_SERVICE_SNAPSHOT" "${SERVICE_FILE}.restore" || return 1
+    as_root mv -f -- "${SERVICE_FILE}.restore" "$SERVICE_FILE" || return 1
+    if [ "$UPDATE_HELPER_WAS_PRESENT" = 1 ]; then
+        as_root cp -p -- "$UPDATE_HELPER_SNAPSHOT" "${INSTALL_DIR}/meridian-update-helper.restore" || return 1
+        as_root mv -f -- "${INSTALL_DIR}/meridian-update-helper.restore" "${INSTALL_DIR}/meridian-update-helper" || return 1
+    else
+        as_root rm -f -- "${INSTALL_DIR}/meridian-update-helper" || return 1
+    fi
+    if [ "$UPDATE_UNIT_WAS_PRESENT" = 1 ]; then
+        as_root cp -p -- "$UPDATE_UNIT_SNAPSHOT" "${UPDATE_SERVICE_FILE}.restore" || return 1
+        as_root mv -f -- "${UPDATE_SERVICE_FILE}.restore" "$UPDATE_SERVICE_FILE" || return 1
+    else
+        as_root rm -f -- "$UPDATE_SERVICE_FILE" || return 1
+    fi
+    if [ "$UPDATE_ACCEPT_UNIT_WAS_PRESENT" = 1 ]; then
+        as_root cp -p -- "$UPDATE_ACCEPT_UNIT_SNAPSHOT" "${UPDATE_ACCEPT_SERVICE_FILE}.restore" || return 1
+        as_root mv -f -- "${UPDATE_ACCEPT_SERVICE_FILE}.restore" "$UPDATE_ACCEPT_SERVICE_FILE" || return 1
+    else
+        as_root rm -f -- "$UPDATE_ACCEPT_SERVICE_FILE" || return 1
+    fi
+    as_root systemctl daemon-reload || return 1
     UPDATE_SERVICE_CHANGED=0
 }
 
@@ -1157,31 +1596,31 @@ create_backup_archive() {
 
 restore_previous_binary() {
     [ -f "$PREVIOUS_BIN" ] || return 1
-    as_root install -o root -g "$ROOT_GROUP" -m 0755 "$PREVIOUS_BIN" "${INSTALL_DIR}/${BIN_NAME}.rollback"
+    as_root install -o root -g "$ROOT_GROUP" -m 0755 "$PREVIOUS_BIN" "${INSTALL_DIR}/${BIN_NAME}.rollback" || return 1
     as_root mv -f "${INSTALL_DIR}/${BIN_NAME}.rollback" "${INSTALL_DIR}/${BIN_NAME}"
 }
 
 restore_previous_agent_binary() {
     if [ "$UPDATE_AGENT_WAS_PRESENT" = "1" ]; then
         [ -f "$PREVIOUS_AGENT_BIN" ] || return 1
-        as_root install -o root -g "$ROOT_GROUP" -m 0755 "$PREVIOUS_AGENT_BIN" "${INSTALL_DIR}/${AGENT_BIN_NAME}.rollback"
-        as_root mv -f "${INSTALL_DIR}/${AGENT_BIN_NAME}.rollback" "${INSTALL_DIR}/${AGENT_BIN_NAME}"
+        as_root install -o root -g "$ROOT_GROUP" -m 0755 "$PREVIOUS_AGENT_BIN" "${INSTALL_DIR}/${AGENT_BIN_NAME}.rollback" || return 1
+        as_root mv -f "${INSTALL_DIR}/${AGENT_BIN_NAME}.rollback" "${INSTALL_DIR}/${AGENT_BIN_NAME}" || return 1
     else
-        as_root rm -f -- "${INSTALL_DIR}/${AGENT_BIN_NAME}"
+        as_root rm -f -- "${INSTALL_DIR}/${AGENT_BIN_NAME}" || return 1
     fi
     if [ "$UPDATE_AGENT_AMD64_WAS_PRESENT" = "1" ]; then
         [ -f "$PREVIOUS_AGENT_BIN_AMD64" ] || return 1
-        as_root install -o root -g "$ROOT_GROUP" -m 0755 "$PREVIOUS_AGENT_BIN_AMD64" "${INSTALL_DIR}/${AGENT_BIN_AMD64_NAME}.rollback"
-        as_root mv -f "${INSTALL_DIR}/${AGENT_BIN_AMD64_NAME}.rollback" "${INSTALL_DIR}/${AGENT_BIN_AMD64_NAME}"
+        as_root install -o root -g "$ROOT_GROUP" -m 0755 "$PREVIOUS_AGENT_BIN_AMD64" "${INSTALL_DIR}/${AGENT_BIN_AMD64_NAME}.rollback" || return 1
+        as_root mv -f "${INSTALL_DIR}/${AGENT_BIN_AMD64_NAME}.rollback" "${INSTALL_DIR}/${AGENT_BIN_AMD64_NAME}" || return 1
     else
-        as_root rm -f -- "${INSTALL_DIR}/${AGENT_BIN_AMD64_NAME}"
+        as_root rm -f -- "${INSTALL_DIR}/${AGENT_BIN_AMD64_NAME}" || return 1
     fi
     if [ "$UPDATE_AGENT_ARM64_WAS_PRESENT" = "1" ]; then
         [ -f "$PREVIOUS_AGENT_BIN_ARM64" ] || return 1
-        as_root install -o root -g "$ROOT_GROUP" -m 0755 "$PREVIOUS_AGENT_BIN_ARM64" "${INSTALL_DIR}/${AGENT_BIN_ARM64_NAME}.rollback"
-        as_root mv -f "${INSTALL_DIR}/${AGENT_BIN_ARM64_NAME}.rollback" "${INSTALL_DIR}/${AGENT_BIN_ARM64_NAME}"
+        as_root install -o root -g "$ROOT_GROUP" -m 0755 "$PREVIOUS_AGENT_BIN_ARM64" "${INSTALL_DIR}/${AGENT_BIN_ARM64_NAME}.rollback" || return 1
+        as_root mv -f "${INSTALL_DIR}/${AGENT_BIN_ARM64_NAME}.rollback" "${INSTALL_DIR}/${AGENT_BIN_ARM64_NAME}" || return 1
     else
-        as_root rm -f -- "${INSTALL_DIR}/${AGENT_BIN_ARM64_NAME}"
+        as_root rm -f -- "${INSTALL_DIR}/${AGENT_BIN_ARM64_NAME}" || return 1
     fi
 }
 
@@ -1189,24 +1628,32 @@ cleanup_update_transaction() {
     local exit_code=$?
     if [ "$exit_code" -ne 0 ] && [ "$UPDATE_TRANSACTION" = "1" ]; then
         warn "更新中断，正在恢复更新前的二进制和数据状态..."
-        if is_systemd && ! stop_and_confirm_meridian_service; then
+        if is_systemd && ! stop_and_confirm_meridian_update_services; then
             warn "回滚已中止；恢复快照保留在: ${UPDATE_TMP_DIR:-${LAST_BACKUP_PATH:-<unknown>}}"
             return "$exit_code"
         fi
         if [ "$UPDATE_BINARY_CHANGED" = "1" ]; then
-            restore_previous_binary || true
+            if ! restore_previous_binary; then
+                warn "主控程序恢复失败；服务保持停止，恢复快照保留在: ${UPDATE_TMP_DIR:-${LAST_BACKUP_PATH:-<unknown>}}"
+                return "$exit_code"
+            fi
         fi
         if [ "$UPDATE_AGENT_CHANGED" = "1" ]; then
-            restore_previous_agent_binary || true
+            if ! restore_previous_agent_binary; then
+                warn "Agent 程序恢复失败；服务保持停止，恢复快照保留在: ${UPDATE_TMP_DIR:-${LAST_BACKUP_PATH:-<unknown>}}"
+                return "$exit_code"
+            fi
         fi
         if [ -n "$UPDATE_SNAPSHOT_DIR" ] && [ -d "$UPDATE_SNAPSHOT_DIR" ] \
             && [ "$UPDATE_SNAPSHOT_RESTORED" != "1" ]; then
             if ! restore_update_snapshot "$UPDATE_SNAPSHOT_DIR"; then
-                warn "数据快照恢复失败，原数据目录未被删除，请使用备份手动恢复: ${LAST_BACKUP_PATH:-<unknown>}"
+                warn "数据快照恢复失败；服务保持停止，恢复快照保留在: ${UPDATE_TMP_DIR:-${LAST_BACKUP_PATH:-<unknown>}}"
+                return "$exit_code"
             fi
         fi
         if ! restore_update_systemd_service; then
             warn "systemd 服务文件恢复失败，请在重启前手动恢复: $SERVICE_FILE"
+            return "$exit_code"
         fi
         if is_systemd; then
             if [ "$UPDATE_WAS_ACTIVE" = "1" ]; then
@@ -2174,6 +2621,9 @@ do_install() {
     need_cmd tr
     init_privilege
     validate_safe_directory "$INSTALL_DIR" "安装目录" install
+    if is_systemd; then
+        validate_system_update_install_directory || return 1
+    fi
     validate_data_dir
     validate_backup_dir
 
@@ -2200,7 +2650,7 @@ do_install() {
         rm -rf -- "$tmp_dir"
         return 1
     fi
-    write_systemd_service "$tmp_dir"
+    write_systemd_service "$tmp_dir" || { rm -rf -- "$tmp_dir"; return 1; }
     as_root install -d -o root -g "$ROOT_GROUP" -m 0755 "$INSTALL_DIR"
     as_root install -o root -g "$ROOT_GROUP" -m 0755 "$DOWNLOADED_BINARY" "${current_binary}.new"
     as_root mv -f "${current_binary}.new" "$current_binary"
@@ -2260,6 +2710,9 @@ do_update() {
     need_cmd cmp
     init_privilege
     validate_safe_directory "$INSTALL_DIR" "安装目录" install
+    if is_systemd; then
+        validate_system_update_install_directory || return 1
+    fi
     is_systemd && [ ! -f "$SERVICE_FILE" ] \
         && fail "找不到 Meridian systemd 服务，请重新运行 install 修复安装"
     as_root test -L "$(env_file_path)" \
@@ -2271,6 +2724,29 @@ do_update() {
     current_version=$(get_current_version)
     latest_version=$(resolve_latest_version)
     if [ "$current_version" = "$latest_version" ]; then
+        if is_systemd; then
+            # Isolate the traps so handled errors and signals both restore the
+            # service before returning to an interactive installer or caller.
+            (
+                tmp_dir=$(mktemp -d) || exit 1
+                UPDATE_TMP_DIR="$tmp_dir"
+                trap cleanup_update_transaction EXIT
+                trap abort_update_transaction INT TERM
+                chmod 0700 "$tmp_dir" || exit 1
+                UPDATE_WAS_ACTIVE=0
+                if service_is_active; then UPDATE_WAS_ACTIVE=1; fi
+                UPDATE_TRANSACTION=1
+                stop_and_confirm_meridian_update_services || fail "无法确认 Meridian 及更新服务已停止，已中止服务迁移"
+                migrate_update_systemd_service "$tmp_dir" || exit 1
+                if [ "$UPDATE_WAS_ACTIVE" = 1 ]; then
+                    if ! as_root systemctl restart "$SERVICE_NAME" || ! wait_for_health 20; then
+                        exit 1
+                    fi
+                fi
+                UPDATE_TRANSACTION=0
+                UPDATE_SERVICE_CHANGED=0
+            ) || return 1
+        fi
         ok "当前已是最新版本: $latest_version"
         return 0
     fi
@@ -2293,7 +2769,7 @@ do_update() {
         else
             should_stop_after=1
         fi
-        stop_and_confirm_meridian_service || fail "无法确认 Meridian 已停止，已中止更新"
+        stop_and_confirm_meridian_update_services || fail "无法确认 Meridian 及更新服务已停止，已中止更新"
     else
         ensure_no_manual_process
     fi
@@ -2360,7 +2836,7 @@ do_update() {
         as_root systemctl restart "$SERVICE_NAME"
         if ! wait_for_health 20; then
             warn "新版本健康检查失败，正在自动回滚..."
-            stop_and_confirm_meridian_service || fail "无法确认新版本已停止，回滚已中止并保留恢复快照"
+            stop_and_confirm_meridian_update_services || fail "无法确认新版本及更新服务已停止，回滚已中止并保留恢复快照"
             restore_previous_binary || fail "回滚失败：缺少上一版本二进制，请手动恢复 ${LAST_BACKUP_PATH:-备份归档}"
             if [ "$UPDATE_AGENT_CHANGED" = "1" ]; then
                 restore_previous_agent_binary || fail "回滚失败：缺少上一版本 Agent，请手动恢复 ${LAST_BACKUP_PATH:-备份归档}"
@@ -2368,7 +2844,7 @@ do_update() {
             UPDATE_BINARY_CHANGED=0
             UPDATE_AGENT_CHANGED=0
             if ! restore_update_snapshot "$UPDATE_SNAPSHOT_DIR"; then
-                warn "数据快照恢复失败，原数据目录未被删除，请使用备份手动恢复: $LAST_BACKUP_PATH"
+                fail "数据快照恢复失败；服务保持停止，恢复快照保留在: $UPDATE_TMP_DIR"
             fi
             restore_update_systemd_service || fail "systemd 服务文件回滚失败，请手动恢复 ${UPDATE_SERVICE_SNAPSHOT:-原服务文件快照}"
             as_root systemctl restart "$SERVICE_NAME"
@@ -2381,14 +2857,14 @@ do_update() {
     else
         if ! "$current_binary" --version >/dev/null 2>&1; then
             warn "新版本二进制无法执行，正在自动回滚..."
-            restore_previous_binary || true
+            restore_previous_binary || fail "主控程序恢复失败；恢复快照保留在: $UPDATE_TMP_DIR"
             if [ "$UPDATE_AGENT_CHANGED" = "1" ]; then
-                restore_previous_agent_binary || true
+                restore_previous_agent_binary || fail "Agent 程序恢复失败；恢复快照保留在: $UPDATE_TMP_DIR"
             fi
             UPDATE_BINARY_CHANGED=0
             UPDATE_AGENT_CHANGED=0
             if ! restore_update_snapshot "$UPDATE_SNAPSHOT_DIR"; then
-                warn "数据快照恢复失败，原数据目录未被删除，请使用备份手动恢复: $LAST_BACKUP_PATH"
+                fail "数据快照恢复失败；恢复快照保留在: $UPDATE_TMP_DIR"
             fi
             fail "新版本无法执行，已恢复上一版本及原数据配置"
         fi
@@ -2618,15 +3094,31 @@ do_uninstall() {
     fi
 
     if is_systemd; then
+        if as_root test -e "$UPDATE_ACCEPT_SERVICE_FILE" || as_root test -L "$UPDATE_ACCEPT_SERVICE_FILE"; then
+            stop_and_confirm_meridian_service "$UPDATE_ACCEPT_SERVICE_NAME" \
+                || fail "无法确认 Meridian 更新验收服务已停止，已中止卸载"
+        fi
         stop_and_confirm_meridian_service || fail "无法确认 Meridian 已停止，已中止卸载"
+        if as_root test -e "$UPDATE_SERVICE_FILE" || as_root test -L "$UPDATE_SERVICE_FILE"; then
+            stop_and_confirm_meridian_service "$UPDATE_SERVICE_NAME" \
+                || fail "无法确认 Meridian 更新服务已停止，已中止卸载"
+        fi
     fi
     remove_managed_nginx_config || fail "Nginx 配置无法安全移除，已中止卸载"
     if is_systemd && [ -f "$SERVICE_FILE" ]; then
         as_root systemctl disable "$SERVICE_NAME" 2>/dev/null || true
-        as_root rm -f -- "$SERVICE_FILE"
+        as_root rm -f -- "$SERVICE_FILE" "$UPDATE_SERVICE_FILE" "$UPDATE_ACCEPT_SERVICE_FILE"
         as_root systemctl daemon-reload
     fi
+    if as_root test -d "${INSTALL_DIR}/.meridian-update-state"; then
+        # The path is fixed under the validated installation directory. Refuse
+        # symlinks rather than following a substituted recovery directory.
+        as_root test ! -L "${INSTALL_DIR}/.meridian-update-state" \
+            || fail "更新恢复状态不能是符号链接，已中止卸载"
+        as_root rm -rf -- "${INSTALL_DIR}/.meridian-update-state"
+    fi
     as_root rm -f -- "${INSTALL_DIR}/${BIN_NAME}" "$PREVIOUS_BIN" \
+        "${INSTALL_DIR}/meridian-update-helper" "${INSTALL_DIR}/meridian-update-helper.new" \
         "${INSTALL_DIR}/${BIN_NAME}.new" "${INSTALL_DIR}/${BIN_NAME}.rollback" \
         "${INSTALL_DIR}/${AGENT_BIN_NAME}" "$PREVIOUS_AGENT_BIN" \
         "${INSTALL_DIR}/${AGENT_BIN_NAME}.new" "${INSTALL_DIR}/${AGENT_BIN_NAME}.rollback" \

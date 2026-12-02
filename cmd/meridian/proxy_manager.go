@@ -161,6 +161,7 @@ type ProxyManager struct {
 	upstreamHeaderKey            []byte
 	trustedProxies               []*net.IPNet
 	hostOnlyIngressSafe          bool
+	clientCountries              *clientCountryResolver
 	shutdownStarted              atomic.Bool
 	database                     *DB
 	dynamicRuntime               *dynamicRuntime
@@ -434,6 +435,7 @@ func (inst *ProxyInstance) drain(ctx context.Context) error {
 }
 
 func NewProxyManager(db *DB, upstreamHeaderKey []byte) *ProxyManager {
+	countries := db.managerCountryResolver()
 	pm := &ProxyManager{
 		proxies:         make(map[int64]*ProxyInstance),
 		publicHosts:     make(map[string]int64),
@@ -441,6 +443,7 @@ func NewProxyManager(db *DB, upstreamHeaderKey []byte) *ProxyManager {
 		pathPrefixes:    make(map[string]int64),
 		dynamicRuntime:  newDynamicRuntime(),
 		database:        db,
+		clientCountries: countries,
 	}
 	pm.upstreamHeaderKey = append([]byte(nil), upstreamHeaderKey...)
 	pm.accountRetention = newAccountRetentionTracker(db)

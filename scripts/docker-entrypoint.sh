@@ -146,15 +146,12 @@ fi
 # still the owner of the data directory, so data access is unaffected.
 primary_group="$meridian_group"
 if [ -S /var/run/docker.sock ]; then
-    docker_gid=$(stat -c '%g' /var/run/docker.sock 2>/dev/null || echo 0)
-    if [ -n "$docker_gid" ] && [ "$docker_gid" != "0" ] 2>/dev/null; then
-        group_name=$(getent group "$docker_gid" | cut -d: -f1)
-        if [ -z "$group_name" ]; then
-            addgroup -g "$docker_gid" docker 2>/dev/null || true
-            group_name=docker
-        fi
-        primary_group="$group_name"
-    fi
+    docker_gid=$(stat -c '%g' /var/run/docker.sock 2>/dev/null) \
+        || fail 'failed to determine the mounted Docker socket group'
+    case "$docker_gid" in
+        ''|*[!0-9]*) fail 'the mounted Docker socket group must be numeric' ;;
+        *) primary_group="$docker_gid" ;;
+    esac
 fi
 
 if [ "$(id -u)" -eq 0 ]; then

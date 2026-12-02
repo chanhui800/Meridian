@@ -161,29 +161,33 @@ type NodeReport struct {
 	Sequence         int64  `json:"sequence"`
 	// TelemetrySequence is shared by the full and lightweight report channels.
 	// It lets the Controller reject a delayed sample from either channel.
-	TelemetrySequence     int64                    `json:"telemetry_sequence,omitempty"`
-	SampledAtMS           int64                    `json:"sampled_at_ms,omitempty"`
-	InterfaceName         string                   `json:"interface_name"`
-	NetAddresses          []NodeNetAddress         `json:"net_addresses,omitempty"`
-	NetworkInterfaces     []NodeNetworkInterface   `json:"network_interfaces,omitempty"`
-	RXBytes               int64                    `json:"rx_bytes"`
-	TXBytes               int64                    `json:"tx_bytes"`
-	AgentVersion          string                   `json:"agent_version"`
-	AppliedConfigHash     string                   `json:"applied_config_hash"`
-	AppliedConfigRevision int64                    `json:"applied_config_revision,omitempty"`
-	ApplyError            string                   `json:"apply_error,omitempty"`
-	ApplyErrorAtMS        int64                    `json:"apply_error_at_ms,omitempty"`
-	ApplyFailures         int64                    `json:"apply_failures,omitempty"`
-	ListenerError         string                   `json:"listener_error"`
-	EventSpoolError       string                   `json:"event_spool_error,omitempty"`
-	EventQueueDepth       int                      `json:"event_queue_depth,omitempty"`
-	EventDropped          int64                    `json:"event_dropped,omitempty"`
-	CacheClearGeneration  int64                    `json:"cache_clear_generation,omitempty"`
-	SiteStats             []NodeSiteStat           `json:"site_stats,omitempty"`
-	MediaCounts           []NodeMediaCount         `json:"media_counts,omitempty"`
-	Retention             []NodeRetentionStatus    `json:"retention,omitempty"`
-	Observations          []NodeDynamicObservation `json:"observations,omitempty"`
-	Events                []NodeRequestEvent       `json:"events,omitempty"`
+	TelemetrySequence             int64                    `json:"telemetry_sequence,omitempty"`
+	SampledAtMS                   int64                    `json:"sampled_at_ms,omitempty"`
+	InterfaceName                 string                   `json:"interface_name"`
+	NetAddresses                  []NodeNetAddress         `json:"net_addresses,omitempty"`
+	NetworkInterfaces             []NodeNetworkInterface   `json:"network_interfaces,omitempty"`
+	RXBytes                       int64                    `json:"rx_bytes"`
+	TXBytes                       int64                    `json:"tx_bytes"`
+	AgentVersion                  string                   `json:"agent_version"`
+	AppliedConfigHash             string                   `json:"applied_config_hash"`
+	AppliedConfigRevision         int64                    `json:"applied_config_revision,omitempty"`
+	ClientAccessRevision          int64                    `json:"client_access_revision,omitempty"`
+	ClientAccessHash              string                   `json:"client_access_hash,omitempty"`
+	ClientAccessAttemptedRevision int64                    `json:"client_access_attempted_revision,omitempty"`
+	ClientAccessError             string                   `json:"client_access_error,omitempty"`
+	ApplyError                    string                   `json:"apply_error,omitempty"`
+	ApplyErrorAtMS                int64                    `json:"apply_error_at_ms,omitempty"`
+	ApplyFailures                 int64                    `json:"apply_failures,omitempty"`
+	ListenerError                 string                   `json:"listener_error"`
+	EventSpoolError               string                   `json:"event_spool_error,omitempty"`
+	EventQueueDepth               int                      `json:"event_queue_depth,omitempty"`
+	EventDropped                  int64                    `json:"event_dropped,omitempty"`
+	CacheClearGeneration          int64                    `json:"cache_clear_generation,omitempty"`
+	SiteStats                     []NodeSiteStat           `json:"site_stats,omitempty"`
+	MediaCounts                   []NodeMediaCount         `json:"media_counts,omitempty"`
+	Retention                     []NodeRetentionStatus    `json:"retention,omitempty"`
+	Observations                  []NodeDynamicObservation `json:"observations,omitempty"`
+	Events                        []NodeRequestEvent       `json:"events,omitempty"`
 }
 
 type NodeNetAddress struct {
@@ -992,7 +996,8 @@ func markAgentConfigsDirtyForSiteTx(tx *sql.Tx, siteID int64) error {
 	if tx == nil || siteID <= 0 {
 		return nil
 	}
-	rows, err := tx.Query("SELECT desired_node_id,applied_node_id FROM site_node_schedules WHERE site_id=?", siteID)
+	rows, err := tx.Query(`SELECT desired_node_id,applied_node_id FROM site_node_schedules WHERE site_id=?
+		UNION SELECT node_id,NULL FROM site_node_dns_graces WHERE site_id=? AND node_id>0`, siteID, siteID)
 	if err != nil {
 		return err
 	}
@@ -1292,6 +1297,9 @@ func (d *DB) DeleteControlNode(id int64) error {
 	// the deleted node accumulate forever (their finalization can never be
 	// ACKed once the node row is gone).
 	if _, err := tx.Exec("DELETE FROM site_node_drains WHERE node_id=?", id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM site_node_dns_graces WHERE node_id=?", id); err != nil {
 		return err
 	}
 	if _, err := tx.Exec("DELETE FROM agent_route_revocations WHERE node_id=?", id); err != nil {
@@ -2248,6 +2256,9 @@ func (d *DB) recordNodeReportCommit(agentToken string, report NodeReport, now ti
 			report.NetAddresses = nil
 		}
 		sourceIP = ""
+	}
+	if err := recordClientAccessPolicyAckTx(tx, id, report, now, delayedFullReport); err != nil {
+		return nodeReportCommitResult{}, err
 	}
 	reportedApplyError := strings.TrimSpace(report.ApplyError)
 	applyError := reportedApplyError

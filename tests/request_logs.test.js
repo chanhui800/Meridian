@@ -14,6 +14,12 @@ function loadRequestLogHelpers() {
   return sandbox;
 }
 
+test('country admission denial reasons have readable request log labels', () => {
+  const sandbox = loadRequestLogHelpers();
+  assert.equal(sandbox.requestLogTerminationLabel('client_country_denied'), '地区不在允许范围');
+  assert.equal(sandbox.requestLogTerminationLabel('client_country_unknown'), '无法确认客户端地区');
+});
+
 test('request log table keeps P2 fields without COLO columns', () => {
   const source = fs.readFileSync(
     path.join(__dirname, '..', 'web', 'static', 'js', 'pages', 'request-logs.js'),

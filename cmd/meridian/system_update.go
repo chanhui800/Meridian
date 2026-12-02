@@ -11,6 +11,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -18,9 +19,8 @@ import (
 	"time"
 )
 
-// System update supports two deployment shapes. A systemd-installed binary
-// can self-update in place; a containerised Controller cannot reach the Docker
-// daemon and only reports the available version plus a manual command.
+// System update supports systemd installations with the installer-managed
+// apply helper and Docker deployments with an explicitly mounted local socket.
 type systemUpdateDeployment string
 
 const (
@@ -30,6 +30,24 @@ const (
 )
 
 const systemUpdateRepository = "chanhui800/Meridian"
+
+// A systemd-installed binary cannot replace its own executable from inside the
+// hardened unit (the service user cannot write /usr/local/bin). The panel
+// instead stages a verified binary and a marker under the data directory, and a
+// separate installer-managed root helper applies it on restart. That
+// helper independently verifies release checksums before installing anything.
+const (
+	systemUpdateStagingDir   = "update"
+	systemUpdateMarkerFile   = "pending.json"
+	systemUpdateStagedBinary = "meridian.new"
+	systemUpdateHelperName   = "meridian-update-helper"
+)
+
+type systemUpdateMarker struct {
+	Version string `json:"version"`
+	Asset   string `json:"asset"`
+	SHA256  string `json:"sha256"`
+}
 
 // detectSystemUpdateDeployment reports how this Controller process is hosted.
 // It is a variable so tests can pin a deterministic deployment shape.
@@ -41,6 +59,22 @@ var detectSystemUpdateDeployment = func() systemUpdateDeployment {
 		return systemUpdateDeploymentBinary
 	}
 	return systemUpdateDeploymentUnknown
+}
+
+func nativeSystemUpdateSupported() bool {
+	helper := strings.TrimSpace(os.Getenv("MERIDIAN_UPDATE_HELPER"))
+	if !filepath.IsAbs(helper) || filepath.Clean(helper) != helper {
+		return false
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		return false
+	}
+	executable, err = filepath.EvalSymlinks(executable)
+	if err != nil || helper != filepath.Join(filepath.Dir(executable), systemUpdateHelperName) {
+		return false
+	}
+	return nativeSystemUpdateHelperSecure(helper)
 }
 
 func parseReleaseVersionParts(version string) ([3]int, bool) {
@@ -172,19 +206,25 @@ func controllerReleaseAssetName(goos, goarch string) (string, error) {
 var systemUpdateLatestCache = struct {
 	sync.Mutex
 	version   string
+	notes     string
 	fetchedAt time.Time
 }{}
 
 const systemUpdateLatestCacheTTL = 5 * time.Minute
 
-// fetchSystemUpdateLatestVersion reads the newest published release tag. It
-// only returns a strict vMAJOR.MINOR.PATCH tag and never follows pre-releases.
-func fetchSystemUpdateLatestVersion(ctx context.Context) (string, error) {
+type systemUpdateRelease struct {
+	Version string
+	Notes   string
+}
+
+// Keep the version and release notes in one snapshot so cached status cannot
+// accidentally describe a different update from the one offered for install.
+func fetchSystemUpdateLatestRelease(ctx context.Context) (systemUpdateRelease, error) {
 	systemUpdateLatestCache.Lock()
 	if systemUpdateLatestCache.version != "" && time.Since(systemUpdateLatestCache.fetchedAt) < systemUpdateLatestCacheTTL {
-		version := systemUpdateLatestCache.version
+		release := systemUpdateRelease{Version: systemUpdateLatestCache.version, Notes: systemUpdateLatestCache.notes}
 		systemUpdateLatestCache.Unlock()
-		return version, nil
+		return release, nil
 	}
 	systemUpdateLatestCache.Unlock()
 
@@ -193,39 +233,50 @@ func fetchSystemUpdateLatestVersion(ctx context.Context) (string, error) {
 	endpoint := "https://api.github.com/repos/" + systemUpdateRepository + "/releases/latest"
 	request, err := http.NewRequestWithContext(requestCtx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return "", err
+		return systemUpdateRelease{}, err
 	}
 	request.Header.Set("Accept", "application/vnd.github+json")
 	request.Header.Set("User-Agent", "Meridian/"+strings.TrimPrefix(appVersion, "v"))
 	client := &http.Client{Timeout: 15 * time.Second}
 	response, err := client.Do(request)
 	if err != nil {
-		return "", err
+		return systemUpdateRelease{}, err
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("GitHub releases returned %s", response.Status)
+		return systemUpdateRelease{}, fmt.Errorf("GitHub releases returned %s", response.Status)
 	}
 	var payload struct {
-		TagName string `json:"tag_name"`
+		TagName    string `json:"tag_name"`
+		Body       string `json:"body"`
+		Draft      bool   `json:"draft"`
+		Prerelease bool   `json:"prerelease"`
 	}
 	if err := json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&payload); err != nil {
-		return "", err
+		return systemUpdateRelease{}, err
 	}
 	version := strings.TrimSpace(payload.TagName)
-	if _, ok := parseReleaseVersionParts(version); !ok {
-		return "", errors.New("GitHub latest release is not a stable version")
+	if _, ok := parseReleaseVersionParts(version); !ok || payload.Draft || payload.Prerelease {
+		return systemUpdateRelease{}, errors.New("GitHub latest release is not a stable version")
 	}
 	systemUpdateLatestCache.Lock()
 	systemUpdateLatestCache.version = version
+	systemUpdateLatestCache.notes = strings.TrimSpace(payload.Body)
 	systemUpdateLatestCache.fetchedAt = time.Now()
 	systemUpdateLatestCache.Unlock()
-	return version, nil
+	return systemUpdateRelease{Version: version, Notes: strings.TrimSpace(payload.Body)}, nil
+}
+
+// Installation code uses the same stable-release snapshot as the status page.
+func fetchSystemUpdateLatestVersion(ctx context.Context) (string, error) {
+	release, err := fetchSystemUpdateLatestRelease(ctx)
+	return release.Version, err
 }
 
 type systemUpdateStatus struct {
 	CurrentVersion  string                 `json:"current_version"`
 	LatestVersion   string                 `json:"latest_version"`
+	ReleaseNotes    string                 `json:"release_notes"`
 	UpdateAvailable bool                   `json:"update_available"`
 	Deployment      systemUpdateDeployment `json:"deployment"`
 	UpdateSupported bool                   `json:"update_supported"`
@@ -245,7 +296,10 @@ func buildSystemUpdateStatus(latestVersion string) systemUpdateStatus {
 	}
 	switch deployment {
 	case systemUpdateDeploymentBinary:
-		status.UpdateSupported = true
+		status.UpdateSupported = nativeSystemUpdateSupported()
+		if !status.UpdateSupported {
+			status.ManualCommand = "Run install.sh update once to install or migrate the native online-update helper."
+		}
 	case systemUpdateDeploymentDocker:
 		if dockerSelfUpdateSupported() {
 			status.UpdateSupported = true
@@ -263,12 +317,14 @@ func (a *App) handleSystemUpdateStatus(w http.ResponseWriter, r *http.Request) {
 		a.jsonErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	latest, err := fetchSystemUpdateLatestVersion(r.Context())
+	release, err := fetchSystemUpdateLatestRelease(r.Context())
 	if err != nil {
 		a.jsonErr(w, http.StatusBadGateway, "failed to check for updates")
 		return
 	}
-	a.jsonOK(w, buildSystemUpdateStatus(latest))
+	status := buildSystemUpdateStatus(release.Version)
+	status.ReleaseNotes = release.Notes
+	a.jsonOK(w, status)
 }
 
 func (a *App) handleSystemUpdate(w http.ResponseWriter, r *http.Request) {
@@ -287,13 +343,27 @@ func (a *App) handleSystemUpdateApply(w http.ResponseWriter, r *http.Request) {
 		a.jsonErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	if !a.systemUpdateInProgress.CompareAndSwap(false, true) {
+		a.jsonErr(w, http.StatusConflict, "a system update is already in progress")
+		return
+	}
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			a.systemUpdateInProgress.Store(false)
+		}
+	}()
 	deployment := detectSystemUpdateDeployment()
 	if deployment == systemUpdateDeploymentDocker && dockerSelfUpdateSupported() {
-		a.handleSystemUpdateApplyDocker(w, r)
+		handedOff = a.handleSystemUpdateApplyDocker(w, r)
 		return
 	}
 	if deployment != systemUpdateDeploymentBinary {
 		a.jsonErr(w, http.StatusConflict, "online update is only available for a systemd binary installation")
+		return
+	}
+	if !nativeSystemUpdateSupported() {
+		a.jsonErr(w, http.StatusConflict, "native online-update helper is unavailable; run install.sh update once to migrate this installation")
 		return
 	}
 	latest, err := fetchSystemUpdateLatestVersion(r.Context())
@@ -314,6 +384,7 @@ func (a *App) handleSystemUpdateApply(w http.ResponseWriter, r *http.Request) {
 		a.jsonErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	handedOff = true
 	a.requestRestart()
 	a.jsonOK(w, map[string]interface{}{
 		"updating":       true,
@@ -321,20 +392,20 @@ func (a *App) handleSystemUpdateApply(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (a *App) handleSystemUpdateApplyDocker(w http.ResponseWriter, r *http.Request) {
+func (a *App) handleSystemUpdateApplyDocker(w http.ResponseWriter, r *http.Request) bool {
 	latest, err := fetchSystemUpdateLatestVersion(r.Context())
 	if err != nil {
 		a.jsonErr(w, http.StatusBadGateway, "failed to check for updates")
-		return
+		return false
 	}
 	current := strings.TrimSpace(appVersion)
 	if _, ok := parseVersion(current); !ok {
 		a.jsonErr(w, http.StatusConflict, "this build cannot update itself")
-		return
+		return false
 	}
 	if !versionLess(current, latest) {
 		a.jsonErr(w, http.StatusConflict, "already on the latest version")
-		return
+		return false
 	}
 	a.jsonOK(w, map[string]interface{}{
 		"updating":       true,
@@ -347,10 +418,12 @@ func (a *App) handleSystemUpdateApplyDocker(w http.ResponseWriter, r *http.Reque
 		time.Sleep(1500 * time.Millisecond)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		defer cancel()
+		defer a.systemUpdateInProgress.Store(false)
 		if err := applyDockerUpdate(ctx, latest); err != nil {
 			log.Printf("docker self-update to %s failed: %v", latest, err)
 		}
 	}()
+	return true
 }
 
 func applyControllerUpdate(ctx context.Context, version string) error {
@@ -366,7 +439,13 @@ func applyControllerUpdate(ctx context.Context, version string) error {
 	if len(expected) != 64 {
 		return errors.New("controller release checksum is unavailable")
 	}
-	tmp, err := os.CreateTemp("", "meridian-update-*")
+
+	stagingDir := filepath.Join(systemUpdateDataDir(), systemUpdateStagingDir)
+	if err := os.MkdirAll(stagingDir, 0o700); err != nil {
+		return err
+	}
+
+	tmp, err := os.CreateTemp(stagingDir, ".meridian-new-*")
 	if err != nil {
 		return err
 	}
@@ -385,29 +464,61 @@ func applyControllerUpdate(ctx context.Context, version string) error {
 	if actual != expected {
 		return errors.New("downloaded controller binary failed SHA-256 verification")
 	}
-	executable, err := os.Executable()
-	if err != nil {
-		return err
-	}
 	// #nosec G302 -- the staged controller binary must be executable.
 	if err := os.Chmod(tmpPath, 0o755); err != nil {
 		return err
 	}
-	staged := executable + ".new"
-	previous := executable + ".previous"
+
+	staged := filepath.Join(stagingDir, systemUpdateStagedBinary)
 	_ = os.Remove(staged)
-	if err := copyFile(tmpPath, staged); err != nil {
+	if err := os.Rename(tmpPath, staged); err != nil {
 		return err
 	}
-	if err := os.Rename(executable, previous); err != nil {
+
+	marker := systemUpdateMarker{Version: version, Asset: asset, SHA256: actual}
+	if err := writeSystemUpdateMarker(filepath.Join(stagingDir, systemUpdateMarkerFile), marker); err != nil {
 		_ = os.Remove(staged)
 		return err
 	}
-	if err := os.Rename(staged, executable); err != nil {
-		_ = os.Rename(previous, executable)
+	return nil
+}
+
+// systemUpdateDataDir returns the installation data directory. The generated
+// systemd unit pins it via MERIDIAN_DATA_DIR; a manual run falls back to the
+// working directory and finally the default install path.
+func systemUpdateDataDir() string {
+	if dir := strings.TrimSpace(os.Getenv("MERIDIAN_DATA_DIR")); dir != "" {
+		return dir
+	}
+	if wd, err := os.Getwd(); err == nil && strings.TrimSpace(wd) != "" {
+		return wd
+	}
+	return "/opt/meridian"
+}
+
+func writeSystemUpdateMarker(path string, marker systemUpdateMarker) error {
+	data, err := json.Marshal(marker)
+	if err != nil {
 		return err
 	}
-	return nil
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".pending-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, path)
 }
 
 func downloadControllerReleaseBinary(ctx context.Context, version, asset, destination string) error {
@@ -438,12 +549,17 @@ func downloadControllerReleaseBinary(ctx context.Context, version, asset, destin
 		return err
 	}
 	defer out.Close()
-	_, err = io.Copy(out, io.LimitReader(response.Body, 512<<20))
-	return err
+	if _, err := io.Copy(out, io.LimitReader(response.Body, 512<<20)); err != nil {
+		return err
+	}
+	if err := out.Sync(); err != nil {
+		return err
+	}
+	return out.Close()
 }
 
 func fileSHA256(path string) (string, error) {
-	// #nosec G304 -- path is a process-owned temporary file.
+	// #nosec G304 G703 -- path is an administrator-controlled local file.
 	file, err := os.Open(path)
 	if err != nil {
 		return "", err
@@ -454,23 +570,4 @@ func fileSHA256(path string) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(digest.Sum(nil)), nil
-}
-
-func copyFile(source, destination string) error {
-	// #nosec G304 -- source is a process-owned temporary file.
-	input, err := os.Open(source)
-	if err != nil {
-		return err
-	}
-	defer input.Close()
-	// #nosec G304 G302 -- destination is the staged executable path and needs the exec bit.
-	output, err := os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o755)
-	if err != nil {
-		return err
-	}
-	_, err = io.Copy(output, input)
-	if closeErr := output.Close(); err == nil {
-		err = closeErr
-	}
-	return err
 }

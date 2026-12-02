@@ -114,4 +114,61 @@ fi
 grep -Fq 'usage: meridian admin reset-password' "$test_root/admin.out" \
     || fail_test 'the admin command was not forwarded to Meridian'
 
+if [ -S /var/run/docker.sock ] && command -v python3 >/dev/null 2>&1; then
+    socket_test_root="$test_root/socket-gid"
+    mkdir -p "$socket_test_root/bin" "$socket_test_root/data"
+    cat > "$socket_test_root/bin/meridian" <<'STUB'
+#!/bin/sh
+set -eu
+[ -r /var/run/docker.sock ] && [ -w /var/run/docker.sock ]
+printf '%s:%s\n' "$(id -u)" "$(id -g)" > /app/data/socket-identity
+STUB
+    chmod 0755 "$socket_test_root/bin/meridian"
+
+    for socket_gid in 0 20002; do
+        socket_path="$socket_test_root/docker.sock"
+        python3 - "$socket_path" <<'PY'
+import os
+import socket
+import sys
+
+path = sys.argv[1]
+try:
+    os.unlink(path)
+except FileNotFoundError:
+    pass
+listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+listener.bind(path)
+listener.close()
+PY
+        docker run --rm --entrypoint /bin/sh -v "$socket_test_root:/socket-test" \
+            "$image" -c 'chown "0:$1" /socket-test/docker.sock; chmod 0660 /socket-test/docker.sock' sh "$socket_gid"
+        socket_before=$(stat -c '%u:%g:%a' "$socket_path")
+        if [ "$socket_gid" -eq 0 ]; then
+            docker run --rm --entrypoint /bin/sh \
+                -v "$socket_test_root:/socket-test" \
+                -v "$socket_test_root/data:/app/data" \
+                -v "$socket_path:/var/run/docker.sock" \
+                "$image" -c 'cp /socket-test/bin/meridian /app/socket-probe; rm /app/meridian; mv /app/socket-probe /app/meridian; exec /usr/local/bin/docker-entrypoint.sh meridian' \
+                >/dev/null
+        else
+            docker run --rm --entrypoint /bin/sh \
+                -v "$socket_test_root:/socket-test" \
+                -v "$socket_test_root/data:/app/data" \
+                -v "$socket_path:/var/run/docker.sock" \
+                "$image" -c 'addgroup -g 20001 docker; cp /socket-test/bin/meridian /app/socket-probe; rm /app/meridian; mv /app/socket-probe /app/meridian; exec /usr/local/bin/docker-entrypoint.sh meridian' \
+                >/dev/null
+        fi
+        selected_identity=$(docker run --rm --entrypoint /bin/sh -v "$socket_test_root/data:/app/data:ro" \
+            "$image" -c 'cat /app/data/socket-identity')
+        [ "$selected_identity" = "10001:$socket_gid" ] \
+            || fail_test "socket GID $socket_gid selected $selected_identity as the primary identity"
+        [ "$(stat -c '%u:%g:%a' "$socket_path")" = "$socket_before" ] \
+            || fail_test "socket GID $socket_gid changed the host socket ownership or permissions"
+    done
+    printf 'docker socket GID tests passed\n'
+else
+    printf 'docker socket GID integration checks skipped (requires Linux Docker socket and Python 3)\n'
+fi
+
 printf 'docker entrypoint tests passed\n'

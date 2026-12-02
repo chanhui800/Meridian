@@ -21,7 +21,7 @@ const (
 	// databaseSchemaVersion is independent from the application and backup
 	// format versions. It is persisted in SQLite so restores can reject a
 	// database whose columns/state are newer than this binary understands.
-	databaseSchemaVersion                      = 63
+	databaseSchemaVersion                      = 65
 	watchHistorySourceBackfillSiteLimit        = 128
 	watchHistorySourceBackfillSourceLimit      = 4096
 	watchHistorySourceBackfillPerCategoryLimit = 256
@@ -793,6 +793,12 @@ func (d *DB) migrateOnce() error {
 		return err
 	}
 	for _, migration := range []struct{ column, sql string }{
+		{"client_access_enabled", "ALTER TABLE system_settings ADD COLUMN client_access_enabled INTEGER NOT NULL DEFAULT 0"},
+		{"client_access_allowed_countries", "ALTER TABLE system_settings ADD COLUMN client_access_allowed_countries TEXT NOT NULL DEFAULT 'CN'"},
+		{"client_access_allow_unknown", "ALTER TABLE system_settings ADD COLUMN client_access_allow_unknown INTEGER NOT NULL DEFAULT 0"},
+		{"client_access_lookup_mode", "ALTER TABLE system_settings ADD COLUMN client_access_lookup_mode TEXT NOT NULL DEFAULT 'strict'"},
+		{"client_access_relay_cidrs", "ALTER TABLE system_settings ADD COLUMN client_access_relay_cidrs TEXT NOT NULL DEFAULT ''"},
+		{"client_access_revision", "ALTER TABLE system_settings ADD COLUMN client_access_revision INTEGER NOT NULL DEFAULT 1"},
 		{"traffic_billing_mode", "ALTER TABLE system_settings ADD COLUMN traffic_billing_mode TEXT NOT NULL DEFAULT 'bidirectional'"},
 		{"traffic_reset_day", "ALTER TABLE system_settings ADD COLUMN traffic_reset_day INTEGER NOT NULL DEFAULT 1"},
 		{"log_write_playback", "ALTER TABLE system_settings ADD COLUMN log_write_playback INTEGER NOT NULL DEFAULT 1"},
@@ -1339,6 +1345,12 @@ func (d *DB) migrateOnce() error {
 		}
 	}
 	if err := ensureTelegramTrafficAlertStateSchema(ctx, conn, previousSchemaVersion); err != nil {
+		return err
+	}
+	if err := ensureClientAccessPolicySyncSchema(ctx, conn); err != nil {
+		return err
+	}
+	if err := ensureScheduleDNSGraceSchema(ctx, conn); err != nil {
 		return err
 	}
 	if err := repairLegacyTMDBCredentialState(ctx, conn, previousSchemaVersion); err != nil {

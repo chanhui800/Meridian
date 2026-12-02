@@ -18,7 +18,7 @@ concurrency:
 jobs:
   verify:
     runs-on: ubuntu-22.04
-    timeout-minutes: 30
+    timeout-minutes: 50
     permissions:
       contents: read
       actions: read
@@ -75,62 +75,19 @@ jobs:
         with:
           node-version: 22.16.0
 
+      # The exact main commit already runs the full test/security matrix in CI.
+      # Wait for that run instead of duplicating it inside the tag workflow.
+      - name: Require exact main CI and CodeQL runs
+        env:
+          RELEASE_COMMIT: ${{ steps.release_tag.outputs.commit }}
+        run: node scripts/release-ci-gate.mjs "$GITHUB_REPOSITORY" "$RELEASE_COMMIT"
+
       - name: Require the exact release commit to pass CodeQL policy
         run: |
           node scripts/codeql-policy.mjs release \
             --repo "$GITHUB_REPOSITORY" --sha "$(git rev-parse HEAD)" \
             --policy .github/codeql-reviewed-alerts.json
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
-
-      - name: Verify and test
-        run: |
-          go mod verify
-          go test -race -timeout=20m ./...
-          go vet ./...
-          GOOS=windows GOARCH=amd64 go vet ./...
-          GOOS=darwin GOARCH=arm64 go vet ./...
-          find web/static/js -name '*.js' -print0 | xargs -0 -n1 node --check
-          node --test tests/*.test.js
-          bash -n install.sh
-          bash -n scripts/agent-install.sh
-          bash -n scripts/docker-entrypoint.sh
-          bash -n tests/install_test.sh
-          bash -n tests/install_health_test.sh
-          bash -n tests/install_lifecycle_safety_test.sh
-          bash -n tests/install_purge_guard_test.sh
-          bash -n tests/release_install_smoke_test.sh
-          bash -n tests/docker_entrypoint_test.sh
-          bash -n tests/upstream_header_key_test.sh
-          bash -n tests/dynamic_route_key_test.sh
-          bash -n scripts/release-policy.sh
-          bash -n tests/release_policy_test.sh
-          shellcheck install.sh scripts/agent-install.sh scripts/docker-entrypoint.sh scripts/release-policy.sh tests/install_test.sh tests/install_health_test.sh tests/install_lifecycle_safety_test.sh tests/install_purge_guard_test.sh tests/release_install_smoke_test.sh tests/docker_entrypoint_test.sh tests/upstream_header_key_test.sh tests/dynamic_route_key_test.sh tests/release_policy_test.sh
-          bash tests/dynamic_route_key_test.sh
-          bash tests/upstream_header_key_test.sh
-          bash tests/install_health_test.sh
-          bash tests/install_lifecycle_safety_test.sh
-          bash tests/install_purge_guard_test.sh
-          bash tests/install_test.sh
-          bash tests/release_policy_test.sh
-
-      - name: Test Docker entrypoint
-        run: bash tests/docker_entrypoint_test.sh
-
-      - name: Vulnerability scan
-        run: |
-          go install golang.org/x/vuln/cmd/govulncheck@v1.6.0
-          govulncheck ./...
-
-      - name: Security lint
-        run: |
-          go install github.com/securego/gosec/v2/cmd/gosec@v2.28.0
-          gosec -quiet -severity medium -confidence medium ./...
-
-      - name: Build
-        run: go build -trimpath -buildvcs=false -o meridian ./cmd/meridian
 
   build:
     needs: verify
@@ -304,6 +261,8 @@ jobs:
             VERSION=${{ env.RELEASE_TAG }}
           tags: |
             ${{ env.IMAGE_NAME }}:${{ env.RELEASE_TAG }}
+          cache-from: type=gha,scope=meridian-ci
+          cache-to: type=gha,scope=meridian-ci,mode=max,ignore-error=true,timeout=2m
           provenance: mode=max
           sbom: true
 

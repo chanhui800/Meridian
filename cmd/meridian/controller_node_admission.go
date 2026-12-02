@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"net/http"
+	"time"
 )
 
 // controllerNodeAdmissionSnapshot is immutable after publication. Ownership is
@@ -12,6 +13,10 @@ import (
 // Controller once a site has been handed off.
 type controllerNodeAdmissionSnapshot struct {
 	owners map[int64]int64
+	// Controller grace deadlines are absolute and durable. Agent bundles reuse
+	// this immutable snapshot with ephemeral local IDs, but only deadline gates.
+	graceUntil map[int64]int64
+	edgeGrace  map[int64]int64
 }
 
 type controllerNodeAdmissionQueryer interface {
@@ -62,7 +67,23 @@ func readControllerNodeAdmission(queryer controllerNodeAdmissionQueryer) (*contr
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("load controller node admission: %w", err)
 	}
-	return next, nil
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("load controller node admission: %w", err)
+	}
+	graces, err := queryer.Query("SELECT site_id,expires_at_ms FROM site_node_dns_graces WHERE node_id=0")
+	if err != nil {
+		return nil, fmt.Errorf("load controller node admission grace: %w", err)
+	}
+	defer graces.Close()
+	next.graceUntil = make(map[int64]int64)
+	for graces.Next() {
+		var siteID, deadline int64
+		if err := graces.Scan(&siteID, &deadline); err != nil {
+			return nil, fmt.Errorf("load controller node admission grace: %w", err)
+		}
+		next.graceUntil[siteID] = deadline
+	}
+	return next, graces.Err()
 }
 
 // commitControllerNodeAdmission reads the replacement ownership state from the
@@ -91,12 +112,26 @@ func (d *DB) controllerNodeOwnsSite(siteID int64) bool {
 	if d == nil || d.edgeEphemeral || siteID <= 0 {
 		return false
 	}
+	return d.controllerNodeOwnsSiteAt(siteID, time.Now())
+}
+
+func (d *DB) controllerNodeOwnsSiteAt(siteID int64, now time.Time) bool {
+	if d == nil || d.edgeEphemeral || siteID <= 0 {
+		return false
+	}
 	snapshot := d.controllerNodeAdmission.Load()
-	return snapshot != nil && snapshot.owners[siteID] > 0
+	return snapshot != nil && snapshot.owners[siteID] > 0 && snapshot.graceUntil[siteID] <= now.UnixMilli()
 }
 
 func (d *DB) rejectControllerNodeAdmission(w http.ResponseWriter, siteID int64) bool {
-	if !d.controllerNodeOwnsSite(siteID) {
+	deny := d.controllerNodeOwnsSite(siteID)
+	if d != nil && d.edgeEphemeral {
+		if snapshot := d.controllerNodeAdmission.Load(); snapshot != nil {
+			deadline := snapshot.edgeGrace[siteID]
+			deny = deadline > 0 && deadline <= time.Now().UnixMilli()
+		}
+	}
+	if !deny {
 		return false
 	}
 	w.Header().Set("Cache-Control", "no-store")

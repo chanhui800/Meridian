@@ -144,6 +144,7 @@ const API = {
   },
   getSystemSettings() { return this.request('GET', '/api/system-settings'); },
   saveSystemSettings(data) { return this.request('POST', '/api/system-settings', data); },
+  getClientAccessStatus() { return this.request('GET', '/api/system-settings/client-access-status'); },
 
   // Sites
   ingressCapabilities() { return this.request('GET', '/api/ingress-capabilities'); },

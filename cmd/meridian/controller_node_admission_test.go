@@ -163,6 +163,11 @@ func (f *controllerNodeAdmissionFixture) apply(t *testing.T) {
 	if err := f.reconcile(f.now.Add(time.Second)); err != nil {
 		t.Fatalf("commit applied node ownership: %v", err)
 	}
+	// These pre-existing admission tests exercise the steady state after DNS
+	// cache transition. Dedicated DNS grace tests cover the fifteen minutes.
+	if err := f.app.db.expireSiteNodeDNSGraces(f.now.Add(time.Second + siteNodeDNSGraceWindow)); err != nil {
+		t.Fatalf("advance past DNS grace: %v", err)
+	}
 	f.hits.Store(0)
 }
 

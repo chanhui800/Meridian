@@ -261,38 +261,44 @@ func (b *edgeProxyBundle) drain(ctx context.Context) {
 }
 
 type edgeAgentRuntime struct {
-	mu                   sync.RWMutex
-	lifecycleMu          sync.Mutex
-	drainWG              sync.WaitGroup
-	stateDir             string
-	nodeGUID             string
-	sessionEpoch         int64
-	leaseID              string
-	quiesced             atomic.Bool
-	port                 int
-	listenFamily         string
-	handler              http.Handler
-	certificate          *tls.Certificate
-	server               *http.Server
-	bundle               *edgeProxyBundle
-	drainContext         context.Context
-	drainCancel          context.CancelFunc
-	drainingBundles      map[*edgeProxyBundle]struct{}
-	appliedHash          string
-	appliedRevision      int64
-	telemetrySequence    int64
-	siteCounterEpoch     uint64
-	siteCounterEpochs    map[int64]uint64
-	siteStatsCursor      int64
-	mediaCursor          int64
-	retentionCursor      int64
-	cacheClearGeneration int64
-	listenerError        string
-	applyError           string
-	applyErrorAtMS       int64
-	applyFailures        int64
-	eventSpoolError      string
-	events               edgeEventStore
+	countryResolverMu             sync.Mutex
+	clientCountries               *clientCountryResolver
+	mu                            sync.RWMutex
+	lifecycleMu                   sync.Mutex
+	drainWG                       sync.WaitGroup
+	stateDir                      string
+	nodeGUID                      string
+	sessionEpoch                  int64
+	leaseID                       string
+	quiesced                      atomic.Bool
+	port                          int
+	listenFamily                  string
+	handler                       http.Handler
+	certificate                   *tls.Certificate
+	server                        *http.Server
+	bundle                        *edgeProxyBundle
+	drainContext                  context.Context
+	drainCancel                   context.CancelFunc
+	drainingBundles               map[*edgeProxyBundle]struct{}
+	appliedHash                   string
+	appliedRevision               int64
+	clientAccessRevision          int64
+	clientAccessHash              string
+	clientAccessAttemptedRevision int64
+	clientAccessError             string
+	telemetrySequence             int64
+	siteCounterEpoch              uint64
+	siteCounterEpochs             map[int64]uint64
+	siteStatsCursor               int64
+	mediaCursor                   int64
+	retentionCursor               int64
+	cacheClearGeneration          int64
+	listenerError                 string
+	applyError                    string
+	applyErrorAtMS                int64
+	applyFailures                 int64
+	eventSpoolError               string
+	events                        edgeEventStore
 	// structuredPlaybackEvents is enabled for the production Agent proxy. Its
 	// ephemeral database parses playback-sync requests and forwards the
 	// resulting WatchHistory event directly, so observe must not enqueue the
@@ -1050,6 +1056,10 @@ func (runtime *edgeAgentRuntime) syncSiteTrafficLimits(config AgentRuntimeConfig
 		return
 	}
 	applyAgentRequestLogPolicy(bundle.database, config.RequestLogPolicy)
+	applyAgentDNSGraces(bundle.database, bundle.localSites, config)
+	// The policy has a separate identity and ACK; applying it never changes
+	// route revisions or listener generations.
+	runtime.syncClientAccessPolicy(config.ClientAccessPolicy)
 	runtime.mu.RLock()
 	ackedReports := make(map[int64]ProxyRuntimeStat, len(runtime.siteReported))
 	for siteID, stat := range runtime.siteReported {
@@ -1271,6 +1281,10 @@ func buildEdgeProxy(config AgentRuntimeConfig, runtime *edgeAgentRuntime) (*edge
 	}
 	database.edgeEphemeral = true
 	applyAgentRequestLogPolicy(database, config.RequestLogPolicy)
+	if err := applyAgentClientAccessPolicy(database, config.ClientAccessPolicy); err != nil {
+		database.Close()
+		return nil, err
+	}
 	bundle := &edgeProxyBundle{database: database, localSites: make(map[int64]edgeSiteIdentity), centralSites: make(map[int64]struct{})}
 	database.edgeTelemetrySink = func(event edgeTelemetryEvent) {
 		mapped, ok := edgeTelemetryEventSiteID(event, bundle.localSites)
@@ -1404,6 +1418,7 @@ func buildEdgeProxy(config AgentRuntimeConfig, runtime *edgeAgentRuntime) (*edge
 	// so observe never emits a second raw-body event for the same request.
 	runtime.structuredPlaybackEvents.Store(true)
 	manager := NewProxyManager(database, nil)
+	manager.clientCountries = runtime.countryResolver()
 	bundle.manager = manager
 	if runtime.resolver != nil {
 		manager.dynamicRuntime.resolver = runtime.resolver
@@ -1449,6 +1464,7 @@ func buildEdgeProxy(config AgentRuntimeConfig, runtime *edgeAgentRuntime) (*edge
 		handler.ServeHTTP(w, r.WithContext(ctx))
 	})
 	bundle.handler = runtime.observe(siteIDs, router, probeSecret)
+	applyAgentDNSGraces(database, bundle.localSites, config)
 	return bundle, nil
 }
 
@@ -1646,6 +1662,12 @@ func (runtime *edgeAgentRuntime) apply(config AgentRuntimeConfig) (retErr error)
 	if err := validateAgentConfigEnvelope(config); err != nil {
 		return err
 	}
+	runtime.mu.RLock()
+	policyErr := clientAccessPolicyTransitionError(runtime.clientAccessRevision, runtime.clientAccessHash, config.ClientAccessPolicy)
+	runtime.mu.RUnlock()
+	if policyErr != nil {
+		return policyErr
+	}
 	listenFamily := strings.ToLower(strings.TrimSpace(config.ListenFamily))
 	if listenFamily == "" {
 		listenFamily = "auto"
@@ -1723,6 +1745,7 @@ func (runtime *edgeAgentRuntime) apply(config AgentRuntimeConfig) (retErr error)
 	runtime.mu.Lock()
 	runtime.appliedHash = config.ConfigHash
 	runtime.appliedRevision = config.ConfigRevision
+	runtime.recordClientAccessAppliedLocked(config.ClientAccessPolicy)
 	// A counter epoch identifies the Agent process, not a routing bundle. Keep
 	// it stable across hot applies so draining requests remain in one stream.
 	if runtime.siteCounterEpoch == 0 {
@@ -1748,6 +1771,12 @@ func (runtime *edgeAgentRuntime) apply(config AgentRuntimeConfig) (retErr error)
 }
 
 func validateAgentConfigEnvelope(config AgentRuntimeConfig) error {
+	if err := validateAgentDNSGraces(config); err != nil {
+		return err
+	}
+	if err := validateAgentClientAccessPolicy(config.ClientAccessPolicy); err != nil {
+		return err
+	}
 	if config.SchemaVersion != agentConfigSchemaVersion || config.ConfigHash == "" || config.NodeGUID == "" {
 		return errors.New("Agent configuration is invalid")
 	}
@@ -1864,6 +1893,12 @@ func (runtime *edgeAgentRuntime) quiesce(closeWriter bool) error {
 	// cancellation drains them. Join those owners before exporting/stopping the
 	// runtime's one spool writer.
 	runtime.drainWG.Wait()
+	if closeWriter {
+		runtime.countryResolverMu.Lock()
+		resolver := runtime.clientCountries
+		runtime.countryResolverMu.Unlock()
+		resolver.close()
+	}
 	// The debounced spool may still hold <2s of unpersisted events; a
 	// graceful stop (self-update, systemd) must not lose them. Retry briefly
 	// because the usual cause is a transient write error. Each attempt is a
@@ -2941,6 +2976,14 @@ func runEdgeAgent() (runErr error) {
 	defer wsReporter.close()
 	bootID := edgeBootID()
 	liveErrCh := make(chan error, 1)
+	policyWake := make(chan struct{}, 1)
+	policyWatchCtx, cancelPolicyWatch := context.WithCancel(ctx)
+	policyWatchDone := make(chan struct{})
+	go func() {
+		defer close(policyWatchDone)
+		edgeClientAccessWatchLoop(policyWatchCtx, client, controller, state.Token, bootID, sessionEpoch, runtime, policyWake)
+	}()
+	defer func() { cancelPolicyWatch(); <-policyWatchDone }()
 	var liveMu sync.Mutex
 	var liveCancel context.CancelFunc
 	var liveDone chan struct{}
@@ -3084,6 +3127,11 @@ func runEdgeAgent() (runErr error) {
 				}
 				return updateErr
 			}
+		default:
+		}
+		select {
+		case <-policyWake:
+			lastConfigAt = time.Time{}
 		default:
 		}
 		now := time.Now()
@@ -3274,6 +3322,10 @@ func runEdgeAgent() (runErr error) {
 			report.AgentLeaseID, report.SessionEpoch = runtime.reportIdentity()
 			runtime.mu.RLock()
 			report.CacheClearGeneration = runtime.cacheClearGeneration
+			report.ClientAccessRevision = runtime.clientAccessRevision
+			report.ClientAccessHash = runtime.clientAccessHash
+			report.ClientAccessAttemptedRevision = runtime.clientAccessAttemptedRevision
+			report.ClientAccessError = runtime.clientAccessError
 			report.SiteCounterEpoch = strconv.FormatUint(runtime.siteCounterEpoch, 10)
 			runtime.mu.RUnlock()
 			report.EventSpoolError, report.EventQueueDepth = runtime.eventSpoolStatus()
@@ -3350,6 +3402,8 @@ func runEdgeAgent() (runErr error) {
 			continue
 		}
 		select {
+		case <-policyWake:
+			lastConfigAt = time.Time{}
 		case <-ctx.Done():
 			return nil
 		case result := <-updates.results:
