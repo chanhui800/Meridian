@@ -32,6 +32,8 @@ audit_marker_creations=0
 audit_marker_command=''
 audit_changed_after_removal=''
 audit_systemd=0
+audit_update_state_present=0
+audit_update_state_symlink=0
 
 # Model the installer's direct unit-file existence test as well as as_root's
 # tests; there is no physical unit or service in this virtual filesystem.
@@ -50,6 +52,8 @@ as_root() {
   case "$operation" in
     test)
       case "$1:$target" in
+        "-d:${INSTALL_DIR}/.meridian-update-state"|"-e:${INSTALL_DIR}/.meridian-update-state") [ "$audit_update_state_present" -eq 1 ] ;;
+        "!:${INSTALL_DIR}/.meridian-update-state") [ "$2" = -L ] && [ "$audit_update_state_symlink" -eq 0 ] ;;
         "-e:$NGINX_CONFIG"|"-L:$NGINX_CONFIG") return 1 ;;
         "-L:$DATA_DIR") [ "$audit_final_symlink" -eq 1 ] ;;
         -L:*/.meridian-data-directory) [ "$audit_marker_symlink" -eq 1 ] ;;
@@ -98,7 +102,9 @@ as_root() {
     rm)
       audit_removals+=("$*")
       if [ "$1" = -rf ]; then audit_recursive+=("$target"); fi
-      if [ "$target" = "$SERVICE_FILE" ]; then audit_unit_present=0; fi
+      for target in "$@"; do
+        if [ "$target" = "$SERVICE_FILE" ]; then audit_unit_present=0; fi
+      done
       ;;
     systemctl)
       if [ "$1" = show ]; then
@@ -119,6 +125,7 @@ reset_audit() {
   audit_empty_data=0; audit_env_mode=600; audit_unit_owner=0
   audit_marker_creations=0; audit_marker_command=''; audit_changed_after_removal=''
   audit_systemd=0
+  audit_update_state_present=0; audit_update_state_symlink=0
   ASSUME_YES=1; PURGE_DATA=1
 }
 
@@ -205,6 +212,20 @@ if [ "${#audit_recursive[@]}" -ne 1 ] || [ "${audit_recursive[0]}" != "$DATA_DIR
   exit 1
 fi
 [ "$audit_unit_present" -eq 0 ] || { echo 'FAIL: the virtual legacy unit was not removed during uninstall' >&2; exit 1; }
+
+reset_audit
+DATA_DIR=/srv/meridian-data
+audit_marker_present=1; audit_update_state_present=1
+do_uninstall >/dev/null
+[ "${#audit_recursive[@]}" -eq 2 ] \
+  && [ "${audit_recursive[0]}" = "${INSTALL_DIR}/.meridian-update-state" ] \
+  && [ "${audit_recursive[1]}" = "$DATA_DIR" ] \
+  || { echo 'FAIL: trusted recovery state was not removed before the dedicated data directory' >&2; exit 1; }
+
+reset_audit
+DATA_DIR=/srv/meridian-data
+audit_marker_present=1; audit_update_state_present=1; audit_update_state_symlink=1
+expect_purge_refused 'a substituted recovery-state symlink'
 
 reset_audit
 DATA_DIR=/srv/legacy-writable-env

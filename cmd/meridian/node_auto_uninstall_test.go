@@ -296,8 +296,8 @@ func TestSchema63AddsPendingDeletionStateToSchema62(t *testing.T) {
 		t.Fatal(err)
 	}
 	var schema int
-	if err := app.db.db.QueryRow(`PRAGMA user_version`).Scan(&schema); err != nil || schema != 63 {
-		t.Fatalf("schema=%d err=%v, want 63", schema, err)
+	if err := app.db.db.QueryRow(`PRAGMA user_version`).Scan(&schema); err != nil || schema != databaseSchemaVersion {
+		t.Fatalf("schema=%d err=%v, want %d", schema, err, databaseSchemaVersion)
 	}
 	upgraded, err := app.db.controlNodeByID(node.ID, time.Now().UTC())
 	if err != nil || upgraded.UninstallPending || upgraded.UninstallRequestedAtMS != 0 || upgraded.DeletionPending {

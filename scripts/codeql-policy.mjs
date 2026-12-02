@@ -261,7 +261,7 @@ async function main(args) {
       requireValue(options['--base-policy'] && /^[a-f0-9]{40}$/.test(options['--base-sha'] ?? ''), 'Trusted PR base policy and commit missing');
       const basePolicy = JSON.parse(readFileSync(options['--base-policy'], 'utf8').replace(/^\uFEFF/, ''));
       const controls = ['scripts/codeql-policy.mjs', '.github/codeql-reviewed-alerts.json', '.github/codeql-review.schema.json',
-        '.github/workflows/codeql.yml', '.github/workflows/release.yml'];
+        '.github/workflows/codeql.yml', '.github/workflows/release.yml', '.github/workflows/ci.yml', 'scripts/release-ci-gate.mjs'];
       const changes = execFileSync('git', ['diff', '--name-only', options['--base-sha'], '--', ...controls], { cwd: root, encoding: 'utf8' });
       report = await verifyPullRequestScan({ repo: options['--repo'], number: options['--pr'], headSHA: options['--head-sha'], actor: options['--actor'],
         basePolicy, candidatePolicy: policy, controlsChanged: changes.trim().length > 0, documents, root,

@@ -28,6 +28,11 @@ work_dir=$(sudo -n mktemp -d /opt/meridian-release-smoke.XXXXXXXX)
 service_account=meridian-smoke-${work_dir##*.}
 unit=$service_account.service
 unit_file=/etc/systemd/system/$unit
+update_unit=$service_account-update.service
+update_unit_file=/etc/systemd/system/$update_unit
+accept_unit=$service_account-update-accept.service
+accept_unit_file=/etc/systemd/system/$accept_unit
+binary_root=/usr/local/lib/$service_account
 drop_in=$unit_file.d/loopback.conf
 scratch=$work_dir/private
 phase=setup
@@ -44,19 +49,27 @@ cleanup() {
         fi
     fi
     if (( owns_unit )); then
+        sudo -n systemctl stop "$accept_unit" >/dev/null 2>&1 || true
         if [[ -f $unit_file ]]; then
             sudo -n systemctl disable --now "$unit" >/dev/null 2>&1 || status=1
         fi
-        sudo -n rm -f -- "$unit_file" "$drop_in" || status=1
+        sudo -n systemctl stop "$update_unit" >/dev/null 2>&1 || true
+        sudo -n rm -f -- "$unit_file" "$update_unit_file" "$accept_unit_file" "$drop_in" || status=1
         sudo -n rmdir -- "$unit_file.d" || status=1
         sudo -n systemctl daemon-reload || status=1
         sudo -n systemctl reset-failed "$unit" >/dev/null 2>&1 || true
+        sudo -n systemctl reset-failed "$update_unit" >/dev/null 2>&1 || true
+        sudo -n systemctl reset-failed "$accept_unit" >/dev/null 2>&1 || true
         if getent passwd "$service_account" >/dev/null; then
             sudo -n userdel "$service_account" || status=1
         fi
         if getent group "$service_account" >/dev/null; then
             sudo -n groupdel "$service_account" || status=1
         fi
+        case $binary_root in
+            /usr/local/lib/meridian-smoke-*) sudo -n rm -rf -- "$binary_root" || status=1 ;;
+            *) status=1 ;;
+        esac
     fi
     case $work_dir in
         /opt/meridian-release-smoke.*) sudo -n rm -rf -- "$work_dir" || status=1 ;;
@@ -68,13 +81,16 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-if [[ -e $unit_file || -L $unit_file || -e $unit_file.d || -L $unit_file.d ]] \
+if [[ -e $unit_file || -L $unit_file || -e $unit_file.d || -L $unit_file.d \
+    || -e $update_unit_file || -L $update_unit_file || -e $accept_unit_file || -L $accept_unit_file \
+    || -e $binary_root || -L $binary_root ]] \
     || getent passwd "$service_account" >/dev/null || getent group "$service_account" >/dev/null; then
     echo 'The temporary service name is already in use' >&2
     exit 1
 fi
 sudo -n mkdir -- "$unit_file.d"
 owns_unit=1
+sudo -n install -d -o root -g root -m 0755 "$binary_root"
 sudo -n chown "$(id -u):$(id -g)" "$work_dir"
 chmod 0711 "$work_dir"
 mkdir -m 0700 -- "$scratch"
@@ -95,7 +111,7 @@ printf '[Service]\nEnvironmentFile=%s/listener.env\n' "$work_dir" | sudo -n tee 
 run_installer() (
     local installer=$1 install_root=$2 requested_tag=$3
     shift 3
-    export MERIDIAN_REPO="$release_repo" MERIDIAN_INSTALL_DIR="$install_root/bin"
+    export MERIDIAN_REPO="$release_repo" MERIDIAN_INSTALL_DIR="$binary_root/${install_root##*/}"
     export MERIDIAN_DATA_DIR="$install_root/data" MERIDIAN_BACKUP_DIR="$install_root/backups"
     export MERIDIAN_SERVICE_FILE="$unit_file" MERIDIAN_SERVICE_NAME="$unit"
     export MERIDIAN_NGINX_ROOT="$install_root/nginx"
@@ -129,9 +145,9 @@ local_http() { curl --noproxy '*' --connect-timeout 2 --max-time 10 -fsS "$@"; }
 
 verify_running() {
     local install_root=$1 expected_tag=$2
-    [[ $("$install_root/bin/meridian" --version) == "$expected_tag" ]]
+    [[ $("$binary_root/${install_root##*/}/meridian" --version) == "$expected_tag" ]]
     sudo -n systemctl is-active --quiet "$unit"
-    sudo -n env DB_PATH="$install_root/data/meridian.db" "$install_root/bin/meridian" --healthcheck
+    sudo -n env DB_PATH="$install_root/data/meridian.db" "$binary_root/${install_root##*/}/meridian" --healthcheck
     local_http "$panel/api/auth/check" | jq -e '.mode == "single_admin"' >/dev/null
 }
 
@@ -155,6 +171,8 @@ PY
 phase='fresh installation'
 run_installer "$repo_root/install.sh" "$work_dir/fresh" "$tag" install --no-domain -y > "$scratch/installer.log" 2>&1
 verify_running "$work_dir/fresh" "$tag"
+[[ -f $update_unit_file && -f $accept_unit_file ]]
+sudo -n systemd-analyze verify "$unit_file" "$update_unit_file" "$accept_unit_file"
 local_http "$panel/api/auth/check" | jq -e '.needs_setup' >/dev/null
 verify_embedded_files
 fresh_schema=$(schema_version "$work_dir/fresh")

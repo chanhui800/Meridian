@@ -288,7 +288,7 @@ func requestDiagnosticsFailed(value RequestDiagnostics) bool {
 	if value.DiagnosticsVersion != requestDiagnosticsVersion {
 		return false
 	}
-	return requestDiagnosticsEnum(value.TerminationReason, "client_canceled", "client_deadline", "upstream_error", "downstream_error", "proxy_aborted", "site_stopping") != ""
+	return requestDiagnosticsEnum(value.TerminationReason, "client_canceled", "client_deadline", "upstream_error", "downstream_error", "proxy_aborted", "site_stopping", "client_country_denied", "client_country_unknown") != ""
 }
 
 func filterRequestDiagnosticsFields(value RequestDiagnostics, status, timeline, category, backend bool) RequestDiagnostics {

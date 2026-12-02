@@ -11,6 +11,7 @@ bash "${REPO_ROOT}/tests/install_purge_guard_test.sh"
 if [ "${MERIDIAN_INSTALL_TEST_FOCUS:-}" = purge-guard ]; then
     exit 0
 fi
+bash "${REPO_ROOT}/tests/install_online_update_test.sh"
 TEST_ROOT=$(mktemp -d)
 
 cleanup() {
@@ -87,10 +88,12 @@ assert_not_contains() {
 }
 
 write_legacy_systemd_service() {
-    cat > "$SERVICE_FILE" <<'UNIT'
+    cat > "$SERVICE_FILE" <<UNIT
 [Unit]
 Description=Meridian test service
 [Service]
+EnvironmentFile=${DATA_DIR}/.env
+ExecStart=${INSTALL_DIR}/${BIN_NAME}
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 UNIT
 }
@@ -868,6 +871,9 @@ BINARY
 # v1.8 needs AF_NETLINK to enumerate local interfaces for self-target
 # protection. Update the installer-managed v1.7 unit transactionally without
 # enabling a previously disabled service, and restore it byte-for-byte on rollback.
+# This suite uses a user-owned temporary tree. The real ownership/ancestor
+# guard is exercised independently by install_lifecycle_safety_test.sh.
+validate_system_update_install_directory() { return 0; }
 systemd_migration_tmp=$(mktemp -d "${TEST_ROOT}/systemd-migration.XXXXXX")
 systemd_calls="${TEST_ROOT}/systemd-migration.calls"
 write_legacy_systemd_service
@@ -888,6 +894,8 @@ cp "$SERVICE_FILE" "${TEST_ROOT}/legacy-systemd.before"
 )
 cmp -s "$SERVICE_FILE" "${TEST_ROOT}/legacy-systemd.before" \
     || { echo 'FAIL: systemd rollback did not restore exact prior unit' >&2; exit 1; }
+[ ! -e "$UPDATE_ACCEPT_SERVICE_FILE" ] \
+    || { echo 'FAIL: systemd rollback kept a newly installed acceptance unit' >&2; exit 1; }
 (
     as_root() {
         if [ "$1" = install ]; then run_test_root_command "$@"; else "$@"; fi
@@ -897,6 +905,170 @@ cmp -s "$SERVICE_FILE" "${TEST_ROOT}/legacy-systemd.before" \
     migrate_update_systemd_service "$systemd_migration_tmp"
 )
 assert_contains "$SERVICE_FILE" 'RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK'
+assert_contains "$SERVICE_FILE" "Environment=MERIDIAN_UPDATE_HELPER=${INSTALL_DIR}/meridian-update-helper"
+assert_contains "$SERVICE_FILE" "Wants=${UPDATE_SERVICE_NAME}"
+assert_contains "$SERVICE_FILE" "After=${UPDATE_SERVICE_NAME}"
+assert_contains "$SERVICE_FILE" "Wants=${UPDATE_ACCEPT_SERVICE_NAME}"
+assert_not_contains "$SERVICE_FILE" 'ExecStartPre=+'
+assert_file "${INSTALL_DIR}/meridian-update-helper"
+assert_file "$UPDATE_SERVICE_FILE"
+assert_file "$UPDATE_ACCEPT_SERVICE_FILE"
+assert_contains "$UPDATE_SERVICE_FILE" 'Type=oneshot'
+assert_contains "$UPDATE_SERVICE_FILE" 'User=root'
+grep -Fqx "ExecStart=${INSTALL_DIR}/meridian-update-helper ${DATA_DIR} ${INSTALL_DIR}/${BIN_NAME} ${SERVICE_USER} ${SERVICE_NAME}" "$UPDATE_SERVICE_FILE" \
+    || { echo 'FAIL: apply unit does not pass the managed controller identity' >&2; exit 1; }
+grep -Fqx "ExecStart=${INSTALL_DIR}/meridian-update-helper --accept ${DATA_DIR} ${INSTALL_DIR}/${BIN_NAME} ${SERVICE_USER} ${SERVICE_NAME}" "$UPDATE_ACCEPT_SERVICE_FILE" \
+    || { echo 'FAIL: acceptance unit does not pass the managed controller identity' >&2; exit 1; }
+grep -Fqx "After=${SERVICE_NAME%.service}.service" "$UPDATE_ACCEPT_SERVICE_FILE" \
+    || { echo 'FAIL: acceptance unit does not wait for the managed controller startup' >&2; exit 1; }
+assert_not_contains "$UPDATE_ACCEPT_SERVICE_FILE" 'Requires='
+assert_not_contains "$UPDATE_ACCEPT_SERVICE_FILE" 'EnvironmentFile='
+assert_not_contains "$UPDATE_SERVICE_FILE" 'EnvironmentFile='
+assert_not_contains "$UPDATE_SERVICE_FILE" 'RemainAfterExit='
+assert_eq '755' "$(stat -c %a "${INSTALL_DIR}/meridian-update-helper")" 'update helper executable mode'
+assert_eq '644' "$(stat -c %a "$UPDATE_SERVICE_FILE")" 'update unit mode'
+assert_eq '644' "$(stat -c %a "$UPDATE_ACCEPT_SERVICE_FILE")" 'acceptance unit mode'
+helper_before=$(sha256_file "${INSTALL_DIR}/meridian-update-helper")
+update_unit_before=$(sha256_file "$UPDATE_SERVICE_FILE")
+accept_unit_before=$(sha256_file "$UPDATE_ACCEPT_SERVICE_FILE")
+main_unit_before=$(sha256_file "$SERVICE_FILE")
+(
+    as_root() {
+        if [ "$1" = install ]; then run_test_root_command "$@"; else "$@"; fi
+    }
+    is_systemd() { return 0; }
+    systemctl() { return 0; }
+    migrate_update_systemd_service "$systemd_migration_tmp"
+)
+assert_eq "$helper_before" "$(sha256_file "${INSTALL_DIR}/meridian-update-helper")" 'update helper migration is idempotent'
+assert_eq "$update_unit_before" "$(sha256_file "$UPDATE_SERVICE_FILE")" 'update unit migration is idempotent'
+assert_eq "$accept_unit_before" "$(sha256_file "$UPDATE_ACCEPT_SERVICE_FILE")" 'acceptance unit migration is idempotent'
+assert_eq "$main_unit_before" "$(sha256_file "$SERVICE_FILE")" 'main unit migration is idempotent'
+cp "$SERVICE_FILE" "${TEST_ROOT}/valid-systemd.before"
+sed '/^ExecStart=/d' "${TEST_ROOT}/valid-systemd.before" > "$SERVICE_FILE"
+cp "$SERVICE_FILE" "${TEST_ROOT}/invalid-systemd.before"
+if (
+    as_root() { if [ "$1" = install ]; then run_test_root_command "$@"; else "$@"; fi; }
+    is_systemd() { return 0; }
+    systemctl() { return 0; }
+    migrate_update_systemd_service "$systemd_migration_tmp"
+); then
+    echo 'FAIL: systemd migration accepted a missing ExecStart anchor' >&2
+    exit 1
+fi
+cmp -s "$SERVICE_FILE" "${TEST_ROOT}/invalid-systemd.before" \
+    || { echo 'FAIL: rejected systemd migration changed the original unit' >&2; exit 1; }
+cp "${TEST_ROOT}/valid-systemd.before" "$SERVICE_FILE"
+
+# Refuse custom startup/config paths without rewriting any managed files.
+for invalid_setting in ExecStart EnvironmentFile; do
+    sed "s|^${invalid_setting}=.*|${invalid_setting}=/custom/path|" \
+        "${TEST_ROOT}/valid-systemd.before" > "$SERVICE_FILE"
+    cp "$SERVICE_FILE" "${TEST_ROOT}/custom-systemd.before"
+    if (
+        as_root() { if [ "$1" = install ]; then run_test_root_command "$@"; else "$@"; fi; }
+        is_systemd() { return 0; }
+        systemctl() { return 0; }
+        migrate_update_systemd_service "$systemd_migration_tmp"
+    ); then
+        echo "FAIL: systemd migration accepted custom ${invalid_setting}" >&2
+        exit 1
+    fi
+    cmp -s "$SERVICE_FILE" "${TEST_ROOT}/custom-systemd.before" \
+        || { echo 'FAIL: rejected custom systemd migration changed the original unit' >&2; exit 1; }
+    assert_eq "$helper_before" "$(sha256_file "${INSTALL_DIR}/meridian-update-helper")" 'rejected migration preserves helper'
+    assert_eq "$update_unit_before" "$(sha256_file "$UPDATE_SERVICE_FILE")" 'rejected migration preserves update unit'
+    assert_eq "$accept_unit_before" "$(sha256_file "$UPDATE_ACCEPT_SERVICE_FILE")" 'rejected migration preserves acceptance unit'
+done
+cp "${TEST_ROOT}/valid-systemd.before" "$SERVICE_FILE"
+
+# Replace either historical privileged ExecStartPre variant, preserving unrelated
+# startup hooks and keeping the root helper outside the service environment.
+for old_hook in \
+    "ExecStartPre=+${INSTALL_DIR}/${BIN_NAME} --update-apply-helper ${DATA_DIR}" \
+    "ExecStartPre=+${INSTALL_DIR}/meridian-update-helper ${DATA_DIR} ${INSTALL_DIR}/${BIN_NAME} ${SERVICE_USER}"; do
+    printf '%s\n' "$old_hook" >> "$SERVICE_FILE"
+    (
+        as_root() { if [ "$1" = install ]; then run_test_root_command "$@"; else "$@"; fi; }
+        is_systemd() { return 0; }
+        systemctl() { return 0; }
+        migrate_update_systemd_service "$systemd_migration_tmp"
+    )
+    assert_not_contains "$SERVICE_FILE" 'ExecStartPre=+'
+done
+
+# A daemon-reload failure must restore the old main unit and auxiliary files.
+write_legacy_systemd_service
+cp "$SERVICE_FILE" "${TEST_ROOT}/reload-failure.before"
+printf 'previous helper\n' > "${INSTALL_DIR}/meridian-update-helper"
+printf 'previous update unit\n' > "$UPDATE_SERVICE_FILE"
+printf 'previous acceptance unit\n' > "$UPDATE_ACCEPT_SERVICE_FILE"
+(
+    as_root() { if [ "$1" = install ]; then run_test_root_command "$@"; else "$@"; fi; }
+    is_systemd() { return 0; }
+    systemctl() { return 1; }
+    if migrate_update_systemd_service "$systemd_migration_tmp"; then
+        echo 'FAIL: systemd migration ignored daemon-reload failure' >&2
+        exit 1
+    fi
+    systemctl() { return 0; }
+    restore_update_systemd_service
+)
+cmp -s "$SERVICE_FILE" "${TEST_ROOT}/reload-failure.before" \
+    || { echo 'FAIL: reload failure did not restore original main unit' >&2; exit 1; }
+assert_eq 'previous helper' "$(cat "${INSTALL_DIR}/meridian-update-helper")" 'reload failure restores helper'
+assert_eq 'previous update unit' "$(cat "$UPDATE_SERVICE_FILE")" 'reload failure restores update unit'
+assert_eq 'previous acceptance unit' "$(cat "$UPDATE_ACCEPT_SERVICE_FILE")" 'reload failure restores acceptance unit'
+cp "${TEST_ROOT}/valid-systemd.before" "$SERVICE_FILE"
+
+# Re-running update at the installed version must still migrate the managed
+# service, and a failed reload must restore all files before snapshots vanish.
+printf '#!/usr/bin/env sh\nprintf "%s\\n"\n' "$MOCK_LATEST" > "${INSTALL_DIR}/${BIN_NAME}"
+chmod 0755 "${INSTALL_DIR}/${BIN_NAME}"
+for fail_reload in 0 1; do
+    write_legacy_systemd_service
+    cp "$SERVICE_FILE" "${TEST_ROOT}/same-version.before"
+    rm -f -- "${INSTALL_DIR}/meridian-update-helper" "$UPDATE_SERVICE_FILE" "$UPDATE_ACCEPT_SERVICE_FILE"
+    (
+        init_privilege() { :; }
+        as_root() { if [ "$1" = install ]; then run_test_root_command "$@"; else "$@"; fi; }
+        is_systemd() { return 0; }
+        service_is_active() { return 1; }
+        get_current_version() { printf '%s\n' "$MOCK_LATEST"; }
+        validate_safe_directory() { :; }
+        validate_existing_secret_configuration() { :; }
+        validate_data_directory_for_install() { :; }
+        migrate_managed_nginx_redaction() { :; }
+        systemctl() {
+            case "$1" in
+                stop) return 0 ;;
+                show) printf 'ActiveState=inactive\nMainPID=0\nControlPID=0\n'; return 0 ;;
+            esac
+            if [ "$fail_reload" = 1 ] && [ ! -f "${TEST_ROOT}/reload-failed-once" ]; then
+                touch "${TEST_ROOT}/reload-failed-once"
+                return 1
+            fi
+        }
+        if do_update; then
+            [ "$fail_reload" = 0 ] || { echo 'FAIL: same-version update ignored failed reload' >&2; exit 1; }
+            assert_file "$UPDATE_SERVICE_FILE"
+            assert_file "$UPDATE_ACCEPT_SERVICE_FILE"
+            assert_file "${INSTALL_DIR}/meridian-update-helper"
+            assert_contains "$SERVICE_FILE" "Wants=${UPDATE_SERVICE_NAME}"
+        else
+            [ "$fail_reload" = 1 ] || { echo 'FAIL: same-version update migration failed' >&2; exit 1; }
+            cmp -s "$SERVICE_FILE" "${TEST_ROOT}/same-version.before" \
+                || { echo 'FAIL: same-version update failed to restore main unit' >&2; exit 1; }
+            [ ! -e "$UPDATE_SERVICE_FILE" ] \
+                || { echo 'FAIL: same-version rollback kept new update unit' >&2; exit 1; }
+            [ ! -e "$UPDATE_ACCEPT_SERVICE_FILE" ] \
+                || { echo 'FAIL: same-version rollback kept new acceptance unit' >&2; exit 1; }
+            [ ! -e "${INSTALL_DIR}/meridian-update-helper" ] \
+                || { echo 'FAIL: same-version rollback kept new helper' >&2; exit 1; }
+        fi
+    )
+done
+cp "${TEST_ROOT}/valid-systemd.before" "$SERVICE_FILE"
 rm -rf -- "$systemd_migration_tmp"
 
 is_systemd() { return 1; }
@@ -1109,6 +1281,10 @@ if (
     is_systemd() { return 0; }
     service_is_active() { return 0; }
     systemctl() {
+        if [ "$1" = show ]; then
+            printf 'ActiveState=inactive\nMainPID=0\nControlPID=0\n'
+            return 0
+        fi
         case "$*" in
             *restart*) "${INSTALL_DIR}/${BIN_NAME}" >/dev/null 2>&1 || true ;; # run the new binary like systemd would
         esac
@@ -1440,7 +1616,10 @@ chmod 0755 "$retry_failing_binary"
 if (
     is_systemd() { return 0; }
     service_is_active() { return 0; }
-    systemctl() { return 0; }
+    systemctl() {
+        if [ "$1" = show ]; then printf 'ActiveState=inactive\nMainPID=0\nControlPID=0\n'; fi
+        return 0
+    }
     wait_for_health() { return 1; }
     restore_data_snapshot() {
         local n

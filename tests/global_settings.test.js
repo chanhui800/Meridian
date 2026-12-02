@@ -13,7 +13,8 @@ function deferred() {
 }
 
 function settingsHarness() {
-  const elements = new Map(), styles = new Map(), saved = [], messages = [], reads = [];
+  const elements = new Map(), styles = new Map(), saved = [], messages = [], reads = [], statusReads = [], timers = new Map();
+  let nextTimer = 0, statusCalls = 0;
   const settings = { ui_radius: 6, traffic_billing_mode: 'bidirectional', traffic_reset_day: 1,
     probe_timeout_ms: 8000, ping_cache_minutes: 5, schedule_timezone_offset: 480,
     log_enabled: true, log_level: 'info', log_retention_days: 30, log_batch_size: 50,
@@ -53,6 +54,10 @@ function settingsHarness() {
         const child = createElement(childTag, attributes);
         element.children.push(child);
       }
+      for (const [, text, contents] of markup.matchAll(/<textarea\b([^>]*)>([\s\S]*?)<\/textarea>/g)) {
+        const child = elements.get(attrs(text).id);
+        if (child) child.value = contents.replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&quot;', '"').replaceAll('&amp;', '&');
+      }
       for (const [, text, contents] of markup.matchAll(/<select\b([^>]*)>([\s\S]*?)<\/select>/g)) {
         const child = elements.get(attrs(text).id);
         if (!child) continue;
@@ -71,7 +76,9 @@ function settingsHarness() {
   };
   const page = createElement('div', { id: 'page-global-settings' });
   const sandbox = {
-    console, Router: { current: 'global-settings' }, esc: value => String(value ?? ''),
+    console, Router: { current: 'global-settings' }, esc: value => String(value ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;'),
+    setTimeout(callback) { const id = ++nextTimer; timers.set(id, callback); return id; },
+    clearTimeout(id) { timers.delete(id); },
     document: {
       getElementById: id => elements.get(id) || null,
       querySelector: () => null,
@@ -80,12 +87,13 @@ function settingsHarness() {
     API: {
       async getSystemSettings() { return reads.length ? reads.shift() : { ...settings }; },
       async saveSystemSettings(payload) { saved.push(JSON.parse(JSON.stringify(payload))); Object.assign(settings, payload); return { ...settings }; },
+      async getClientAccessStatus() { statusCalls++; return statusReads.length ? statusReads.shift() : { revision: settings.client_access_revision || 1, nodes: [] }; },
     },
     Toast: { success: message => messages.push(message), error: message => messages.push(message) },
   };
   vm.createContext(sandbox);
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../web/static/js/pages/global-settings.js'), 'utf8'), sandbox);
-  return { sandbox, page, settings, saved, messages, reads, styles, input: id => elements.get(id),
+  return { sandbox, page, settings, saved, messages, reads, statusReads, timers, styles, statusCalls: () => statusCalls, input: id => elements.get(id),
     edit(id, value) { const input = elements.get(id); input.value = String(value); input.dispatch('input'); },
     chooseSection(section) {
       const button = page.querySelectorAll('[data-settings-section]').find(button => button.dataset.settingsSection === section);
@@ -192,4 +200,98 @@ test('saving a no-reset billing cycle submits zero and retains the current log p
   assert.equal(h.settings.traffic_reset_day, 0);
   assert.equal(h.settings.log_retention_days, 30);
   assert.equal(Object.hasOwn(h.saved[0], 'log_retention_days'), false);
+});
+
+test('country admission is opt-in and saves only its explicit policy with a text allowlist', async () => {
+  const h = settingsHarness();
+  await h.sandbox.loadAppliedSystemSettings();
+  h.sandbox.renderGlobalSettings(); await flush();
+  h.chooseSection('access');
+  assert.equal(h.input('setting-client-access-enabled').checked, false);
+  assert.equal(h.input('setting-client-access-unknown').checked, false);
+  assert.equal(h.input('setting-client-access-countries').value, 'CN');
+  h.input('setting-client-access-enabled').checked = true;
+  h.edit('setting-client-access-countries', 'CN,HK');
+  await h.input('settings-save').onclick();
+  assert.deepEqual(h.saved[0], { client_access_enabled: true,
+    client_access_allowed_countries: 'CN,HK', client_access_allow_unknown: false,
+    client_access_lookup_mode: 'strict', client_access_relay_cidrs: '' });
+  const nav = h.sandbox.globalSettingsNav('access');
+  assert.ok(nav.indexOf('data-settings-section="access"') < nav.indexOf('data-settings-section="update"'));
+  assert.match(nav, /data-settings-section="update"[^>]*>更新<\/button>\s*<\/nav>/);
+});
+
+test('an unsaved country allowlist and unknown policy survive section navigation', async () => {
+  const h = settingsHarness();
+  await h.sandbox.loadAppliedSystemSettings();
+  h.sandbox.renderGlobalSettings(); await flush();
+  h.chooseSection('access');
+  h.edit('setting-client-access-countries', 'CN,SG');
+  h.input('setting-client-access-unknown').checked = true;
+  h.input('setting-client-access-unknown').dispatch('change');
+  h.chooseSection('logs'); h.chooseSection('access');
+  assert.equal(h.input('setting-client-access-countries').value, 'CN,SG');
+  assert.equal(h.input('setting-client-access-unknown').checked, true);
+});
+
+test('country policy saves and notifies without an application status card or polling', async () => {
+  const h = settingsHarness();
+  await h.sandbox.loadAppliedSystemSettings();
+  h.sandbox.renderGlobalSettings(); await flush();
+  h.chooseSection('access'); await flush();
+  assert.equal(h.input('client-access-status'), undefined);
+  assert.equal(h.input('client-access-status-refresh'), undefined);
+  assert.equal(h.statusCalls(), 0);
+  assert.equal(h.timers.size, 0);
+  h.input('setting-client-access-enabled').checked = true;
+  await h.input('settings-save').onclick();
+  assert.equal(h.saved[0].client_access_enabled, true);
+  assert.equal(h.messages.at(-1), '地区策略已保存，已通知在线 Agent 拉取');
+  assert.equal(h.statusCalls(), 0);
+  assert.equal(h.timers.size, 0);
+  h.chooseSection('logs');
+  h.chooseSection('access'); await flush();
+  assert.equal(h.statusCalls(), 0);
+  assert.equal(h.timers.size, 0);
+});
+
+test('country mode and relay exceptions retain unsaved values across navigation', async () => {
+  const h = settingsHarness();
+  await h.sandbox.loadAppliedSystemSettings();
+  h.sandbox.renderGlobalSettings(); await flush(); h.chooseSection('access');
+  h.edit('setting-client-access-mode', 'availability');
+  h.edit('setting-client-access-relays', '192.0.2.4');
+  h.chooseSection('logs'); h.chooseSection('access');
+  assert.equal(h.input('setting-client-access-mode').value, 'availability');
+  assert.equal(h.input('setting-client-access-relays').value, '192.0.2.4');
+  await h.input('settings-save').onclick();
+  assert.equal(h.saved[0].client_access_relay_cidrs, '192.0.2.4');
+  assert.match(h.messages.at(-1), /已保存.*已通知在线 Agent 拉取/);
+});
+
+
+test('relay field shows plain hosts and retains IPv4 and IPv6 CIDR networks', async () => {
+  const h = settingsHarness();
+  h.settings.client_access_relay_cidrs = '192.0.2.4/32,2001:db8::4/128,10.0.0.0/8,2001:db8:1234::/64';
+  await h.sandbox.loadAppliedSystemSettings();
+  h.sandbox.renderGlobalSettings(); await flush(); h.chooseSection('access');
+  const input = h.input('setting-client-access-relays');
+  assert.equal(input.value, '192.0.2.4,2001:db8::4,10.0.0.0/8,2001:db8:1234::/64');
+  const form = h.sandbox.renderClientAccessForm(h.settings);
+  assert.doesNotMatch(form, /IPv4 \/32|IPv6 \/128|建议单个 IP/);
+  assert.match(form, /单个 IP 直接填写/);
+  const draft = '192.0.2.5\n10.0.0.0/8\n2001:db8:1234::/64';
+  h.edit('setting-client-access-relays', draft);
+  h.chooseSection('logs'); h.chooseSection('access');
+  assert.equal(h.input('setting-client-access-relays').value, draft);
+  await h.input('settings-save').onclick();
+  assert.equal(h.saved[0].client_access_relay_cidrs, draft);
+});
+
+
+test('relay presentation converts only host prefixes and preserves separators and network masks', () => {
+  const h = settingsHarness();
+  assert.equal(h.sandbox.clientAccessRelayDisplay(' 192.0.2.4/32 \r\n2001:db8::4/128\n10.0.0.0/8,2001:db8:1234::/64'),
+    ' 192.0.2.4 \r\n2001:db8::4\n10.0.0.0/8,2001:db8:1234::/64');
+  assert.equal(h.sandbox.clientAccessRelayDisplay(null), '');
 });

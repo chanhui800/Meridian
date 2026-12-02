@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -490,8 +491,8 @@ func (pm *ProxyManager) StartSite(site Site) error {
 			r.URL.Path = requestPathTargetPath
 			r.URL.RawPath = requestPathTargetRawPath
 		}
-		watchHistoryCapture := startWatchHistoryCapture(site, r, requestLogEntry.ResourceCategory, pm.database)
-		attachWatchHistoryStopIntentCapture(watchHistoryCapture, pm.database, site, r, inst.trustedProxies, requestStartedAt)
+		var watchHistoryCapture *watchHistoryBodyCapture
+		countryDenialReason := ""
 		defer func() {
 			panicValue := recover()
 			if panicValue != nil {
@@ -507,8 +508,12 @@ func (pm *ProxyManager) StartSite(site Site) error {
 				requestLogEntry.BackendAddress = tracker.Get()
 			}
 			requestLogEntry.RequestDiagnostics = diagnostics.snapshot(requestEndedAt, requestLogWriter.ResponseStatusCode(), clientRequestContext.Err(), inst.ctx.Err())
-			finishWatchHistoryCapture(watchHistoryCapture, pm.database, site, r, inst.trustedProxies, diagnostics.upstreamResponseStatusCode(), requestStartedAt)
-			pm.accountRetention.Observe(site, r, inst.trustedProxies, requestLogEntry.ResourceCategory, requestLogEntry.StatusCode, requestStartedAt, requestEndedAt)
+			if countryDenialReason != "" {
+				requestLogEntry.TerminationReason = countryDenialReason
+			} else {
+				finishWatchHistoryCapture(watchHistoryCapture, pm.database, site, r, inst.trustedProxies, diagnostics.upstreamResponseStatusCode(), requestStartedAt)
+				pm.accountRetention.Observe(site, r, inst.trustedProxies, requestLogEntry.ResourceCategory, requestLogEntry.StatusCode, requestStartedAt, requestEndedAt)
+			}
 			pm.database.EnqueueRequestLog(requestLogEntry)
 			if panicValue != nil {
 				panic(panicValue)
@@ -517,6 +522,15 @@ func (pm *ProxyManager) StartSite(site Site) error {
 		w = requestLogWriter
 		inst.trafficRequests().Add(1)
 		inst.trafficPendingRequests().Add(1)
+		if countryDenialReason = pm.clientCountryAdmission(r); countryDenialReason != "" {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": countryDenialReason})
+			return
+		}
+		watchHistoryCapture = startWatchHistoryCapture(site, r, requestLogEntry.ResourceCategory, pm.database)
+		attachWatchHistoryStopIntentCapture(watchHistoryCapture, pm.database, site, r, inst.trustedProxies, requestStartedAt)
 
 		// The Controller can refresh quota usage on an already running Agent
 		// without rebuilding the proxy bundle. Read the live quota baseline from

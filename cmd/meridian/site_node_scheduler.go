@@ -299,21 +299,23 @@ type AgentRuntimeConfig struct {
 	ListenFamily       string `json:"listen_family,omitempty"`
 	// ListenInterface is accepted for compatibility with stale Agent config
 	// payloads but is deprecated and never used for listener selection.
-	ListenInterface      string  `json:"listen_interface,omitempty"`
-	CertificatePEM       string  `json:"certificate_pem,omitempty"`
-	PrivateKeyPEM        string  `json:"private_key_pem,omitempty"`
-	DynamicKey           string  `json:"dynamic_key,omitempty"`
-	ProbeSecret          string  `json:"probe_secret,omitempty"`
-	AgentLeaseID         string  `json:"agent_lease_id,omitempty"`
-	AgentVersion         string  `json:"agent_version,omitempty"`
-	AgentSHA256          string  `json:"agent_sha256,omitempty"`
-	AgentDownloadURL     string  `json:"agent_download_url,omitempty"`
-	CacheClearGeneration int64   `json:"cache_clear_generation,omitempty"`
-	ForceStopSiteIDs     []int64 `json:"force_stop_site_ids,omitempty"`
+	ListenInterface      string          `json:"listen_interface,omitempty"`
+	CertificatePEM       string          `json:"certificate_pem,omitempty"`
+	PrivateKeyPEM        string          `json:"private_key_pem,omitempty"`
+	DynamicKey           string          `json:"dynamic_key,omitempty"`
+	ProbeSecret          string          `json:"probe_secret,omitempty"`
+	AgentLeaseID         string          `json:"agent_lease_id,omitempty"`
+	AgentVersion         string          `json:"agent_version,omitempty"`
+	AgentSHA256          string          `json:"agent_sha256,omitempty"`
+	AgentDownloadURL     string          `json:"agent_download_url,omitempty"`
+	CacheClearGeneration int64           `json:"cache_clear_generation,omitempty"`
+	ForceStopSiteIDs     []int64         `json:"force_stop_site_ids,omitempty"`
+	DNSGraceDeadlines    map[int64]int64 `json:"dns_grace_deadlines,omitempty"`
 	// Log settings are refreshed with every config response without rebuilding
 	// routes or disrupting admitted playback. Older Agents ignore this field.
-	RequestLogPolicy *AgentRequestLogPolicy `json:"request_log_policy,omitempty"`
-	Routes           []AgentSiteRoute       `json:"routes"`
+	RequestLogPolicy   *AgentRequestLogPolicy   `json:"request_log_policy,omitempty"`
+	ClientAccessPolicy *AgentClientAccessPolicy `json:"client_access_policy,omitempty"`
+	Routes             []AgentSiteRoute         `json:"routes"`
 }
 
 func deriveNodeRuntimeKey(master []byte, nodeGUID, purpose string) []byte {
@@ -437,6 +439,13 @@ func (d *DB) SaveSiteNodeSchedule(siteID int64, enabled bool, mode string, fixed
 	}
 	defer tx.Rollback()
 	if enabled && mode == "fixed" {
+		var agentVersion string
+		if err := tx.QueryRow("SELECT agent_version FROM control_nodes WHERE id=?", fixedNodeID).Scan(&agentVersion); err != nil {
+			return SiteNodeSchedule{}, err
+		}
+		if err := requireClientAccessPolicySettingsTx(tx, agentVersion); err != nil {
+			return SiteNodeSchedule{}, err
+		}
 		var deletionPending int
 		if err := tx.QueryRow("SELECT deletion_pending FROM control_nodes WHERE id=?", fixedNodeID).Scan(&deletionPending); errors.Is(err, sql.ErrNoRows) {
 			return SiteNodeSchedule{}, errNodeNotFound
@@ -506,7 +515,9 @@ func (d *DB) SaveSiteNodeSchedule(siteID int64, enabled bool, mode string, fixed
 		// stale force-stop tombstones so a route that is (re)assigned to this
 		// node is not immediately stopped by a leftover revocation. This mirrors
 		// SetSiteEnabled, which already drops tombstones for a re-enabled site.
-		if _, err := tx.Exec("DELETE FROM agent_route_revocations WHERE site_id=?", siteID); err != nil {
+		// A disabled site's retained preference is editable, but its pending
+		// force-stop and final-report authorization must survive that edit.
+		if _, err := tx.Exec("DELETE FROM agent_route_revocations WHERE site_id=? AND EXISTS (SELECT 1 FROM sites WHERE id=? AND enabled=1)", siteID, siteID); err != nil {
 			return SiteNodeSchedule{}, err
 		}
 	}
@@ -632,9 +643,10 @@ func (a *App) refreshSiteAssignments(now time.Time) error {
 		return err
 	}
 	eligible := make(map[int64]bool, len(snapshot.Nodes))
+	clientAccessSettings := a.db.currentSystemSettings()
 	pathTargetEligible := make(map[int64]bool, len(snapshot.Nodes))
 	for _, node := range snapshot.Nodes {
-		eligible[node.ID] = nodeAssignmentEligible(node)
+		eligible[node.ID] = nodeAssignmentEligible(node) && agentSupportsClientAccessSettings(node.AgentVersion, clientAccessSettings)
 		pathTargetEligible[node.ID] = eligible[node.ID] && agentSupportsPathTargetUpstream(node.AgentVersion)
 	}
 	values, err := a.db.ListSiteNodeSchedules()
@@ -677,7 +689,7 @@ func (a *App) refreshSiteAssignments(now time.Time) error {
 			desired = 0
 			fallback := int64(0)
 			for _, candidate := range snapshot.Nodes {
-				if !nodeAssignmentEligible(candidate) || requiresPathTarget && !pathTargetEligible[candidate.ID] {
+				if !eligible[candidate.ID] || requiresPathTarget && !pathTargetEligible[candidate.ID] {
 					continue
 				}
 				// A probe cooldown means "retry this node later"; it must not
@@ -985,6 +997,7 @@ type agentRuntimeConfigHash struct {
 	AgentDownloadURL     string               `json:"agent_download_url,omitempty"`
 	CacheClearGeneration int64                `json:"cache_clear_generation,omitempty"`
 	ForceStopSiteIDs     []int64              `json:"force_stop_site_ids,omitempty"`
+	DNSGraceDeadlines    map[int64]int64      `json:"dns_grace_deadlines,omitempty"`
 	Routes               []agentSiteRouteHash `json:"routes"`
 }
 
@@ -1014,6 +1027,7 @@ func agentConfigHashPayloadForVersion(config AgentRuntimeConfig, legacy, zeroLiv
 	// that ignore this newer JSON field.
 	config.ForceStopSiteIDs = nil
 	if legacy {
+		config.DNSGraceDeadlines = nil
 		config.CacheClearGeneration = 0
 		config.ForceStopSiteIDs = nil
 		// Listener-family and interface fields were added after legacy Agent
@@ -1069,6 +1083,7 @@ func agentConfigHashPayloadForVersion(config AgentRuntimeConfig, legacy, zeroLiv
 		AgentDownloadURL:     config.AgentDownloadURL,
 		CacheClearGeneration: config.CacheClearGeneration,
 		ForceStopSiteIDs:     config.ForceStopSiteIDs,
+		DNSGraceDeadlines:    config.DNSGraceDeadlines,
 		Routes:               routes,
 	}
 }
@@ -1281,6 +1296,9 @@ func agentSupportsPathTargetUpstream(version string) bool {
 }
 
 func agentConfigHashForVersion(config AgentRuntimeConfig, version string) (string, error) {
+	if !agentSupportsDNSGrace(version) {
+		config.DNSGraceDeadlines = nil
+	}
 	if !agentSupportsProbeSecret(version) {
 		config.ProbeSecret = ""
 	}
@@ -1487,8 +1505,9 @@ func (a *App) buildAgentConfigForRequest(ctx context.Context, token string, now 
 	}
 	rows, err := tx.Query(`SELECT s.id,s.public_host,s.target_url,s.playback_target_url,s.playback_mode,s.stream_hosts,s.upstream_headers
 		FROM site_node_schedules n JOIN sites s ON s.id=n.site_id
-		WHERE n.enabled=1 AND s.enabled=1 AND (n.desired_node_id=? OR n.applied_node_id=?)
-		ORDER BY s.id`, node.ID, node.ID)
+		WHERE s.enabled=1 AND ((n.enabled=1 AND n.desired_node_id=?) OR n.applied_node_id=? OR
+			(?=1 AND EXISTS (SELECT 1 FROM site_node_dns_graces g WHERE g.site_id=s.id AND g.node_id=? AND g.expires_at_ms>?)))
+		ORDER BY s.id`, node.ID, node.ID, sqliteBool(agentSupportsDNSGrace(clientVersion)), node.ID, now.UnixMilli())
 	if err != nil {
 		return AgentRuntimeConfig{}, err
 	}
@@ -1592,12 +1611,36 @@ func (a *App) buildAgentConfigForRequest(ctx context.Context, token string, now 
 	config := AgentRuntimeConfig{SchemaVersion: agentConfigSchemaVersion, ConfigRevision: node.ConfigRevision, NodeGUID: node.GUID, EntryMode: "direct",
 		HTTPPort: 0, HTTPSPort: node.Port, ListenFamily: listenFamily,
 		DynamicKey: encodeRuntimeKey(dynamicKey), ProbeSecret: probeSecretText, AgentLeaseID: leaseID,
-		CacheClearGeneration: node.CacheClearGeneration, RequestLogPolicy: newAgentRequestLogPolicy(settings), Routes: routes}
+		CacheClearGeneration: node.CacheClearGeneration, RequestLogPolicy: newAgentRequestLogPolicy(settings), ClientAccessPolicy: newAgentClientAccessPolicy(settings), Routes: routes}
+	if agentSupportsDNSGrace(clientVersion) {
+		config.DNSGraceDeadlines, err = siteNodeDNSGraceDeadlinesTx(tx, node.ID, now)
+		if err != nil {
+			return AgentRuntimeConfig{}, err
+		}
+	}
+	if !agentSupportsClientAccessSettings(clientVersion, settings) {
+		// A rolling upgrade or later downgrade must not serve unprotected routes.
+		// Preserve the legacy checksum contract and let normal self-update run.
+		config.Routes = []AgentSiteRoute{}
+	}
 	if listenFamily == "none" {
 		// With automatic DNS and no observed publishable address, an empty route
 		// set keeps both new and legacy Agents from opening an unknown-family
 		// wildcard listener while the node is still enrolling.
 		config.Routes = []AgentSiteRoute{}
+	}
+	// Grace is route state: a withheld route must not leave a dangling deadline
+	// that a modern Agent would correctly reject as an invalid envelope.
+	if len(config.DNSGraceDeadlines) > 0 {
+		assigned := make(map[int64]struct{}, len(config.Routes))
+		for _, route := range config.Routes {
+			assigned[route.SiteID] = struct{}{}
+		}
+		for siteID := range config.DNSGraceDeadlines {
+			if _, ok := assigned[siteID]; !ok {
+				delete(config.DNSGraceDeadlines, siteID)
+			}
+		}
 	}
 	if !agentSupportsListenerFamily(clientVersion) {
 		// Older Agents ignore unknown listener fields and their checksum cannot
@@ -2075,6 +2118,9 @@ func (a *App) finalizeDisabledSiteNodeRuntime(schedule SiteNodeSchedule, now tim
 	if changed != 1 {
 		return nil
 	}
+	if _, err := tx.Exec("DELETE FROM site_node_dns_graces WHERE site_id=?", schedule.SiteID); err != nil {
+		return err
+	}
 	for _, nodeID := range ids {
 		if nodeID <= 0 {
 			continue
@@ -2123,8 +2169,32 @@ func (a *App) finalizeDisabledSiteNodeSchedule(schedule SiteNodeSchedule) error 
 	if changed != 1 {
 		return nil
 	}
+	now := time.Now()
+	var siteEnabled int
+	if err := tx.QueryRow("SELECT enabled FROM sites WHERE id=?", schedule.SiteID).Scan(&siteEnabled); err != nil {
+		return err
+	}
+	if siteEnabled != 0 && schedule.AppliedNodeID > 0 {
+		// The old Agent remains an entry only after DNS cleanup commits. Merely
+		// saving disabled must not start a deadline while DNS still points at it.
+		if err := startSiteNodeDNSGraceTx(tx, schedule.SiteID, schedule.AppliedNodeID, schedule.PublicHost, now); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec("DELETE FROM site_node_dns_graces WHERE site_id=? AND (node_id=0 OR ?=0)", schedule.SiteID, siteEnabled); err != nil {
+		return err
+	}
 	for _, nodeID := range ids {
 		if nodeID <= 0 {
+			continue
+		}
+		var grace int
+		if siteEnabled != 0 {
+			if err := tx.QueryRow("SELECT COUNT(*) FROM site_node_dns_graces WHERE site_id=? AND node_id=? AND expires_at_ms>?", schedule.SiteID, nodeID, now.UnixMilli()).Scan(&grace); err != nil {
+				return err
+			}
+		}
+		if grace > 0 {
 			continue
 		}
 		if _, err := tx.Exec(`INSERT OR IGNORE INTO agent_route_revocations(node_id,site_id,public_host,created_at_ms)
@@ -2832,6 +2902,9 @@ func (a *App) reconcileOneSiteScheduleWithProbeLocked(ctx context.Context, sched
 	if err != nil {
 		return readinessError(readinessListener, err)
 	}
+	if !agentSupportsClientAccessSettings(node.AgentVersion, a.db.currentSystemSettings()) {
+		return readinessError(readinessConfig, errors.New(clientAccessAgentUpgradeMessage()))
+	}
 	if siteUsesPathTarget(*site) && !agentSupportsPathTargetUpstream(node.AgentVersion) {
 		return readinessError(readinessConfig, errors.New(pathTargetAgentUpgradeMessage()))
 	}
@@ -3160,9 +3233,14 @@ func (a *App) reconcileOneSiteScheduleWithProbeLocked(ctx context.Context, sched
 	}
 	if schedule.AppliedNodeID != node.ID {
 		if schedule.AppliedNodeID > 0 {
-			if err = upsertSiteNodeDrainTx(tx, schedule.SiteID, schedule.AppliedNodeID, schedule.PublicHost, now); err != nil {
+			if err = startSiteNodeDNSGraceTx(tx, schedule.SiteID, schedule.AppliedNodeID, schedule.PublicHost, now); err != nil {
 				return cleanupTransaction(err)
 			}
+		} else if err = startSiteNodeDNSGraceTx(tx, schedule.SiteID, 0, schedule.PublicHost, now); err != nil {
+			return cleanupTransaction(err)
+		}
+		if _, err = tx.Exec("DELETE FROM site_node_dns_graces WHERE site_id=? AND node_id=?", schedule.SiteID, node.ID); err != nil {
+			return cleanupTransaction(err)
 		}
 		if err = markAgentConfigsDirtyForNodeIDsTx(tx, schedule.AppliedNodeID, node.ID); err != nil {
 			return cleanupTransaction(err)
@@ -3295,6 +3373,9 @@ func (a *App) reconcileSiteNodeScheduling(ctx context.Context) {
 		return
 	}
 	now := time.Now()
+	if err := a.db.expireSiteNodeDNSGraces(now); err != nil {
+		log.Printf("[node-scheduler] expire DNS grace: %v", err)
+	}
 	if _, err := a.db.db.Exec("DELETE FROM site_node_drains WHERE acked_at_ms>0 AND finalization_expires_at_ms>0 AND finalization_expires_at_ms<=?", now.UnixMilli()); err != nil {
 		log.Printf("[node-scheduler] expire node drains: %v", err)
 	}
@@ -3446,7 +3527,7 @@ func siteNodeRevocationIDsTx(tx *sql.Tx, siteID int64, nodeIDs ...int64) ([]int6
 			}
 		}
 	}
-	rows, err := tx.Query("SELECT node_id FROM site_node_drains WHERE site_id=?", siteID)
+	rows, err := tx.Query("SELECT node_id FROM site_node_drains WHERE site_id=? UNION SELECT node_id FROM site_node_dns_graces WHERE site_id=? AND node_id>0", siteID, siteID)
 	if err != nil {
 		return nil, err
 	}
@@ -3504,6 +3585,9 @@ func (a *App) removeSiteNodeSchedule(ctx context.Context, siteID int64) error {
 		}
 	}
 	if err := markAgentConfigsDirtyForNodeIDsTx(tx, revocationIDs...); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM site_node_dns_graces WHERE site_id=?", siteID); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`UPDATE site_node_schedules SET enabled=0,dns_status='waiting',last_error='',schedule_revision=schedule_revision+1,updated_at_ms=? WHERE site_id=?`, time.Now().UnixMilli(), siteID); err != nil {
@@ -3628,6 +3712,9 @@ func (a *App) prepareNodeDeletion(ctx context.Context, nodeID int64) error {
 			}
 		}
 		if err := markAgentConfigsDirtyForNodeIDsTx(tx, revocationIDs...); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("DELETE FROM site_node_dns_graces WHERE site_id=?", value.SiteID); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(`UPDATE site_node_schedules SET enabled=0,dns_status='waiting',last_error='',schedule_revision=schedule_revision+1,updated_at_ms=? WHERE site_id=?`, time.Now().UnixMilli(), value.SiteID); err != nil {

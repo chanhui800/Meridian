@@ -11,13 +11,13 @@
       },
       "reason": "Authenticated administrator diagnostics intentionally support local and private origins. Diagnostic HTTP and TLS connections now reject cloud metadata and other special destinations, validate every DNS answer before dialing checked numeric addresses, disable environment proxies, and retain credential, redirect and response isolation. The arbitrary URL endpoint also has independent concurrency and rate limits; this review accepts only that constrained administrator capability.",
       "reviewedBy": "Codex source review and isolated regression tests, authorized by repository owner",
-      "reviewedAt": "2026-11-25T00:00:00Z",
+      "reviewedAt": "2026-12-02T00:00:00Z",
       "expiresAt": "2027-02-23T00:00:00Z",
       "evidence": "docs/code-scanning-review.md",
       "files": [
         {
           "path": "cmd/meridian/main.go",
-          "sha256": "09163440e3cc1cd9c5a5936b8114d8c92f5a0fe1a0657e69b9b72a355c583d64"
+          "sha256": "b4f7165a999ea8dfdcc0582650f375677cbb14c806fe277c7e59bcffa698b148"
         },
         {
           "path": "cmd/meridian/app_http.go",
@@ -41,7 +41,7 @@
         },
         {
           "path": "cmd/meridian/app_core.go",
-          "sha256": "3e3723a79b106e47ed9d945a66d4ef00220f8b06ce0a03586ee83518ce732a40"
+          "sha256": "122a6ffdc70802fdc0a9be7c25c0b4fa7dbe2631a53f78ab228f1a9cbcc238d6"
         },
         {
           "path": "cmd/meridian/diagnostics_security_test.go",
@@ -49,7 +49,7 @@
         },
         {
           "path": "docs/code-scanning-review.md",
-          "sha256": "f42a15ac3b00f972ecc561b8f3f31451dd8ba9313773e652d1adffc93ad0d0ba"
+          "sha256": "07f97c8d85a294cf013304e2560cca999a308a3b6554258432106bc521dc4d4b"
         },
         {
           "path": "cmd/meridian/panel_ingress_configuration_test.go",
@@ -92,7 +92,7 @@
         },
         {
           "path": "docs/code-scanning-review.md",
-          "sha256": "f42a15ac3b00f972ecc561b8f3f31451dd8ba9313773e652d1adffc93ad0d0ba"
+          "sha256": "07f97c8d85a294cf013304e2560cca999a308a3b6554258432106bc521dc4d4b"
         },
         {
           "path": "cmd/meridian/proxy_response_reliability_test.go",
@@ -116,7 +116,7 @@
         },
         {
           "path": "cmd/meridian/request_diagnostics.go",
-          "sha256": "07b580d7c44a1f000ab0cafe6d3eb4d919f1a2f73b69c259588af2b766fddb6c"
+          "sha256": "ff17911f9c79a1b209bacba0cacfb7ca76de269886defc73ff09f6dffccbdc9d"
         },
         {
           "path": "cmd/meridian/request_diagnostics_test.go",
@@ -149,7 +149,7 @@
       },
       "reason": "The verification exception is restricted to the separate local healthcheck client, fixed 127.0.0.1 and ::1 targets, a range-validated panel-port marker and a constant unauthenticated path. Redirects are disabled, no credentials are sent, and upstream business clients retain certificate verification. Public-domain panel certificates do not normally name loopback, so this narrowly scoped liveness probe is an intentional exception.",
       "reviewedBy": "Codex source review and isolated regression tests, authorized by repository owner",
-      "reviewedAt": "2026-11-25T00:00:00Z",
+      "reviewedAt": "2026-12-02T00:00:00Z",
       "expiresAt": "2027-02-23T00:00:00Z",
       "evidence": "docs/code-scanning-review.md",
       "files": [
@@ -159,7 +159,7 @@
         },
         {
           "path": "cmd/meridian/app_core.go",
-          "sha256": "3e3723a79b106e47ed9d945a66d4ef00220f8b06ce0a03586ee83518ce732a40"
+          "sha256": "122a6ffdc70802fdc0a9be7c25c0b4fa7dbe2631a53f78ab228f1a9cbcc238d6"
         },
         {
           "path": "cmd/meridian/main_test.go",
@@ -167,7 +167,7 @@
         },
         {
           "path": "docs/code-scanning-review.md",
-          "sha256": "f42a15ac3b00f972ecc561b8f3f31451dd8ba9313773e652d1adffc93ad0d0ba"
+          "sha256": "07f97c8d85a294cf013304e2560cca999a308a3b6554258432106bc521dc4d4b"
         }
       ]
     },
@@ -202,7 +202,7 @@
         },
         {
           "path": "docs/code-scanning-review.md",
-          "sha256": "f42a15ac3b00f972ecc561b8f3f31451dd8ba9313773e652d1adffc93ad0d0ba"
+          "sha256": "07f97c8d85a294cf013304e2560cca999a308a3b6554258432106bc521dc4d4b"
         }
       ]
     }

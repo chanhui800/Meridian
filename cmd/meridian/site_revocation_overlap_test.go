@@ -78,3 +78,53 @@ func TestReenablingSiteScheduleClearsStaleRevocation(t *testing.T) {
 		t.Fatalf("stale revocation survived re-enable: %d", revocations)
 	}
 }
+
+func TestEditingDisabledSiteSchedulePreservesPendingForceStop(t *testing.T) {
+	app := newTestApp(t)
+	now := time.Now().UTC()
+	first, _, err := app.db.CreateControlNode(NodeCreateInput{Name: "disabled-first", Address: "203.0.113.201"}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, _, err := app.db.CreateControlNode(NodeCreateInput{Name: "disabled-second", Address: "203.0.113.202"}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	site, err := app.db.CreateSiteRecord(Site{
+		Name: "disabled-schedule", PublicHost: "disabled-schedule.example.test",
+		IngressMode: ingressModeHost, TargetURL: "http://127.0.0.1:18080",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.db.SaveSiteNodeSchedule(site.ID, true, "fixed", first.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.db.SetSiteEnabled(site.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	schedule, err := app.db.siteNodeSchedule(site.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.finalizeDisabledSiteNodeRuntime(schedule, now); err != nil {
+		t.Fatal(err)
+	}
+	var before int
+	if err := app.db.db.QueryRow("SELECT COUNT(*) FROM agent_route_revocations WHERE site_id=? AND acked_at_ms<=0", site.ID).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	if before == 0 {
+		t.Fatal("fixture has no pending force-stop")
+	}
+	if _, err := app.db.SaveSiteNodeSchedule(site.ID, true, "fixed", second.ID, now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var after int
+	if err := app.db.db.QueryRow("SELECT COUNT(*) FROM agent_route_revocations WHERE site_id=? AND acked_at_ms<=0", site.ID).Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	if after != before {
+		t.Fatalf("editing disabled site schedule lost pending force-stop: before=%d after=%d", before, after)
+	}
+}

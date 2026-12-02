@@ -12,6 +12,7 @@ import (
 )
 
 type App struct {
+	clientPolicyWatch           clientPolicyWatchHub
 	db                          *DB
 	dbPath                      string
 	pm                          *ProxyManager
@@ -35,6 +36,7 @@ type App struct {
 	dynamicRouteKey             []byte
 	restartCh                   chan struct{}
 	restartOnce                 sync.Once
+	systemUpdateInProgress      atomic.Bool
 	tmdb                        *tmdbService
 	tmdbOnce                    sync.Once
 	agentReportMu               sync.Mutex

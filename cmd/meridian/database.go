@@ -15,6 +15,8 @@ import (
 )
 
 type DB struct {
+	countryResolverMu  sync.Mutex
+	countryResolver    *clientCountryResolver
 	db                 *sql.DB
 	dbPath             string
 	edgeEphemeral      bool
@@ -51,6 +53,7 @@ type DB struct {
 	trafficTotalsSchema         int64
 	installUUID                 string
 	systemSettings              atomic.Pointer[SystemSettings]
+	systemSettingsSaveMu        sync.Mutex
 	controllerNodeAdmission     atomic.Pointer[controllerNodeAdmissionSnapshot]
 	controllerNodeAdmissionMu   sync.Mutex
 	nodeTLSMutationMu           sync.Mutex
@@ -132,6 +135,7 @@ func (d *DB) Close() {
 	if d == nil {
 		return
 	}
+	d.closeClientCountryResolver()
 	d.dynamicObservationCloseOnce.Do(func() {
 		if d.watchHistoryStops != nil {
 			d.watchHistoryStops.close()

@@ -829,6 +829,9 @@ func (d *DB) DeleteSite(id int64) error {
 	if _, err := tx.Exec("DELETE FROM site_node_drains WHERE site_id=?", id); err != nil {
 		return err
 	}
+	if _, err := tx.Exec("DELETE FROM site_node_dns_graces WHERE site_id=?", id); err != nil {
+		return err
+	}
 	if _, err := tx.Exec("DELETE FROM site_node_host_aliases WHERE site_id=?", id); err != nil {
 		return err
 	}
@@ -954,6 +957,9 @@ func (d *DB) SetSiteEnabled(id int64, enabled bool) error {
 		if err != nil {
 			return err
 		}
+		if _, err := tx.Exec("DELETE FROM site_node_dns_graces WHERE site_id=?", id); err != nil {
+			return err
+		}
 		for _, nodeID := range nodeIDs {
 			if _, err := tx.Exec("INSERT OR IGNORE INTO agent_route_revocations(node_id,site_id,public_host,created_at_ms) VALUES(?,?,?,?)", nodeID, id, strings.ToLower(strings.TrimSpace(publicHost)), time.Now().UnixMilli()); err != nil {
 				return err
@@ -971,5 +977,5 @@ func (d *DB) SetSiteEnabled(id int64, enabled bool) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	return d.commitControllerNodeAdmission(tx)
 }

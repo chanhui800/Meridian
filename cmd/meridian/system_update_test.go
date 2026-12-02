@@ -1,11 +1,98 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 )
+
+func mockSystemUpdateRelease(t *testing.T, response string, code int) *int {
+	t.Helper()
+	systemUpdateLatestCache.Lock()
+	oldVersion, oldNotes, oldFetched := systemUpdateLatestCache.version, systemUpdateLatestCache.notes, systemUpdateLatestCache.fetchedAt
+	systemUpdateLatestCache.version, systemUpdateLatestCache.notes, systemUpdateLatestCache.fetchedAt = "", "", time.Time{}
+	systemUpdateLatestCache.Unlock()
+	oldTransport := http.DefaultTransport
+	calls := 0
+	http.DefaultTransport = systemUpdateRoundTripper(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if r.URL.Host != "api.github.com" || !strings.HasSuffix(r.URL.Path, "/releases/latest") {
+			t.Fatalf("unexpected release request: %s", r.URL.Path)
+		}
+		return &http.Response{StatusCode: code, Status: http.StatusText(code), Body: io.NopCloser(strings.NewReader(response)), Header: make(http.Header)}, nil
+	})
+	t.Cleanup(func() {
+		http.DefaultTransport = oldTransport
+		systemUpdateLatestCache.Lock()
+		systemUpdateLatestCache.version, systemUpdateLatestCache.notes, systemUpdateLatestCache.fetchedAt = oldVersion, oldNotes, oldFetched
+		systemUpdateLatestCache.Unlock()
+	})
+	return &calls
+}
+
+func TestSystemUpdateReleaseNotesSnapshot(t *testing.T) {
+	calls := mockSystemUpdateRelease(t, `{"tag_name":"v1.11.22","body":"  ## Fixes\n- Online update\n  "}`, http.StatusOK)
+	release, err := fetchSystemUpdateLatestRelease(context.Background())
+	if err != nil || release.Version != "v1.11.22" || release.Notes != "## Fixes\n- Online update" {
+		t.Fatalf("unexpected release snapshot: %+v, %v", release, err)
+	}
+	version, err := fetchSystemUpdateLatestVersion(context.Background())
+	if err != nil || version != release.Version || *calls != 1 {
+		t.Fatalf("version wrapper did not share snapshot: version=%s calls=%d err=%v", version, *calls, err)
+	}
+	app := &App{}
+	w := httptest.NewRecorder()
+	app.handleSystemUpdateStatus(w, httptest.NewRequest(http.MethodGet, "/api/system/update", nil))
+	var payload systemUpdateStatus
+	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil || w.Code != http.StatusOK {
+		t.Fatalf("status response: code=%d err=%v", w.Code, err)
+	}
+	if payload.LatestVersion != release.Version || payload.ReleaseNotes != release.Notes {
+		t.Fatalf("status notes/version mismatch: %+v", payload)
+	}
+}
+
+func TestSystemUpdateReleaseNotesEmptyAndRefresh(t *testing.T) {
+	calls := mockSystemUpdateRelease(t, `{"tag_name":"v1.11.22","body":null}`, http.StatusOK)
+	systemUpdateLatestCache.Lock()
+	systemUpdateLatestCache.version, systemUpdateLatestCache.notes = "v1.11.21", "old release notes"
+	systemUpdateLatestCache.fetchedAt = time.Now().Add(-2 * systemUpdateLatestCacheTTL)
+	systemUpdateLatestCache.Unlock()
+	release, err := fetchSystemUpdateLatestRelease(context.Background())
+	if err != nil || release.Version != "v1.11.22" || release.Notes != "" || *calls != 1 {
+		t.Fatalf("expired notes did not refresh atomically: %+v calls=%d err=%v", release, *calls, err)
+	}
+}
+
+func TestSystemUpdateReleaseRejectsInvalidResponses(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		code int
+	}{
+		{`{"tag_name":"v1.11.22-pre1","body":"unsafe"}`, http.StatusOK},
+		{`{"tag_name":"v1.11.22","draft":true}`, http.StatusOK},
+		{`{"tag_name":"v1.11.22","prerelease":true}`, http.StatusOK},
+		{`{`, http.StatusOK},
+		{`{}`, http.StatusTooManyRequests},
+	} {
+		t.Run(tc.body, func(t *testing.T) {
+			mockSystemUpdateRelease(t, tc.body, tc.code)
+			if _, err := fetchSystemUpdateLatestRelease(context.Background()); err == nil {
+				t.Fatal("invalid release unexpectedly accepted")
+			}
+			systemUpdateLatestCache.Lock()
+			defer systemUpdateLatestCache.Unlock()
+			if systemUpdateLatestCache.version != "" || systemUpdateLatestCache.notes != "" {
+				t.Fatal("invalid release cached")
+			}
+		})
+	}
+}
 
 func TestReleaseVersionComparison(t *testing.T) {
 	cases := []struct {

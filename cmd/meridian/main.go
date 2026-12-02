@@ -284,6 +284,7 @@ func main() {
 	mux.HandleFunc("/api/agent/observed-address", app.withAgentPreAuth(app.handleAgentObservedAddress))
 	mux.HandleFunc("/api/agent/live", app.withAgentPreAuth(app.handleAgentLive))
 	mux.HandleFunc("/api/agent/config", app.withAgentPreAuth(app.handleAgentConfig))
+	mux.HandleFunc("/api/agent/client-access/watch", app.withAgentPreAuth(app.handleAgentClientAccessWatch))
 	mux.Handle("/api/agent/ws", websocket.Server{
 		Handshake: func(config *websocket.Config, request *http.Request) error {
 			preRelease, retryAfter, admitted := app.agentPreAuthAdmission().admit(requestClientKey(request, app.trustedProxies), time.Now())
@@ -313,6 +314,7 @@ func main() {
 	mux.HandleFunc("/api/dashboard-insights", cors(app.authMiddleware(app.handleDashboardInsights)))
 	mux.HandleFunc("/api/dashboard-trends", cors(app.authMiddleware(app.handleDashboardTrends)))
 	mux.HandleFunc("/api/system-settings", cors(app.authMiddleware(app.handleSystemSettings)))
+	mux.HandleFunc("/api/system-settings/client-access-status", cors(app.authMiddleware(app.handleClientAccessStatus)))
 	mux.HandleFunc("/api/ingress-capabilities", cors(app.authMiddleware(app.handleIngressCapabilities)))
 	mux.HandleFunc("/api/panel-certificate", cors(app.authMiddleware(app.handlePanelCertificate)))
 	mux.HandleFunc("/api/panel-settings", cors(app.authMiddleware(app.handlePanelSettings)))

@@ -29,16 +29,22 @@ func timezoneLabel(offsetMinutes int) string {
 }
 
 type SystemSettings struct {
-	UIMode             string `json:"ui_mode"`
-	UIRadius           int    `json:"ui_radius"`
-	TrafficBillingMode string `json:"traffic_billing_mode"`
-	TrafficResetDay    int    `json:"traffic_reset_day"`
-	ProbeTimeoutMS     int    `json:"probe_timeout_ms"`
-	PingCacheMinutes   int    `json:"ping_cache_minutes"`
-	ScheduleTimezone   int    `json:"schedule_timezone_offset"`
-	LogEnabled         bool   `json:"log_enabled"`
-	LogLevel           string `json:"log_level"`
-	LogRetentionDays   int    `json:"log_retention_days"`
+	UIMode                       string `json:"ui_mode"`
+	UIRadius                     int    `json:"ui_radius"`
+	TrafficBillingMode           string `json:"traffic_billing_mode"`
+	TrafficResetDay              int    `json:"traffic_reset_day"`
+	ProbeTimeoutMS               int    `json:"probe_timeout_ms"`
+	PingCacheMinutes             int    `json:"ping_cache_minutes"`
+	ScheduleTimezone             int    `json:"schedule_timezone_offset"`
+	ClientAccessEnabled          bool   `json:"client_access_enabled"`
+	ClientAccessAllowedCountries string `json:"client_access_allowed_countries"`
+	ClientAccessAllowUnknown     bool   `json:"client_access_allow_unknown"`
+	ClientAccessLookupMode       string `json:"client_access_lookup_mode"`
+	ClientAccessRelayCIDRs       string `json:"client_access_relay_cidrs"`
+	ClientAccessRevision         int64  `json:"client_access_revision"`
+	LogEnabled                   bool   `json:"log_enabled"`
+	LogLevel                     string `json:"log_level"`
+	LogRetentionDays             int    `json:"log_retention_days"`
 	// Legacy storage columns retained for database compatibility. They were
 	// never consumed by the single-process writer and are intentionally no
 	// longer exposed as configurable API fields.
@@ -81,8 +87,10 @@ type SystemSettings struct {
 func defaultSystemSettings() SystemSettings {
 	return SystemSettings{
 		UIMode: "novice", UIRadius: 10, TrafficBillingMode: trafficBillingModeBidirectional, TrafficResetDay: 1, ProbeTimeoutMS: 5000, PingCacheMinutes: 10,
-		ScheduleTimezone: beijingTimezoneOffsetMinutes,
-		LogEnabled:       true, LogLevel: "info", LogRetentionDays: 30, LogFlushThreshold: 1,
+		ScheduleTimezone:             beijingTimezoneOffsetMinutes,
+		ClientAccessAllowedCountries: "CN",
+		ClientAccessLookupMode:       "strict",
+		LogEnabled:                   true, LogLevel: "info", LogRetentionDays: 30, LogFlushThreshold: 1,
 		LogBatchSize: 50, LogRetryCount: 2, LogRetryBackoffMS: 75, LogTaskLeaseMS: 300000,
 		LogWriteImage: false, LogWritePlayback: true, LogWriteMetadata: false, LogWriteVideo: true, LogWriteSubtitle: true, LogWriteAsset: true, LogWriteWebSocket: true, LogWriteAPI: true, LogWriteAuth: true,
 		LogWriteNode: true, LogWriteCategory: true, LogWriteStatus: true, LogWriteClientIP: true, LogWriteUA: true, LogWriteUpstreamUA: true, LogWriteBackendAddress: true, LogWriteTimeline: true,
@@ -91,6 +99,19 @@ func defaultSystemSettings() SystemSettings {
 }
 
 func normalizeSystemSettings(settings SystemSettings) (SystemSettings, error) {
+	var countryErr error
+	settings.ClientAccessAllowedCountries, countryErr = normalizeClientCountries(settings.ClientAccessAllowedCountries)
+	if countryErr != nil {
+		return settings, countryErr
+	}
+	settings.ClientAccessLookupMode, countryErr = normalizeClientAccessLookupMode(settings.ClientAccessLookupMode)
+	if countryErr != nil {
+		return settings, countryErr
+	}
+	settings.ClientAccessRelayCIDRs, countryErr = normalizeClientAccessRelayCIDRs(settings.ClientAccessRelayCIDRs)
+	if countryErr != nil {
+		return settings, countryErr
+	}
 	settings.UIMode = strings.ToLower(strings.TrimSpace(settings.UIMode))
 	settings.TrafficBillingMode = strings.ToLower(strings.TrimSpace(settings.TrafficBillingMode))
 	if settings.TrafficBillingMode == "" {
@@ -127,20 +148,25 @@ func normalizeSystemSettings(settings SystemSettings) (SystemSettings, error) {
 
 func (d *DB) loadSystemSettings() (SystemSettings, error) {
 	settings := defaultSystemSettings()
-	var enabled, writeImage, writePlayback, writeMetadata, writeVideo, writeSubtitle, writeAsset, writeWebSocket, writeAPI, writeAuth, writeNode, writeCategory, writeStatus, writeIP, writeColo, writeUA, writeUpstreamUA, writeBackendAddress, writeTimeline, displayIP, displayColo, displayUA, displayUpstreamUA, displayBackendAddress, displayNode, displayCategory, displayStatus, displayTimeline int
+	var enabled, writeImage, writePlayback, writeMetadata, writeVideo, writeSubtitle, writeAsset, writeWebSocket, writeAPI, writeAuth, writeNode, writeCategory, writeStatus, writeIP, writeColo, writeUA, writeUpstreamUA, writeBackendAddress, writeTimeline, displayIP, displayColo, displayUA, displayUpstreamUA, displayBackendAddress, displayNode, displayCategory, displayStatus, displayTimeline, clientAccessEnabled, clientAccessAllowUnknown int
 	err := d.db.QueryRow(`SELECT ui_mode, ui_radius, traffic_billing_mode, traffic_reset_day, probe_timeout_ms, ping_cache_minutes, schedule_timezone_offset,
 		log_enabled, log_level, log_retention_days, log_write_delay_minutes, log_flush_threshold, log_batch_size,
 		log_retry_count, log_retry_backoff_ms, log_task_lease_ms, log_write_image, log_write_playback, log_write_metadata, log_write_video, log_write_subtitle, log_write_asset, log_write_websocket, log_write_api, log_write_auth,
 		log_write_node, log_write_category, log_write_status, log_write_client_ip, log_write_colo, log_write_ua, log_write_upstream_ua, log_write_backend_address, log_write_timeline, log_display_client_ip, log_display_colo,
-		log_display_ua, log_display_upstream_ua, log_display_backend_address, log_display_node, log_display_category, log_display_status, log_display_timeline, log_search_mode FROM system_settings WHERE id=1`).Scan(
+		log_display_ua, log_display_upstream_ua, log_display_backend_address, log_display_node, log_display_category, log_display_status, log_display_timeline, log_search_mode,
+		client_access_enabled, client_access_allowed_countries, client_access_allow_unknown,
+		client_access_lookup_mode, client_access_relay_cidrs, client_access_revision FROM system_settings WHERE id=1`).Scan(
 		&settings.UIMode, &settings.UIRadius, &settings.TrafficBillingMode, &settings.TrafficResetDay, &settings.ProbeTimeoutMS, &settings.PingCacheMinutes, &settings.ScheduleTimezone,
 		&enabled, &settings.LogLevel, &settings.LogRetentionDays, &settings.LogWriteDelayMinutes, &settings.LogFlushThreshold, &settings.LogBatchSize,
 		&settings.LogRetryCount, &settings.LogRetryBackoffMS, &settings.LogTaskLeaseMS, &writeImage, &writePlayback, &writeMetadata, &writeVideo, &writeSubtitle, &writeAsset, &writeWebSocket, &writeAPI, &writeAuth,
-		&writeNode, &writeCategory, &writeStatus, &writeIP, &writeColo, &writeUA, &writeUpstreamUA, &writeBackendAddress, &writeTimeline, &displayIP, &displayColo, &displayUA, &displayUpstreamUA, &displayBackendAddress, &displayNode, &displayCategory, &displayStatus, &displayTimeline, &settings.LogSearchMode)
+		&writeNode, &writeCategory, &writeStatus, &writeIP, &writeColo, &writeUA, &writeUpstreamUA, &writeBackendAddress, &writeTimeline, &displayIP, &displayColo, &displayUA, &displayUpstreamUA, &displayBackendAddress, &displayNode, &displayCategory, &displayStatus, &displayTimeline, &settings.LogSearchMode,
+		&clientAccessEnabled, &settings.ClientAccessAllowedCountries, &clientAccessAllowUnknown,
+		&settings.ClientAccessLookupMode, &settings.ClientAccessRelayCIDRs, &settings.ClientAccessRevision)
 	if err != nil {
 		return settings, err
 	}
 	settings.LogEnabled = enabled == 1
+	settings.ClientAccessEnabled, settings.ClientAccessAllowUnknown = clientAccessEnabled == 1, clientAccessAllowUnknown == 1
 	settings.LogWriteImage, settings.LogWritePlayback, settings.LogWriteMetadata = writeImage == 1, writePlayback == 1, writeMetadata == 1
 	settings.LogWriteVideo, settings.LogWriteAPI, settings.LogWriteAuth = writeVideo == 1, writeAPI == 1, writeAuth == 1
 	settings.LogWriteSubtitle, settings.LogWriteAsset, settings.LogWriteWebSocket = writeSubtitle == 1, writeAsset == 1, writeWebSocket == 1
@@ -162,21 +188,43 @@ func (d *DB) currentSystemSettings() SystemSettings {
 }
 
 func (d *DB) saveSystemSettings(settings SystemSettings) error {
+	d.systemSettingsSaveMu.Lock()
+	defer d.systemSettingsSaveMu.Unlock()
 	settings, err := normalizeSystemSettings(settings)
 	if err != nil {
 		return err
 	}
-	_, err = d.db.Exec(`UPDATE system_settings SET ui_mode=?, ui_radius=?, traffic_billing_mode=?, traffic_reset_day=?, probe_timeout_ms=?, ping_cache_minutes=?, schedule_timezone_offset=?,
+	tx, err := d.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if settings.ClientAccessEnabled {
+		if err := requireClientAccessAgentSupport(tx); err != nil {
+			return err
+		}
+	}
+	if err := prepareClientAccessPolicySaveTx(tx, &settings); err != nil {
+		return err
+	}
+	_, err = tx.Exec(`UPDATE system_settings SET ui_mode=?, ui_radius=?, traffic_billing_mode=?, traffic_reset_day=?, probe_timeout_ms=?, ping_cache_minutes=?, schedule_timezone_offset=?,
 		log_enabled=?, log_level=?, log_retention_days=?, log_write_delay_minutes=?, log_flush_threshold=?, log_batch_size=?,
 		log_retry_count=?, log_retry_backoff_ms=?, log_task_lease_ms=?, log_write_image=?, log_write_playback=?, log_write_metadata=?, log_write_video=?, log_write_subtitle=?, log_write_asset=?, log_write_websocket=?, log_write_api=?, log_write_auth=?,
 		log_write_node=?, log_write_category=?, log_write_status=?, log_write_client_ip=?, log_write_colo=?, log_write_ua=?, log_write_upstream_ua=?, log_write_backend_address=?, log_write_timeline=?, log_display_client_ip=?, log_display_colo=?,
-		log_display_ua=?, log_display_upstream_ua=?, log_display_backend_address=?, log_display_node=?, log_display_category=?, log_display_status=?, log_display_timeline=?, log_search_mode=?, updated_at=CURRENT_TIMESTAMP WHERE id=1`,
+		log_display_ua=?, log_display_upstream_ua=?, log_display_backend_address=?, log_display_node=?, log_display_category=?, log_display_status=?, log_display_timeline=?, log_search_mode=?,
+		client_access_enabled=?, client_access_allowed_countries=?, client_access_allow_unknown=?,
+		client_access_lookup_mode=?, client_access_relay_cidrs=?, client_access_revision=?, updated_at=CURRENT_TIMESTAMP WHERE id=1`,
 		settings.UIMode, settings.UIRadius, settings.TrafficBillingMode, settings.TrafficResetDay, settings.ProbeTimeoutMS, settings.PingCacheMinutes, settings.ScheduleTimezone,
 		sqliteBool(settings.LogEnabled), settings.LogLevel, settings.LogRetentionDays, settings.LogWriteDelayMinutes, settings.LogFlushThreshold, settings.LogBatchSize,
 		settings.LogRetryCount, settings.LogRetryBackoffMS, settings.LogTaskLeaseMS, sqliteBool(settings.LogWriteImage), sqliteBool(settings.LogWritePlayback), sqliteBool(settings.LogWriteMetadata), sqliteBool(settings.LogWriteVideo), sqliteBool(settings.LogWriteSubtitle), sqliteBool(settings.LogWriteAsset), sqliteBool(settings.LogWriteWebSocket), sqliteBool(settings.LogWriteAPI), sqliteBool(settings.LogWriteAuth),
 		sqliteBool(settings.LogWriteNode), sqliteBool(settings.LogWriteCategory), sqliteBool(settings.LogWriteStatus), sqliteBool(settings.LogWriteClientIP), sqliteBool(settings.LogWriteColo), sqliteBool(settings.LogWriteUA), sqliteBool(settings.LogWriteUpstreamUA), sqliteBool(settings.LogWriteBackendAddress), sqliteBool(settings.LogWriteTimeline), sqliteBool(settings.LogDisplayClientIP), sqliteBool(settings.LogDisplayColo),
-		sqliteBool(settings.LogDisplayUA), sqliteBool(settings.LogDisplayUpstreamUA), sqliteBool(settings.LogDisplayBackendAddress), sqliteBool(settings.LogDisplayNode), sqliteBool(settings.LogDisplayCategory), sqliteBool(settings.LogDisplayStatus), sqliteBool(settings.LogDisplayTimeline), settings.LogSearchMode)
+		sqliteBool(settings.LogDisplayUA), sqliteBool(settings.LogDisplayUpstreamUA), sqliteBool(settings.LogDisplayBackendAddress), sqliteBool(settings.LogDisplayNode), sqliteBool(settings.LogDisplayCategory), sqliteBool(settings.LogDisplayStatus), sqliteBool(settings.LogDisplayTimeline), settings.LogSearchMode,
+		sqliteBool(settings.ClientAccessEnabled), settings.ClientAccessAllowedCountries, sqliteBool(settings.ClientAccessAllowUnknown),
+		settings.ClientAccessLookupMode, settings.ClientAccessRelayCIDRs, settings.ClientAccessRevision)
 	if err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
 		return err
 	}
 	d.systemSettings.Store(&settings)
@@ -198,7 +246,8 @@ func (a *App) handleSystemSettings(w http.ResponseWriter, r *http.Request) {
 			a.jsonErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		a.jsonOK(w, settings)
+		a.notifyClientAccessPolicyChanged()
+		a.jsonOK(w, a.db.currentSystemSettings())
 	default:
 		w.Header().Set("Allow", "GET, POST")
 		a.jsonErr(w, http.StatusMethodNotAllowed, "method not allowed")
