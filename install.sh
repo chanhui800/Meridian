@@ -2524,7 +2524,7 @@ migrate_managed_nginx_redaction() {
     # canonical ordered rules and its log_format is the exact safe definition.
     # Status 10 means that this recognizable v1.7 file has no redaction state
     # at all and is therefore eligible for a canonical one-time migration.
-    if validate_managed_nginx_redaction_components; then
+    if validate_managed_nginx_redaction_components "$NGINX_CONFIG"; then
         :
     else
         redaction_state=$?
