@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -242,5 +243,57 @@ func TestTelegramReportTrafficUsesGlobalBillingMode(t *testing.T) {
 	}
 	if outbound.TodayTraffic != 90 || outbound.LifetimeTraffic != 90 || len(outbound.TopTraffic) != 1 || outbound.TopTraffic[0].Traffic != 90 {
 		t.Fatalf("outbound stats = %+v, want traffic 90", outbound)
+	}
+}
+
+func TestTelegramReportLifetimeUsesDurableCountersAfterLogPruning(t *testing.T) {
+	app := newTestApp(t)
+	site, err := app.db.CreateSite("telegram-lifetime", freePort(t), "http://127.0.0.1:8096", "", "direct", "[]", "infuse", 0, 0)
+	if err != nil {
+		t.Fatalf("CreateSite: %v", err)
+	}
+	if err := app.db.addTraffic(site.ID, 10, 90); err != nil {
+		t.Fatalf("add traffic: %v", err)
+	}
+	if _, err := app.db.db.Exec(`DELETE FROM traffic_logs WHERE site_id=?`, site.ID); err != nil {
+		t.Fatalf("prune traffic logs: %v", err)
+	}
+
+	stats, err := app.db.buildTelegramReportStats(time.Now())
+	if err != nil {
+		t.Fatalf("build report stats: %v", err)
+	}
+	if stats.LifetimeTraffic != 200 {
+		t.Fatalf("lifetime traffic after pruning = %d, want 200", stats.LifetimeTraffic)
+	}
+}
+
+func TestTelegramReportSettingsAreNotCachedAndEphemeralSecretCannotBePersisted(t *testing.T) {
+	app := newTestApp(t)
+	getResponse := httptest.NewRecorder()
+	app.handleTelegramReport(getResponse, httptest.NewRequest(http.MethodGet, "/api/telegram-report", nil))
+	if got := getResponse.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("GET Cache-Control = %q, want no-store", got)
+	}
+
+	previousEphemeral := jwtSecretEphemeral
+	jwtSecretEphemeral = true
+	t.Cleanup(func() { jwtSecretEphemeral = previousEphemeral })
+
+	request := httptest.NewRequest(http.MethodPost, "/api/telegram-report", strings.NewReader(`{"bot_token":"synthetic-review-token"}`))
+	response := httptest.NewRecorder()
+	app.handleTelegramReport(response, request)
+	if response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("POST status = %d, want %d; body=%s", response.Code, http.StatusServiceUnavailable, response.Body.String())
+	}
+	if got := response.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("POST Cache-Control = %q, want no-store", got)
+	}
+	stored, err := app.db.telegramReportSettings()
+	if err != nil {
+		t.Fatalf("read Telegram report settings: %v", err)
+	}
+	if stored.BotTokenCiphertext != "" {
+		t.Fatal("ephemeral JWT secret allowed a token ciphertext to be persisted")
 	}
 }

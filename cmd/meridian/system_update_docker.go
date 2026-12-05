@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"os"
 	"regexp"
 	"strconv"
@@ -427,7 +428,8 @@ func dockerReplacementCreateBody(inspected dockerContainerInspect, imageRef stri
 		if mount.Type != "volume" || mount.Destination == "" {
 			continue
 		}
-		if _, exists := explicitTargets[mount.Destination]; exists {
+		destination := normalizeDockerContainerPath(mount.Destination)
+		if _, exists := explicitTargets[destination]; exists {
 			continue
 		}
 		source := mount.Name
@@ -437,7 +439,7 @@ func dockerReplacementCreateBody(inspected dockerContainerInspect, imageRef stri
 		entry := map[string]interface{}{
 			"Type":     "volume",
 			"Source":   source,
-			"Target":   mount.Destination,
+			"Target":   destination,
 			"ReadOnly": !mount.RW,
 		}
 		recoveredMounts = append(recoveredMounts, entry)
@@ -479,6 +481,17 @@ func dockerReplacementCreateBody(inspected dockerContainerInspect, imageRef stri
 	return createBody, nil
 }
 
+func normalizeDockerContainerPath(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return ""
+	}
+	if strings.HasPrefix(value, "/") {
+		return path.Clean(value)
+	}
+	return value
+}
+
 func dockerExplicitMountTargets(hostConfig map[string]interface{}) map[string]struct{} {
 	targets := make(map[string]struct{})
 	if binds, ok := hostConfig["Binds"].([]interface{}); ok {
@@ -486,7 +499,9 @@ func dockerExplicitMountTargets(hostConfig map[string]interface{}) map[string]st
 			bind, _ := value.(string)
 			parts := strings.Split(bind, ":")
 			if len(parts) >= 2 && parts[1] != "" {
-				targets[parts[1]] = struct{}{}
+				if target := normalizeDockerContainerPath(parts[1]); target != "" {
+					targets[target] = struct{}{}
+				}
 			}
 		}
 	}
@@ -494,7 +509,7 @@ func dockerExplicitMountTargets(hostConfig map[string]interface{}) map[string]st
 		for _, value := range mounts {
 			mount, _ := value.(map[string]interface{})
 			target, _ := mount["Target"].(string)
-			if target != "" {
+			if target = normalizeDockerContainerPath(target); target != "" {
 				targets[target] = struct{}{}
 			}
 		}

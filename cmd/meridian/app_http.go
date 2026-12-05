@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"compress/gzip"
 	"encoding/json"
 	"errors"
@@ -83,19 +84,46 @@ func (l *loginRateLimiter) evictLeastRecentlySeen(now time.Time) bool {
 		// than discard someone's lockout.
 		return false
 	}
+	if attempt := l.attempts[oldestClient]; attempt.failures > 0 {
+		l.recordOverflowFailures(attempt.failures, now)
+	}
 	delete(l.attempts, oldestClient)
 	return true
+}
+
+// recordOverflowFailures preserves failed-attempt pressure when bounded LRU
+// state is discarded. Without this coarse bucket, rotating client keys could
+// repeatedly evict sub-threshold failures and turn the per-client limiter into
+// a fail-open path.
+func (l *loginRateLimiter) recordOverflowFailures(failures int, now time.Time) {
+	if failures <= 0 {
+		return
+	}
+	attempt := l.overflow
+	if attempt.firstFailure.IsZero() || !now.Before(attempt.firstFailure.Add(loginFailureWindow)) {
+		attempt = loginAttempt{firstFailure: now}
+	}
+	if attempt.failures >= maxLoginFailures || failures >= maxLoginFailures-attempt.failures {
+		attempt.failures = maxLoginFailures
+	} else {
+		attempt.failures += failures
+	}
+	attempt.lastSeen = now
+	if attempt.failures >= maxLoginFailures {
+		attempt.blockedUntil = now.Add(loginLockoutDuration)
+	}
+	l.overflow = attempt
 }
 
 func (l *loginRateLimiter) allow(client string, now time.Time) (bool, time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.pruneExpired(now)
+	if now.Before(l.overflow.blockedUntil) {
+		return false, l.overflow.blockedUntil.Sub(now)
+	}
 	attempt, ok := l.attempts[client]
 	if !ok {
-		if now.Before(l.overflow.blockedUntil) {
-			return false, l.overflow.blockedUntil.Sub(now)
-		}
 		return true, 0
 	}
 	attempt.lastSeen = now
@@ -116,16 +144,7 @@ func (l *loginRateLimiter) recordFailure(client string, now time.Time) {
 		// The table is full of active lockouts. Track failures in a bounded
 		// coarse bucket so exhaustion fails safe instead of allowing an
 		// untracked client to retry indefinitely.
-		attempt = l.overflow
-		if attempt.firstFailure.IsZero() || now.Sub(attempt.firstFailure) >= loginFailureWindow {
-			attempt = loginAttempt{firstFailure: now}
-		}
-		attempt.failures++
-		attempt.lastSeen = now
-		if attempt.failures >= maxLoginFailures {
-			attempt.blockedUntil = now.Add(loginLockoutDuration)
-		}
-		l.overflow = attempt
+		l.recordOverflowFailures(1, now)
 		return
 	}
 	if attempt.firstFailure.IsZero() || now.Sub(attempt.firstFailure) >= loginFailureWindow {
@@ -158,14 +177,14 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst interface{}) err
 	return decodeJSONBodyWithLimit(w, r, dst, maxJSONBodyBytes)
 }
 
-func decodeJSONBodyWithLimit(w http.ResponseWriter, r *http.Request, dst interface{}, limit int64) error {
+func readBoundedJSONRequestBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, error) {
 	if limit <= 0 {
 		limit = maxJSONBodyBytes
 	}
 	encoding := strings.TrimSpace(r.Header.Get("Content-Encoding"))
 	compressed := strings.EqualFold(encoding, "gzip")
 	if encoding != "" && !compressed {
-		return errors.New("unsupported content encoding")
+		return nil, errors.New("unsupported content encoding")
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	var body io.Reader = r.Body
@@ -175,14 +194,35 @@ func decodeJSONBodyWithLimit(w http.ResponseWriter, r *http.Request, dst interfa
 		var err error
 		gzipReader, err = gzip.NewReader(r.Body)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		defer gzipReader.Close()
 		expanded = &io.LimitedReader{R: gzipReader, N: limit + 1}
 		body = expanded
 	}
-	decoder := json.NewDecoder(body)
-	decoder.DisallowUnknownFields()
+	raw, err := io.ReadAll(body)
+	if err != nil {
+		return nil, err
+	}
+	if expanded != nil && expanded.N == 0 {
+		return nil, errors.New("request body too large")
+	}
+	return raw, nil
+}
+
+func decodeStrictJSONBytes(raw []byte, dst interface{}) error {
+	return decodeJSONBytes(raw, dst, true)
+}
+
+func decodeJSONBytesAllowUnknown(raw []byte, dst interface{}) error {
+	return decodeJSONBytes(raw, dst, false)
+}
+
+func decodeJSONBytes(raw []byte, dst interface{}, disallowUnknown bool) error {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	if disallowUnknown {
+		decoder.DisallowUnknownFields()
+	}
 	if err := decoder.Decode(dst); err != nil {
 		return err
 	}
@@ -192,10 +232,15 @@ func decodeJSONBodyWithLimit(w http.ResponseWriter, r *http.Request, dst interfa
 		}
 		return err
 	}
-	if expanded != nil && expanded.N == 0 {
-		return errors.New("request body too large")
-	}
 	return nil
+}
+
+func decodeJSONBodyWithLimit(w http.ResponseWriter, r *http.Request, dst interface{}, limit int64) error {
+	raw, err := readBoundedJSONRequestBody(w, r, limit)
+	if err != nil {
+		return err
+	}
+	return decodeStrictJSONBytes(raw, dst)
 }
 
 func originMatchesRequestHost(origin string, r *http.Request) bool {
@@ -217,7 +262,7 @@ func corsOriginMatchesRequestHost(origin string, r *http.Request) bool {
 	return strings.EqualFold(parsed.Host, r.Host)
 }
 
-func originMatchesRequestHostWithProxies(origin string, r *http.Request, trustedProxies []*net.IPNet) bool {
+func originMatchesRequestHostWithProxies(origin string, r *http.Request, trustedProxies []*net.IPNet, externalProxyEnabled ...bool) bool {
 	parsed, err := url.Parse(origin)
 	if err != nil || parsed.User != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 		return false
@@ -229,7 +274,7 @@ func originMatchesRequestHostWithProxies(origin string, r *http.Request, trusted
 		return false
 	}
 	expectedScheme := "http"
-	if requestIsHTTPS(r, trustedProxies) {
+	if requestIsHTTPS(r, trustedProxies, externalProxyEnabled...) {
 		expectedScheme = "https"
 	}
 	return strings.EqualFold(parsed.Scheme, expectedScheme)
@@ -239,7 +284,7 @@ func refererMatchesRequestHost(referer string, r *http.Request) bool {
 	return refererMatchesRequestHostWithProxies(referer, r, nil)
 }
 
-func refererMatchesRequestHostWithProxies(referer string, r *http.Request, trustedProxies []*net.IPNet) bool {
+func refererMatchesRequestHostWithProxies(referer string, r *http.Request, trustedProxies []*net.IPNet, externalProxyEnabled ...bool) bool {
 	parsed, err := url.Parse(referer)
 	if err != nil || parsed.User != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 		return false
@@ -248,7 +293,7 @@ func refererMatchesRequestHostWithProxies(referer string, r *http.Request, trust
 		return false
 	}
 	expectedScheme := "http"
-	if requestIsHTTPS(r, trustedProxies) {
+	if requestIsHTTPS(r, trustedProxies, externalProxyEnabled...) {
 		expectedScheme = "https"
 	}
 	return strings.EqualFold(parsed.Scheme, expectedScheme)
@@ -258,11 +303,11 @@ func requestHasSameOrigin(r *http.Request) bool {
 	return requestHasSameOriginWithProxies(r, nil)
 }
 
-func requestHasSameOriginWithProxies(r *http.Request, trustedProxies []*net.IPNet) bool {
+func requestHasSameOriginWithProxies(r *http.Request, trustedProxies []*net.IPNet, externalProxyEnabled ...bool) bool {
 	if origin := r.Header.Get("Origin"); origin != "" {
-		return originMatchesRequestHostWithProxies(origin, r, trustedProxies)
+		return originMatchesRequestHostWithProxies(origin, r, trustedProxies, externalProxyEnabled...)
 	}
-	return refererMatchesRequestHostWithProxies(r.Referer(), r, trustedProxies)
+	return refererMatchesRequestHostWithProxies(r.Referer(), r, trustedProxies, externalProxyEnabled...)
 }
 
 func stateChangingMethod(method string) bool {
@@ -299,7 +344,7 @@ func securityHeaders(next http.Handler) http.Handler {
 	return securityHeadersForProxies(next, nil)
 }
 
-func securityHeadersForProxies(next http.Handler, trustedProxies []*net.IPNet) http.Handler {
+func securityHeadersForProxies(next http.Handler, trustedProxies []*net.IPNet, externalProxyEnabled ...bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self'; connect-src 'self' https:")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -307,7 +352,7 @@ func securityHeadersForProxies(next http.Handler, trustedProxies []*net.IPNet) h
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()")
 		w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
-		if requestIsHTTPS(r, trustedProxies) {
+		if requestIsHTTPS(r, trustedProxies, externalProxyEnabled...) {
 			w.Header().Set("Strict-Transport-Security", "max-age=31536000")
 		}
 		next.ServeHTTP(w, r)
@@ -381,7 +426,7 @@ func (a *App) setSessionCookie(w http.ResponseWriter, r *http.Request, token str
 		Path:     "/",
 		Expires:  time.Now().Add(sessionDuration),
 		MaxAge:   int(sessionDuration.Seconds()),
-		Secure:   requestIsHTTPS(r, a.trustedProxies),
+		Secure:   requestIsHTTPS(r, a.trustedProxies, a.panelExternalProxyEnabled),
 		HttpOnly: true,
 		SameSite: http.SameSiteStrictMode,
 	})
@@ -395,7 +440,7 @@ func (a *App) clearSessionCookie(w http.ResponseWriter, r *http.Request) {
 		Path:     "/",
 		Expires:  time.Unix(1, 0),
 		MaxAge:   -1,
-		Secure:   requestIsHTTPS(r, a.trustedProxies),
+		Secure:   requestIsHTTPS(r, a.trustedProxies, a.panelExternalProxyEnabled),
 		HttpOnly: true,
 		SameSite: http.SameSiteStrictMode,
 	})
@@ -445,7 +490,7 @@ func (a *App) authenticatedSessionIdentity(r *http.Request) (int64, string, erro
 
 func (a *App) csrfMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if stateChangingMethod(r.Method) && !requestHasSameOriginWithProxies(r, a.trustedProxies) {
+		if stateChangingMethod(r.Method) && !requestHasSameOriginWithProxies(r, a.trustedProxies, a.panelExternalProxyEnabled) {
 			a.jsonErr(w, http.StatusForbidden, "same-origin request required")
 			return
 		}
@@ -459,7 +504,7 @@ func (a *App) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 			a.jsonErr(w, http.StatusUnauthorized, "session expired or invalid")
 			return
 		}
-		if stateChangingMethod(r.Method) && !requestHasSameOriginWithProxies(r, a.trustedProxies) {
+		if stateChangingMethod(r.Method) && !requestHasSameOriginWithProxies(r, a.trustedProxies, a.panelExternalProxyEnabled) {
 			a.jsonErr(w, http.StatusForbidden, "same-origin request required")
 			return
 		}
@@ -473,7 +518,7 @@ func (a *App) handleSetup(w http.ResponseWriter, r *http.Request) {
 		a.jsonErr(w, 405, "method not allowed")
 		return
 	}
-	client := requestClientKey(r, a.trustedProxies)
+	client := requestClientKey(r, a.trustedProxies, a.panelExternalProxyEnabled)
 	if allowed, retryAfter := a.limiter().allow(client, time.Now()); !allowed {
 		w.Header().Set("Retry-After", strconv.Itoa(max(1, int(retryAfter.Seconds()+0.5))))
 		a.jsonErr(w, http.StatusTooManyRequests, "too many setup attempts; try again later")
@@ -541,7 +586,7 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Username string `json:"username"`
 		Password string `json:"password"` // #nosec G117 -- request-only credential DTO; the value is never serialized or stored in plaintext.
 	}
-	client := requestClientKey(r, a.trustedProxies)
+	client := requestClientKey(r, a.trustedProxies, a.panelExternalProxyEnabled)
 	if allowed, retryAfter := a.limiter().allow(client, time.Now()); !allowed {
 		w.Header().Set("Retry-After", strconv.Itoa(max(1, int(retryAfter.Seconds()+0.5))))
 		a.jsonErr(w, http.StatusTooManyRequests, "too many login attempts; try again later")

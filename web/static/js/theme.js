@@ -43,17 +43,34 @@
     return SYSTEM;
   }
 
+  function themeToggleButtons() {
+    const doc = root.document;
+    if (!doc) return [];
+    const buttons = [];
+    const seen = new Set();
+    ['theme-toggle', 'login-theme-toggle'].forEach(id => {
+      const btn = typeof doc.getElementById === 'function' ? doc.getElementById(id) : null;
+      if (btn && !seen.has(btn)) {
+        seen.add(btn);
+        buttons.push(btn);
+      }
+    });
+    return buttons;
+  }
+
   function syncToggle(mode, theme) {
-    const button = root.document && root.document.getElementById('theme-toggle');
-    if (!button) return;
+    const buttons = themeToggleButtons();
+    if (!buttons.length) return;
     const themeName = theme === LIGHT ? '浅色' : '深色';
     const next = nextMode(mode);
     const currentName = mode === SYSTEM ? `跟随设备（当前${themeName}）` : themeName;
     const nextName = next === SYSTEM ? '跟随设备' : (next === LIGHT ? '浅色主题' : '深色主题');
     const label = `主题：${currentName}；点击切换到${nextName}`;
-    button.setAttribute('aria-label', label);
-    button.setAttribute('aria-pressed', mode === SYSTEM ? 'mixed' : String(mode === LIGHT));
-    button.title = label;
+    buttons.forEach(button => {
+      button.setAttribute('aria-label', label);
+      button.setAttribute('aria-pressed', mode === SYSTEM ? 'mixed' : String(mode === LIGHT));
+      button.title = label;
+    });
   }
 
   function applyThemeMode(value, persist) {
@@ -87,13 +104,12 @@
   }
 
   function bindToggle() {
-    const button = root.document && root.document.getElementById('theme-toggle');
-    if (!button || button.dataset.themeBound === 'true') {
-      syncToggle(currentMode(), currentTheme());
-      return;
-    }
-    button.dataset.themeBound = 'true';
-    button.addEventListener('click', toggleTheme);
+    const buttons = themeToggleButtons();
+    buttons.forEach(button => {
+      if (button.dataset.themeBound === 'true') return;
+      button.dataset.themeBound = 'true';
+      button.addEventListener('click', toggleTheme);
+    });
     syncToggle(currentMode(), currentTheme());
   }
 

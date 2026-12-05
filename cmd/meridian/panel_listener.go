@@ -3,8 +3,10 @@ package main
 import (
 	"fmt"
 	"net"
+	"net/http"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type panelListenerSpec struct {
@@ -15,6 +17,22 @@ type panelListenerSpec struct {
 type panelListenerFailure struct {
 	spec panelListenerSpec
 	err  error
+}
+
+func newPanelHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		HTTP2:             http2ServerConfig(),
+		ReadHeaderTimeout: 10 * time.Second,
+		// Shared-host site traffic can include long-running uploads. Header and
+		// per-endpoint body limits protect the panel without imposing a 30-second
+		// whole-request deadline on media traffic routed by Host.
+		ReadTimeout:    0,
+		WriteTimeout:   0, // no write timeout for streaming
+		IdleTimeout:    120 * time.Second,
+		MaxHeaderBytes: 64 << 10,
+	}
 }
 
 func panelListenerSpecs(bindAddress string, port int) ([]panelListenerSpec, error) {

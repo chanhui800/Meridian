@@ -3,14 +3,80 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"sync"
 	"testing"
+	"time"
 )
+
+func TestPathTargetHTTPSNegotiatesHTTP2WithHTTP11Fallback(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		enableHTTP2 bool
+		wantProto   string
+	}{
+		{name: "http2-origin", enableHTTP2: true, wantProto: "HTTP/2.0"},
+		{name: "http11-fallback", enableHTTP2: false, wantProto: "HTTP/1.1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			observedProtocol := make(chan string, 1)
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				observedProtocol <- request.Proto
+				_, _ = io.WriteString(writer, request.Proto)
+			}))
+			server.EnableHTTP2 = tc.enableHTTP2
+			pair := writeSelfSignedTestCert(t, "", "", "path-target.test")
+			server.TLS = &tls.Config{Certificates: []tls.Certificate{pair}}
+			if !tc.enableHTTP2 {
+				server.TLS.NextProtos = []string{"http/1.1"}
+			}
+			server.StartTLS()
+			t.Cleanup(server.Close)
+			port := server.Listener.Addr().(*net.TCPAddr).Port
+			policies := pathTargetTestPolicy(t)
+			runtime := newDynamicRuntime()
+			runtime.selfTargets.Store(policies)
+			base := newConfiguredProxyTransport(true)
+			base.TLSClientConfig.RootCAs = http2TestRootCAs(t, pair)
+			guard, err := newPathTargetTransport(base, pathTargetResolverFunc(func(context.Context, string) ([]net.IPAddr, error) {
+				return []net.IPAddr{{IP: net.ParseIP("8.8.8.8")}}, nil
+			}), &runtime.selfTargets, func(ctx context.Context, network, address string) (net.Conn, error) {
+				_, requestedPort, splitErr := net.SplitHostPort(address)
+				if splitErr != nil || requestedPort != strconv.Itoa(port) {
+					return nil, fmt.Errorf("unexpected pinned path-target authority %q", address)
+				}
+				return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(guard.CloseIdleConnections)
+			request, err := http.NewRequest(http.MethodGet, fmt.Sprintf("https://path-target.test:%d/probe", port), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			response, err := guard.RoundTrip(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, readErr := io.ReadAll(response.Body)
+			_ = response.Body.Close()
+			if readErr != nil || response.Proto != tc.wantProto || string(body) != tc.wantProto {
+				t.Fatalf("path-target response=%s body=%q err=%v; want %s", response.Proto, body, readErr, tc.wantProto)
+			}
+			if got := <-observedProtocol; got != tc.wantProto {
+				t.Fatalf("path-target upstream negotiated %s, want %s", got, tc.wantProto)
+			}
+		})
+	}
+}
 
 type pathTargetResolverFunc func(context.Context, string) ([]net.IPAddr, error)
 
@@ -300,6 +366,65 @@ func TestPathTargetTransportRejectsSelfHostAlias(t *testing.T) {
 	}
 	if got := dial.snapshot(); len(got) != 0 {
 		t.Fatalf("self-target alias was dialed at %v", got)
+	}
+}
+
+func TestPathTargetDialUsesOneBudgetAndLeavesFullTimeoutForLastAddress(t *testing.T) {
+	var attemptDeadlines []time.Duration
+	guarded := pathTargetTestRoundTripper(t, pathTargetResolverFunc(func(context.Context, string) ([]net.IPAddr, error) {
+		return []net.IPAddr{{IP: net.ParseIP("8.8.8.8")}, {IP: net.ParseIP("1.1.1.1")}}, nil
+	}), pathTargetTestPolicy(t), func(ctx context.Context, _, address string) (net.Conn, error) {
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			return nil, fmt.Errorf("dial attempt for %s has no deadline", address)
+		}
+		attemptDeadlines = append(attemptDeadlines, time.Until(deadline))
+		host, _, _ := net.SplitHostPort(address)
+		if host == "8.8.8.8" {
+			return nil, fmt.Errorf("simulated blackholed first address")
+		}
+		client, peer := net.Pipe()
+		t.Cleanup(func() { _ = client.Close(); _ = peer.Close() })
+		return client, nil
+	})
+	target := pathTargetTestRequest("http://media.example.net:8080/video").URL
+	resolved, err := guarded.resolveTarget(context.Background(), target)
+	if err != nil {
+		t.Fatalf("resolve target: %v", err)
+	}
+	ctx := context.WithValue(context.Background(), pathTargetResolvedAddressesContextKey{}, resolved)
+	conn, err := guarded.dialContext(ctx, "tcp", "media.example.net:8080")
+	if err != nil {
+		t.Fatalf("dial pinned addresses: %v", err)
+	}
+	_ = conn.Close()
+	if len(attemptDeadlines) != 2 {
+		t.Fatalf("dial attempts=%d, want one per validated address", len(attemptDeadlines))
+	}
+	if attemptDeadlines[0] <= time.Second || attemptDeadlines[0] > dynamicPinnedFallbackAttemptTimeout+250*time.Millisecond {
+		t.Fatalf("first address deadline=%s, want the short fallback limit", attemptDeadlines[0])
+	}
+	if attemptDeadlines[1] < 20*time.Second || attemptDeadlines[1] > dynamicPinnedDialTimeout+250*time.Millisecond {
+		t.Fatalf("last address deadline=%s, want the remaining overall dial budget", attemptDeadlines[1])
+	}
+}
+
+func TestPathTargetWebSocketDialBoundsDNSResolution(t *testing.T) {
+	var observedDeadline time.Time
+	guarded := pathTargetTestRoundTripper(t, pathTargetResolverFunc(func(ctx context.Context, _ string) ([]net.IPAddr, error) {
+		observedDeadline, _ = ctx.Deadline()
+		return nil, fmt.Errorf("stop after observing the DNS deadline")
+	}), pathTargetTestPolicy(t), (&pathTargetDialCapture{}).dial)
+	target, err := url.Parse("https://media.example.net/video")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := guarded.dialTarget(context.Background(), target, "tcp"); err == nil {
+		t.Fatal("dialTarget unexpectedly succeeded without DNS answers")
+	}
+	remaining := time.Until(observedDeadline)
+	if observedDeadline.IsZero() || remaining <= 0 || remaining > dynamicDNSResolutionTimeout {
+		t.Fatalf("WebSocket target resolution deadline remaining=%s, want (0,%s]", remaining, dynamicDNSResolutionTimeout)
 	}
 }
 

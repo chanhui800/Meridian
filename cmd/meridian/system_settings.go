@@ -1,9 +1,7 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -64,6 +62,7 @@ type SystemSettings struct {
 	LogWriteAPI              bool   `json:"log_write_api"`
 	LogWriteAuth             bool   `json:"log_write_auth"`
 	LogWriteNode             bool   `json:"log_write_node"`
+	LogWriteUser             bool   `json:"log_write_user"`
 	LogWriteCategory         bool   `json:"log_write_category"`
 	LogWriteStatus           bool   `json:"log_write_status"`
 	LogWriteClientIP         bool   `json:"log_write_client_ip"`
@@ -78,6 +77,7 @@ type SystemSettings struct {
 	LogDisplayUpstreamUA     bool   `json:"log_display_upstream_ua"`
 	LogDisplayBackendAddress bool   `json:"log_display_backend_address"`
 	LogDisplayNode           bool   `json:"log_display_node"`
+	LogDisplayUser           bool   `json:"log_display_user"`
 	LogDisplayCategory       bool   `json:"log_display_category"`
 	LogDisplayStatus         bool   `json:"log_display_status"`
 	LogDisplayTimeline       bool   `json:"log_display_timeline"`
@@ -93,8 +93,8 @@ func defaultSystemSettings() SystemSettings {
 		LogEnabled:                   true, LogLevel: "info", LogRetentionDays: 30, LogFlushThreshold: 1,
 		LogBatchSize: 50, LogRetryCount: 2, LogRetryBackoffMS: 75, LogTaskLeaseMS: 300000,
 		LogWriteImage: false, LogWritePlayback: true, LogWriteMetadata: false, LogWriteVideo: true, LogWriteSubtitle: true, LogWriteAsset: true, LogWriteWebSocket: true, LogWriteAPI: true, LogWriteAuth: true,
-		LogWriteNode: true, LogWriteCategory: true, LogWriteStatus: true, LogWriteClientIP: true, LogWriteUA: true, LogWriteUpstreamUA: true, LogWriteBackendAddress: true, LogWriteTimeline: true,
-		LogDisplayClientIP: true, LogDisplayUA: true, LogDisplayUpstreamUA: true, LogDisplayBackendAddress: true, LogDisplayNode: true, LogDisplayCategory: true, LogDisplayStatus: true, LogDisplayTimeline: true, LogSearchMode: "like",
+		LogWriteNode: true, LogWriteUser: true, LogWriteCategory: true, LogWriteStatus: true, LogWriteClientIP: true, LogWriteUA: true, LogWriteUpstreamUA: true, LogWriteBackendAddress: true, LogWriteTimeline: true,
+		LogDisplayClientIP: true, LogDisplayUA: true, LogDisplayUpstreamUA: true, LogDisplayBackendAddress: true, LogDisplayNode: true, LogDisplayUser: true, LogDisplayCategory: true, LogDisplayStatus: true, LogDisplayTimeline: true, LogSearchMode: "like",
 	}
 }
 
@@ -148,18 +148,18 @@ func normalizeSystemSettings(settings SystemSettings) (SystemSettings, error) {
 
 func (d *DB) loadSystemSettings() (SystemSettings, error) {
 	settings := defaultSystemSettings()
-	var enabled, writeImage, writePlayback, writeMetadata, writeVideo, writeSubtitle, writeAsset, writeWebSocket, writeAPI, writeAuth, writeNode, writeCategory, writeStatus, writeIP, writeColo, writeUA, writeUpstreamUA, writeBackendAddress, writeTimeline, displayIP, displayColo, displayUA, displayUpstreamUA, displayBackendAddress, displayNode, displayCategory, displayStatus, displayTimeline, clientAccessEnabled, clientAccessAllowUnknown int
+	var enabled, writeImage, writePlayback, writeMetadata, writeVideo, writeSubtitle, writeAsset, writeWebSocket, writeAPI, writeAuth, writeNode, writeUser, writeCategory, writeStatus, writeIP, writeColo, writeUA, writeUpstreamUA, writeBackendAddress, writeTimeline, displayIP, displayColo, displayUA, displayUpstreamUA, displayBackendAddress, displayNode, displayUser, displayCategory, displayStatus, displayTimeline, clientAccessEnabled, clientAccessAllowUnknown int
 	err := d.db.QueryRow(`SELECT ui_mode, ui_radius, traffic_billing_mode, traffic_reset_day, probe_timeout_ms, ping_cache_minutes, schedule_timezone_offset,
 		log_enabled, log_level, log_retention_days, log_write_delay_minutes, log_flush_threshold, log_batch_size,
 		log_retry_count, log_retry_backoff_ms, log_task_lease_ms, log_write_image, log_write_playback, log_write_metadata, log_write_video, log_write_subtitle, log_write_asset, log_write_websocket, log_write_api, log_write_auth,
-		log_write_node, log_write_category, log_write_status, log_write_client_ip, log_write_colo, log_write_ua, log_write_upstream_ua, log_write_backend_address, log_write_timeline, log_display_client_ip, log_display_colo,
-		log_display_ua, log_display_upstream_ua, log_display_backend_address, log_display_node, log_display_category, log_display_status, log_display_timeline, log_search_mode,
+		log_write_node, log_write_user, log_write_category, log_write_status, log_write_client_ip, log_write_colo, log_write_ua, log_write_upstream_ua, log_write_backend_address, log_write_timeline, log_display_client_ip, log_display_colo,
+		log_display_ua, log_display_upstream_ua, log_display_backend_address, log_display_node, log_display_user, log_display_category, log_display_status, log_display_timeline, log_search_mode,
 		client_access_enabled, client_access_allowed_countries, client_access_allow_unknown,
 		client_access_lookup_mode, client_access_relay_cidrs, client_access_revision FROM system_settings WHERE id=1`).Scan(
 		&settings.UIMode, &settings.UIRadius, &settings.TrafficBillingMode, &settings.TrafficResetDay, &settings.ProbeTimeoutMS, &settings.PingCacheMinutes, &settings.ScheduleTimezone,
 		&enabled, &settings.LogLevel, &settings.LogRetentionDays, &settings.LogWriteDelayMinutes, &settings.LogFlushThreshold, &settings.LogBatchSize,
 		&settings.LogRetryCount, &settings.LogRetryBackoffMS, &settings.LogTaskLeaseMS, &writeImage, &writePlayback, &writeMetadata, &writeVideo, &writeSubtitle, &writeAsset, &writeWebSocket, &writeAPI, &writeAuth,
-		&writeNode, &writeCategory, &writeStatus, &writeIP, &writeColo, &writeUA, &writeUpstreamUA, &writeBackendAddress, &writeTimeline, &displayIP, &displayColo, &displayUA, &displayUpstreamUA, &displayBackendAddress, &displayNode, &displayCategory, &displayStatus, &displayTimeline, &settings.LogSearchMode,
+		&writeNode, &writeUser, &writeCategory, &writeStatus, &writeIP, &writeColo, &writeUA, &writeUpstreamUA, &writeBackendAddress, &writeTimeline, &displayIP, &displayColo, &displayUA, &displayUpstreamUA, &displayBackendAddress, &displayNode, &displayUser, &displayCategory, &displayStatus, &displayTimeline, &settings.LogSearchMode,
 		&clientAccessEnabled, &settings.ClientAccessAllowedCountries, &clientAccessAllowUnknown,
 		&settings.ClientAccessLookupMode, &settings.ClientAccessRelayCIDRs, &settings.ClientAccessRevision)
 	if err != nil {
@@ -170,11 +170,11 @@ func (d *DB) loadSystemSettings() (SystemSettings, error) {
 	settings.LogWriteImage, settings.LogWritePlayback, settings.LogWriteMetadata = writeImage == 1, writePlayback == 1, writeMetadata == 1
 	settings.LogWriteVideo, settings.LogWriteAPI, settings.LogWriteAuth = writeVideo == 1, writeAPI == 1, writeAuth == 1
 	settings.LogWriteSubtitle, settings.LogWriteAsset, settings.LogWriteWebSocket = writeSubtitle == 1, writeAsset == 1, writeWebSocket == 1
-	settings.LogWriteNode, settings.LogWriteCategory, settings.LogWriteStatus = writeNode == 1, writeCategory == 1, writeStatus == 1
+	settings.LogWriteNode, settings.LogWriteUser, settings.LogWriteCategory, settings.LogWriteStatus = writeNode == 1, writeUser == 1, writeCategory == 1, writeStatus == 1
 	settings.LogWriteClientIP, settings.LogWriteColo, settings.LogWriteUA, settings.LogWriteUpstreamUA, settings.LogWriteBackendAddress = writeIP == 1, writeColo == 1, writeUA == 1, writeUpstreamUA == 1, writeBackendAddress == 1
 	settings.LogWriteTimeline = writeTimeline == 1
 	settings.LogDisplayClientIP, settings.LogDisplayColo, settings.LogDisplayUA, settings.LogDisplayUpstreamUA, settings.LogDisplayBackendAddress = displayIP == 1, displayColo == 1, displayUA == 1, displayUpstreamUA == 1, displayBackendAddress == 1
-	settings.LogDisplayNode, settings.LogDisplayCategory, settings.LogDisplayStatus, settings.LogDisplayTimeline = displayNode == 1, displayCategory == 1, displayStatus == 1, displayTimeline == 1
+	settings.LogDisplayNode, settings.LogDisplayUser, settings.LogDisplayCategory, settings.LogDisplayStatus, settings.LogDisplayTimeline = displayNode == 1, displayUser == 1, displayCategory == 1, displayStatus == 1, displayTimeline == 1
 	return normalizeSystemSettings(settings)
 }
 
@@ -190,6 +190,13 @@ func (d *DB) currentSystemSettings() SystemSettings {
 func (d *DB) saveSystemSettings(settings SystemSettings) error {
 	d.systemSettingsSaveMu.Lock()
 	defer d.systemSettingsSaveMu.Unlock()
+	return d.saveSystemSettingsLocked(settings)
+}
+
+// saveSystemSettingsLocked persists settings while the caller holds
+// systemSettingsSaveMu. The HTTP handler uses this form so its read-modify-
+// write transaction is serialized as one operation with concurrent requests.
+func (d *DB) saveSystemSettingsLocked(settings SystemSettings) error {
 	settings, err := normalizeSystemSettings(settings)
 	if err != nil {
 		return err
@@ -210,15 +217,15 @@ func (d *DB) saveSystemSettings(settings SystemSettings) error {
 	_, err = tx.Exec(`UPDATE system_settings SET ui_mode=?, ui_radius=?, traffic_billing_mode=?, traffic_reset_day=?, probe_timeout_ms=?, ping_cache_minutes=?, schedule_timezone_offset=?,
 		log_enabled=?, log_level=?, log_retention_days=?, log_write_delay_minutes=?, log_flush_threshold=?, log_batch_size=?,
 		log_retry_count=?, log_retry_backoff_ms=?, log_task_lease_ms=?, log_write_image=?, log_write_playback=?, log_write_metadata=?, log_write_video=?, log_write_subtitle=?, log_write_asset=?, log_write_websocket=?, log_write_api=?, log_write_auth=?,
-		log_write_node=?, log_write_category=?, log_write_status=?, log_write_client_ip=?, log_write_colo=?, log_write_ua=?, log_write_upstream_ua=?, log_write_backend_address=?, log_write_timeline=?, log_display_client_ip=?, log_display_colo=?,
-		log_display_ua=?, log_display_upstream_ua=?, log_display_backend_address=?, log_display_node=?, log_display_category=?, log_display_status=?, log_display_timeline=?, log_search_mode=?,
+		log_write_node=?, log_write_user=?, log_write_category=?, log_write_status=?, log_write_client_ip=?, log_write_colo=?, log_write_ua=?, log_write_upstream_ua=?, log_write_backend_address=?, log_write_timeline=?, log_display_client_ip=?, log_display_colo=?,
+		log_display_ua=?, log_display_upstream_ua=?, log_display_backend_address=?, log_display_node=?, log_display_user=?, log_display_category=?, log_display_status=?, log_display_timeline=?, log_search_mode=?,
 		client_access_enabled=?, client_access_allowed_countries=?, client_access_allow_unknown=?,
 		client_access_lookup_mode=?, client_access_relay_cidrs=?, client_access_revision=?, updated_at=CURRENT_TIMESTAMP WHERE id=1`,
 		settings.UIMode, settings.UIRadius, settings.TrafficBillingMode, settings.TrafficResetDay, settings.ProbeTimeoutMS, settings.PingCacheMinutes, settings.ScheduleTimezone,
 		sqliteBool(settings.LogEnabled), settings.LogLevel, settings.LogRetentionDays, settings.LogWriteDelayMinutes, settings.LogFlushThreshold, settings.LogBatchSize,
 		settings.LogRetryCount, settings.LogRetryBackoffMS, settings.LogTaskLeaseMS, sqliteBool(settings.LogWriteImage), sqliteBool(settings.LogWritePlayback), sqliteBool(settings.LogWriteMetadata), sqliteBool(settings.LogWriteVideo), sqliteBool(settings.LogWriteSubtitle), sqliteBool(settings.LogWriteAsset), sqliteBool(settings.LogWriteWebSocket), sqliteBool(settings.LogWriteAPI), sqliteBool(settings.LogWriteAuth),
-		sqliteBool(settings.LogWriteNode), sqliteBool(settings.LogWriteCategory), sqliteBool(settings.LogWriteStatus), sqliteBool(settings.LogWriteClientIP), sqliteBool(settings.LogWriteColo), sqliteBool(settings.LogWriteUA), sqliteBool(settings.LogWriteUpstreamUA), sqliteBool(settings.LogWriteBackendAddress), sqliteBool(settings.LogWriteTimeline), sqliteBool(settings.LogDisplayClientIP), sqliteBool(settings.LogDisplayColo),
-		sqliteBool(settings.LogDisplayUA), sqliteBool(settings.LogDisplayUpstreamUA), sqliteBool(settings.LogDisplayBackendAddress), sqliteBool(settings.LogDisplayNode), sqliteBool(settings.LogDisplayCategory), sqliteBool(settings.LogDisplayStatus), sqliteBool(settings.LogDisplayTimeline), settings.LogSearchMode,
+		sqliteBool(settings.LogWriteNode), sqliteBool(settings.LogWriteUser), sqliteBool(settings.LogWriteCategory), sqliteBool(settings.LogWriteStatus), sqliteBool(settings.LogWriteClientIP), sqliteBool(settings.LogWriteColo), sqliteBool(settings.LogWriteUA), sqliteBool(settings.LogWriteUpstreamUA), sqliteBool(settings.LogWriteBackendAddress), sqliteBool(settings.LogWriteTimeline), sqliteBool(settings.LogDisplayClientIP), sqliteBool(settings.LogDisplayColo),
+		sqliteBool(settings.LogDisplayUA), sqliteBool(settings.LogDisplayUpstreamUA), sqliteBool(settings.LogDisplayBackendAddress), sqliteBool(settings.LogDisplayNode), sqliteBool(settings.LogDisplayUser), sqliteBool(settings.LogDisplayCategory), sqliteBool(settings.LogDisplayStatus), sqliteBool(settings.LogDisplayTimeline), settings.LogSearchMode,
 		sqliteBool(settings.ClientAccessEnabled), settings.ClientAccessAllowedCountries, sqliteBool(settings.ClientAccessAllowUnknown),
 		settings.ClientAccessLookupMode, settings.ClientAccessRelayCIDRs, settings.ClientAccessRevision)
 	if err != nil {
@@ -237,15 +244,26 @@ func (a *App) handleSystemSettings(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		a.jsonOK(w, a.db.currentSystemSettings())
 	case http.MethodPost:
-		settings := a.db.currentSystemSettings()
-		if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&settings); err != nil {
+		// Read the bounded request body before acquiring systemSettingsSaveMu so
+		// a slow client cannot stall concurrent system-settings updates.
+		rawBody, err := readBoundedJSONRequestBody(w, r, 64<<10)
+		if err != nil {
 			a.jsonErr(w, http.StatusBadRequest, "invalid system settings")
 			return
 		}
-		if err := a.db.saveSystemSettings(settings); err != nil {
+		a.db.systemSettingsSaveMu.Lock()
+		settings := a.db.currentSystemSettings()
+		if err := decodeJSONBytesAllowUnknown(rawBody, &settings); err != nil {
+			a.db.systemSettingsSaveMu.Unlock()
+			a.jsonErr(w, http.StatusBadRequest, "invalid system settings")
+			return
+		}
+		if err := a.db.saveSystemSettingsLocked(settings); err != nil {
+			a.db.systemSettingsSaveMu.Unlock()
 			a.jsonErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		a.db.systemSettingsSaveMu.Unlock()
 		a.notifyClientAccessPolicyChanged()
 		a.jsonOK(w, a.db.currentSystemSettings())
 	default:

@@ -808,3 +808,24 @@ func TestLoginLimiterOverflowFailsSafeWhenTableIsAllLockouts(t *testing.T) {
 		t.Fatal("overflow lockout did not lapse")
 	}
 }
+
+func TestLoginLimiterPreservesEvictedFailuresAcrossRotatingKeys(t *testing.T) {
+	limiter := newLoginRateLimiterWithLimit(1)
+	now := time.Now()
+	for attempt := 0; attempt < maxLoginFailures-1; attempt++ {
+		limiter.recordFailure("client-a", now)
+	}
+	// The next distinct key evicts a sub-threshold entry. Its accumulated
+	// failures must contribute to the coarse bucket instead of disappearing.
+	limiter.recordFailure("client-b", now.Add(time.Second))
+	if !limiter.overflow.firstFailure.Equal(now.Add(time.Second)) || limiter.overflow.failures != maxLoginFailures-1 {
+		t.Fatalf("overflow after first eviction = %+v, want %d failures", limiter.overflow, maxLoginFailures-1)
+	}
+	limiter.recordFailure("client-c", now.Add(2*time.Second))
+	if limiter.overflow.failures != maxLoginFailures || !limiter.overflow.blockedUntil.After(now.Add(2*time.Second)) {
+		t.Fatalf("overflow did not lock after rotated failures: %+v", limiter.overflow)
+	}
+	if allowed, _ := limiter.allow("fresh-client", now.Add(2*time.Second)); allowed {
+		t.Fatal("rotating client keys bypassed the aggregate failure lockout")
+	}
+}

@@ -262,7 +262,6 @@ func (a *agentPreAuthAdmission) admit(key string, now time.Time) (func(), time.D
 		}
 		entry = &agentPreAuthEntry{tokens: agentPreAuthBurst, last: now, lastSeen: now}
 		a.entries[key] = entry
-		a.addInactive(key, entry)
 	} else if entry.active == 0 {
 		a.removeInactive(entry)
 	}
@@ -278,7 +277,9 @@ func (a *agentPreAuthAdmission) admit(key string, now time.Time) (func(), time.D
 	}
 	entry.lastSeen = now
 	if entry.tokens < 1 {
-		a.addInactive(key, entry)
+		if entry.active == 0 {
+			a.addInactive(key, entry)
+		}
 		wait := time.Duration((1 - entry.tokens) / agentPreAuthRatePerSecond * float64(time.Second))
 		if wait < time.Millisecond {
 			wait = time.Millisecond
@@ -414,7 +415,7 @@ func (a *App) agentPreAuthAdmission() *agentPreAuthAdmission {
 // budget. The slot is released before endpoint work begins.
 func (a *App) withAgentPreAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		release, retryAfter, admitted := a.agentPreAuthAdmission().admit(requestClientKey(r, a.trustedProxies), time.Now())
+		release, retryAfter, admitted := a.agentPreAuthAdmission().admit(requestClientKey(r, a.trustedProxies, a.panelExternalProxyEnabled), time.Now())
 		if !admitted {
 			seconds := int(math.Ceil(retryAfter.Seconds()))
 			if seconds < 1 {

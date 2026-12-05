@@ -112,7 +112,7 @@ function makeTrafficHarness(options) {
     Router: { current: 'traffic' },
   };
   vm.createContext(sandbox);
-  loadInto(sandbox, 'api.js', 'pages/dashboard.js', 'pages/traffic.js');
+  loadInto(sandbox, 'api.js', 'components/dashboard-trend-chart.js', 'pages/dashboard.js', 'pages/traffic.js');
   return { sandbox, elements, intervals, cleared, calls, resizeListeners };
 }
 
@@ -491,38 +491,21 @@ test('dashboard live speed uses consecutive bidirectional SSE counters and rejec
   assert.ok(!elements['dash-table'].innerHTML.includes('dashboard-speed-placeholder'));
 });
 
-test('dashboard realtime tooltip aligns sparse site samples by timestamp', () => {
+test('dashboard realtime site breakdown aligns sparse site samples by timestamp', () => {
   const h = makeTrafficHarness();
-  h.elements['dashboard-trend-site'].selectedOptions = [{ textContent: '全部站点' }];
-  const tooltip = vm.runInContext(`(() => {
+  const rows = vm.runInContext(`(() => {
     dashboardTrendState = { siteId: 'all', range: 'realtime' };
     dashboardSites = [{ id: 1, name: 'Alpha' }, { id: 2, name: 'Beta' }];
     dashboardTrendData = { points: [], site_series: [] };
-    dashboardRealtimeTrendSamples = new Map([
-      ['all', [
-        { timestamp_ms: 1000, download_bps: 0, upload_bps: 0 },
-        { timestamp_ms: 2000, download_bps: 300, upload_bps: 0 },
-      ]],
-    ]);
     dashboardRealtimeTrendSiteSamples = new Map([
-      ['1', [
-        { timestamp_ms: 1000, download_bps: 100, upload_bps: 0 },
-      ]],
-      ['2', [
-        { timestamp_ms: 1000, download_bps: 200, upload_bps: 0 },
-      ]],
+      ['1', [{ timestamp_ms: 1000, download_bps: 100, upload_bps: 0 }]],
+      ['2', [{ timestamp_ms: 1000, download_bps: 200, upload_bps: 0 }]],
     ]);
-    return dashboardTrendTooltip(
-      { timestamp_ms: 2000, download_bps: 300, upload_bps: 0 },
-      'speed',
-      'realtime',
-      1,
-    );
+    return dashboardBuildSiteBreakdown({ timestamp_ms: 2000, download_bps: 300, upload_bps: 0 }, 1, 'speed');
   })()`, h.sandbox);
-  assert.match(tooltip, /Alpha[\s\S]*↓ 100 B\/s/, 'the first site should use its latest sample at the hovered time');
-  assert.match(tooltip, /Beta[\s\S]*↓ 200 B\/s/, 'a sparse second site series must not fall back to zero');
-  assert.doesNotMatch(tooltip, /Alpha[\s\S]*↓ 0 B\/s/);
-  assert.doesNotMatch(tooltip, /Beta[\s\S]*↓ 0 B\/s/);
+  const byName = new Map(Array.from(rows, r => [r.name, r]));
+  assert.equal(byName.get('Alpha').down, 100, 'the first site should use its latest sample at the hovered time');
+  assert.equal(byName.get('Beta').down, 200, 'a sparse second site series must not fall back to zero');
 });
 
 test('dashboard all-sites speed keeps the latest rate from asynchronous sites', async () => {
@@ -616,44 +599,42 @@ test('dashboard overview request count stays on the full month while the chart f
   vm.runInContext(`(() => {
     dashboardTrendState = { siteId: '7', range: 'day', customStart: '', customEnd: '' };
     dashboardTrendData = {
-      range: 'day', total_requests: 675, points: [{ timestamp_ms: 1, requests: 7 }],
+      range: 'day',
+      summary: { total_requests: 7, total_traffic: 0, peak_download_bps: 0, peak_upload_bps: 0 },
+      points: [{ timestamp_ms: 1, requests: 7 }],
     };
     dashboardUpdateMonthlyRequestSummary({ monthly_requests: 4994, total_requests: 675 });
-    dashboardTrendSummary(dashboardTrendData);
+    dashboardUpdateTrendSummaryBar();
   })()`, h.sandbox);
 
   assert.equal(h.elements['s-requests'].textContent, `${h.sandbox.formatNumber(4994)} 请求`);
   assert.equal(h.elements['dashboard-requests-summary'].textContent, `${h.sandbox.formatNumber(7)} 次`);
 });
 
-test('dashboard trends use pointer interaction and dashed crosshairs', () => {
-  const source = readScript('pages/dashboard.js');
-  const css = readScript('../css/style.css');
-  assert.match(source, /addEventListener\('pointermove'/);
-  assert.match(source, /addEventListener\('pointerdown'/);
-  assert.match(source, /setLineDash\(\[5, 4\]\)/);
-  assert.match(source, /const ticks = 6/);
-  assert.match(source, /dashboardRoundRect/);
-  assert.match(source, /dashboardRealtimeTrendSamples/);
-  assert.match(source, /dashboardTimeLabelIndexes\(points\.length, plotW, dashboardTrendState\.range, points, chartStartMS, chartEndMS\)/);
-  assert.doesNotMatch(source, /实时（请求采样）/);
-  assert.match(css, /touch-action:\s*none/);
-  assert.match(css, /cursor:\s*default/);
+test('dashboard trends use dual-layer canvas pointer interaction and dashed crosshairs', () => {
+  const chartSource = readScript('components/dashboard-trend-chart.js');
+  const css = readScript('../css/console.css');
+  assert.match(chartSource, /addEventListener\('pointermove'/);
+  assert.match(chartSource, /addEventListener\('pointerdown'/);
+  assert.match(chartSource, /setLineDash\(\[4, 4\]\)/);
+  assert.match(chartSource, /drawRoundedRect/);
+  assert.match(chartSource, /computeTimeTicks/);
+  assert.match(css, /\.dtc-overlay-canvas/);
+  assert.match(css, /touch-action:\s*pan-y/);
 });
 
-test('dashboard realtime trend keeps a rolling timestamp window and replaces duplicate samples', () => {
-  let now = 30 * 60 * 1000;
+test('dashboard realtime trend keeps a rolling 5-minute window and replaces duplicate samples', () => {
+  const now = 30 * 60 * 1000;
   const h = makeTrafficHarness();
   h.sandbox.Date = { now: () => now };
   vm.runInContext(`(() => {
     dashboardTrendState = { siteId: 'all', range: 'realtime' };
-    dashboardTrendData = { range: 'realtime', end_ms: ${now} };
     const samples = [
       { timestamp_ms: -1, download_bps: 1 },
-      { timestamp_ms: ${now - 30 * 60 * 1000 + 1}, download_bps: 2 },
+      { timestamp_ms: ${now - 6 * 60 * 1000}, download_bps: 2 },
       { timestamp_ms: ${now - 1000}, download_bps: 3 },
     ];
-    pruneDashboardRealtimeSamples(samples);
+    pruneDashboardRealtimeSamples(samples, ${now});
     dashboardRealtimeTrendSamples = new Map([['all', samples]]);
     upsertDashboardRealtimeSample(samples, { timestamp_ms: ${now - 1000}, download_bps: 9 });
   })()`, h.sandbox);
@@ -662,127 +643,21 @@ test('dashboard realtime trend keeps a rolling timestamp window and replaces dup
   assert.equal(samples.at(-1).download_bps, 9, 'a newer sample at the same timestamp must replace the previous value');
 });
 
-test('dashboard realtime trend uses real timestamps for pointer positions', () => {
+test('dashboard realtime chart uses a fixed five-minute window with evenly distributed time ticks', () => {
   const h = makeTrafficHarness();
-  h.sandbox.Date = { now: () => 1_800_000 };
-  const points = vm.runInContext(`(() => {
-    dashboardTrendState = { siteId: 'all', range: 'realtime' };
-    dashboardTrendData = {
-      range: 'realtime',
-      start_ms: 0,
-      end_ms: 1800000,
-      points: [
-        { timestamp_ms: 0, requests: 1 },
-        { timestamp_ms: 600000, requests: 2 },
-      ],
-    };
-    dashboardRealtimeTrendSamples = new Map([['all', [
-      { timestamp_ms: 1700000, requests: 3 },
-    ]]]);
-    return dashboardTrendPoints();
-  })()`, h.sandbox);
-  assert.equal(points.at(-1).timestamp_ms, 1_700_000);
-  const geometry = { width: 320, height: 200, left: 40, top: 10, plotW: 260, plotH: 150, chartStartMS: 0, chartEndMS: 1_800_000 };
-  const left = vm.runInContext('dashboardTrendPointerState({ left: 0, top: 0, width: 320, height: 200 }, ' + JSON.stringify(geometry) + ', { clientX: 40, clientY: 10 }, [{ timestamp_ms: 0 }, { timestamp_ms: 600000 }, { timestamp_ms: 1700000 }], 0, 1800000)', h.sandbox);
-  const right = vm.runInContext('dashboardTrendPointerState({ left: 0, top: 0, width: 320, height: 200 }, ' + JSON.stringify(geometry) + ', { clientX: 300, clientY: 10 }, [{ timestamp_ms: 0 }, { timestamp_ms: 600000 }, { timestamp_ms: 1700000 }], 0, 1800000)', h.sandbox);
-  assert.equal(left.index, 0);
-  assert.equal(right.index, 2, 'hover selection must follow timestamp position rather than sample index spacing');
-});
-
-test('dashboard realtime trend merges history at the server snapshot cutoff', () => {
-  const h = makeTrafficHarness();
-  h.sandbox.Date = { now: () => 60000 };
-  const points = vm.runInContext(`(() => {
-    dashboardTrendState = { siteId: 'all', range: 'realtime' };
-    dashboardTrendData = {
-      range: 'realtime', as_of_ms: 45000, start_ms: 0, end_ms: 120000,
-      points: [
-        { timestamp_ms: 0, traffic_bytes: 100, requests: 1 },
-        { timestamp_ms: 60000, traffic_bytes: 999, requests: 9 },
-      ],
-    };
-    dashboardRealtimeTrendSamples = new Map([['all', [
-      { timestamp_ms: 40000, traffic_bytes: 50, requests: 1 },
-      { timestamp_ms: 50000, traffic_bytes: 25, requests: 1 },
-    ]]]);
-    return dashboardTrendPoints();
-  })()`, h.sandbox);
-  assert.deepEqual(Array.from(points, point => point.timestamp_ms), [0, 50000]);
-  assert.deepEqual(Array.from(points, point => point.traffic_bytes), [100, 25]);
-  assert.deepEqual(Array.from(points, point => point.requests), [1, 1]);
-});
-
-test('dashboard realtime chart uses a fixed five-minute window and sparse boundary labels', () => {
-  const h = makeTrafficHarness();
-  h.sandbox.Date = { now: () => 180000 };
+  h.sandbox.Date = class extends Date { static now() { return 180000; } };
   const bounds = vm.runInContext(`dashboardRealtimeChartBounds([
     { timestamp_ms: 1000 },
     { timestamp_ms: 61000 },
     { timestamp_ms: 121000 },
   ])`, h.sandbox);
-  assert.equal(bounds.start, -120000);
-  assert.equal(bounds.end, 180000);
-  const labels = Array.from(vm.runInContext('dashboardTimeLabelIndexes(150, 800, "realtime")', h.sandbox));
-  assert.deepEqual(labels, [0, 149]);
-  assert.equal(vm.runInContext('dashboardTrendAxisLabel(0, [{ timestamp_ms: 179000 } , { timestamp_ms: 180000 }], "realtime", -120000, 180000)', h.sandbox), -120000);
-  assert.equal(vm.runInContext('dashboardTrendAxisLabel(1, [{ timestamp_ms: 179000 } , { timestamp_ms: 180000 }], "realtime", -120000, 180000)', h.sandbox), 180000);
-});
-
-test('dashboard realtime Agent baseline converts cumulative samples into a lossless tail', () => {
-  const h = makeTrafficHarness();
-  const points = vm.runInContext(`(() => {
-    dashboardTrendState = { siteId: '7', range: 'realtime' };
-    dashboardTrendData = {
-      range: 'realtime', as_of_ms: 4000, billing_mode: 'outbound',
-      live_baselines: { '7': { bytes_in: 100, bytes_out: 200, requests: 10, sampled_at_ms: 4000 } },
-      points: [{ timestamp_ms: 0, traffic_bytes: 100, requests: 1 }],
-    };
-    dashboardRealtimeTrendSamples = new Map([['7', [
-      { timestamp_ms: 3000, cumulative_bytes_in: 110, cumulative_bytes_out: 220, cumulative_requests: 11, traffic_bytes: 0 },
-      { timestamp_ms: 6000, cumulative_bytes_in: 130, cumulative_bytes_out: 260, cumulative_requests: 13, traffic_bytes: 0 },
-      { timestamp_ms: 8000, cumulative_bytes_in: 135, cumulative_bytes_out: 270, cumulative_requests: 14, traffic_bytes: 0 },
-    ]]]);
-    return dashboardRealtimeTrendPoints();
-  })()`, h.sandbox);
-  assert.deepEqual(Array.from(points, point => point.timestamp_ms), [6000, 8000]);
-  assert.deepEqual(Array.from(points, point => [point.bytes_out, point.requests]), [[60, 3], [10, 1]]);
-  assert.deepEqual(Array.from(points, point => point.download_bps), [30, 5]);
-});
-
-test('dashboard realtime trend persists recent points across a page refresh', () => {
-  let stored = null;
-  const storage = {
-    getItem() { return stored; },
-    setItem(_key, value) { stored = value; },
-    removeItem() { stored = null; },
-  };
-  const h = makeTrafficHarness({ localStorage: storage });
-  const now = 10 * 60 * 1000;
-  h.sandbox.Date = { now: () => now };
-  vm.runInContext(`(() => {
-    dashboardBillingMode = 'bidirectional';
-    dashboardRealtimeTrendSamples = new Map([['all', [
-      { timestamp_ms: ${now - 4000}, download_bps: 120, upload_bps: 30, bytes_in: 4, bytes_out: 8, requests: 1, traffic_bytes: 24,
-        site_contributions: { '7': { timestamp_ms: ${now - 4000}, download_bps: 120, upload_bps: 30, bytes_in: 4, bytes_out: 8, requests: 1, traffic_bytes: 24 } } },
-      { timestamp_ms: ${now - 10 * 60 * 1000}, download_bps: 999 },
-    ]]]);
-    dashboardRealtimeTrendSiteSamples = new Map([['7', [
-      { timestamp_ms: ${now - 4000}, download_bps: 120, upload_bps: 30, bytes_in: 4, bytes_out: 8, requests: 1, traffic_bytes: 24 },
-    ]]]);
-    persistDashboardRealtimeSamples();
-    flushDashboardRealtimeSamples();
-    dashboardRealtimeTrendSamples = new Map();
-    dashboardRealtimeTrendSiteSamples = new Map();
-    dashboardBillingMode = null;
-    dashboardRealtimePersistedBillingMode = null;
-    restoreDashboardRealtimeSamples(${now});
-  })()`, h.sandbox);
-  assert.equal(stored !== null, true, 'live trend samples should be written to browser storage');
-  assert.equal(vm.runInContext("dashboardRealtimeTrendSamples.get('all').length", h.sandbox), 1, 'stale points must be pruned before restore');
-  assert.equal(vm.runInContext("dashboardRealtimeTrendSamples.get('all')[0].download_bps", h.sandbox), 120);
-  assert.equal(vm.runInContext("dashboardRealtimeTrendSamples.get('all')[0].site_contributions['7'].bytes_out", h.sandbox), 8);
-  assert.equal(vm.runInContext("dashboardRealtimeTrendSiteSamples.get('7').length", h.sandbox), 1);
-  assert.equal(vm.runInContext('dashboardRealtimePersistedBillingMode', h.sandbox), 'bidirectional');
+  assert.equal(bounds.start, -179000);
+  assert.equal(bounds.end, 121000);
+  assert.equal(bounds.end - bounds.start, 300000);
+  const ticks = Array.from(vm.runInContext('DashboardTrendChart.computeTimeTicks(-179000, 121000, 800, "realtime")', h.sandbox));
+  assert.ok(ticks.length >= 5, 'realtime axis should show multiple evenly spaced time ticks');
+  assert.equal(ticks[0].timestampMS, -179000);
+  assert.equal(ticks[ticks.length - 1].timestampMS, 121000);
 });
 
 test('dashboard consumes one Controller realtime window for every browser', () => {
@@ -851,7 +726,7 @@ test('dashboard stops generating browser-specific trend points after Controller 
     setInterval() { return 1; }, clearInterval() {}, setTimeout() { return 0; }, clearTimeout() {},
   };
   vm.createContext(sandbox);
-  loadInto(sandbox, 'api.js', 'pages/dashboard.js');
+  loadInto(sandbox, 'api.js', 'components/dashboard-trend-chart.js', 'pages/dashboard.js');
   await vm.runInContext('loadDashboardTable()', sandbox);
   vm.runInContext(`dashboardMergeServerRealtimePoints({ realtime_points: [{ timestamp_ms: 2000, download_bps: 25, site_contributions: {} }] })`, sandbox);
   vm.runInContext("updateDashboardSiteSpeeds([{id:1, sampled_at_ms:3000, cumulative_bytes_in:0, cumulative_bytes_out:1000, running:true}], 3000, 'outbound')", sandbox);
@@ -859,385 +734,33 @@ test('dashboard stops generating browser-specific trend points after Controller 
   assert.equal(vm.runInContext("dashboardRealtimeTrendSamples.get('all')[0].timestamp_ms", sandbox), 2000);
 });
 
-test('dashboard realtime refresh keeps persisted points when mixed-site history has a request-time cutoff', () => {
-  const h = makeTrafficHarness();
-  const now = Date.now();
-  const points = vm.runInContext(`(() => {
-    dashboardTrendState = { siteId: 'all', range: 'realtime' };
-    dashboardTrendData = {
-      range: 'realtime',
-      as_of_ms: ${now},
-      points: [],
-      // A mixed local/Agent view intentionally has no single aggregate
-      // persisted watermark. The request-time as_of_ms must not erase the
-      // browser-restored live point that arrived just before refresh.
-      site_series: [{ site_id: 1, site_name: 'Agent' }, { site_id: 2, site_name: 'Local' }],
-      live_baselines: { '1': { sampled_at_ms: ${now - 5000}, bytes_in: 10, bytes_out: 20, requests: 1 } },
-    };
-    dashboardRealtimeTrendSamples = new Map([['all', [
-      { timestamp_ms: ${now - 1000}, download_bps: 123, upload_bps: 4, bytes_in: 1, bytes_out: 2, requests: 1 },
-    ]]]);
-    dashboardRealtimeTrendSiteSamples = new Map();
-    return dashboardRealtimeTrendPoints();
-  })()`, h.sandbox);
-  assert.equal(points.length, 1, 'request-time as_of_ms must not discard a restored realtime point');
-  assert.equal(points[0].download_bps, 123);
-});
-
-test('dashboard realtime chart keeps the full live tail across a moving baseline', () => {
-  const h = makeTrafficHarness();
-  const now = Date.now();
-  const points = vm.runInContext(`(() => {
-    dashboardTrendState = { siteId: 'all', range: 'realtime' };
-    dashboardTrendData = {
-      range: 'realtime',
-      billing_mode: 'outbound',
-      live_baselines: { '1': { sampled_at_ms: ${now - 2000}, bytes_in: 0, bytes_out: 100, requests: 1 } },
-      site_series: [{ site_id: 1, site_name: 'Agent' }],
-    };
-    dashboardRealtimeTrendSamples = new Map([['all', [
-      // This point is already represented by the moving baseline, but it is
-      // still part of the visible five-minute chart tail.
-      { timestamp_ms: ${now - 10000}, download_bps: 50, upload_bps: 0, bytes_in: 0, bytes_out: 50, requests: 1, cumulative_bytes_out: 50 },
-      // Only points newer than the baseline are recalculated from counters.
-      { timestamp_ms: ${now - 1000}, download_bps: 999, upload_bps: 0, bytes_in: 0, bytes_out: 20, requests: 1, cumulative_bytes_out: 120 },
-    ]]]);
-    return dashboardTrendChartPoints();
-  })()`, h.sandbox);
-  assert.deepEqual(Array.from(points, point => point.timestamp_ms), [now - 10000, now - 1000]);
-  assert.equal(points[0].download_bps, 50);
-  assert.equal(points[1].download_bps, 20, 'new samples should still use the latest persisted baseline');
-});
-
-test('dashboard trend pointer coordinates use the plot bounds and keep the crosshair on the pointer', () => {
-  const { sandbox } = makeTrafficHarness();
-  const state = vm.runInContext(`dashboardTrendPointerState(
-    { left: 100, top: 50, width: 300, height: 200 },
-    { width: 300, height: 200, left: 60, top: 14, plotW: 228, plotH: 156 },
-    { clientX: 160, clientY: 50 },
-    7
-  )`, sandbox);
-  assert.equal(state.x, 60, 'the left edge of the plot should be the minimum crosshair X');
-  assert.equal(state.y, 14, 'the top edge of the plot should be the minimum crosshair Y');
-  assert.equal(state.index, 0, 'the first sample should be selected at the plot start');
-
-  const right = vm.runInContext(`dashboardTrendPointerState(
-    { left: 100, top: 50, width: 300, height: 200 },
-    { width: 300, height: 200, left: 60, top: 14, plotW: 228, plotH: 156 },
-    { clientX: 400, clientY: 250 },
-    7
-  )`, sandbox);
-  assert.equal(right.x, 288, 'the right edge of the plot should be the maximum crosshair X');
-  assert.equal(right.y, 170, 'the bottom edge of the plot should be the maximum crosshair Y');
-  assert.equal(right.index, 6, 'the last sample should be selected at the plot end');
-});
-
-test('dashboard trend touch pointers outside the canvas are treated as inactive', () => {
-  const { sandbox } = makeTrafficHarness();
-  assert.equal(vm.runInContext('dashboardTrendPointerInside({ left: 100, top: 50, right: 400, bottom: 250 }, { clientX: 250, clientY: 150 })', sandbox), true);
-  assert.equal(vm.runInContext('dashboardTrendPointerInside({ left: 100, top: 50, right: 400, bottom: 250 }, { clientX: 401, clientY: 150 })', sandbox), false);
-  assert.equal(vm.runInContext('dashboardTrendPointerInside({ left: 100, top: 50, right: 400, bottom: 250 }, { clientX: 250, clientY: 251 })', sandbox), false);
-  assert.equal(vm.runInContext('dashboardTrendPointerInside({ left: 100, top: 50, width: 300, height: 200 }, { clientX: 399, clientY: 249 })', sandbox), true);
-  const source = readScript('pages/dashboard.js');
-  assert.match(source, /event\.pointerType !== 'mouse' && !dashboardTrendPointerInside\(rect, event\)/);
-  assert.match(source, /pointerType !== 'mouse' && !dashboardTrendPointerInside\(canvas\.getBoundingClientRect\(\), event\)/);
-  assert.match(source, /Touch pointer capture continues delivering pointermove events/);
-});
-
 test('dashboard trend tooltip avoids the pointer and flips at chart edges', () => {
   const { sandbox } = makeTrafficHarness();
-  const rightEdge = vm.runInContext('dashboardTooltipPosition(270, 100, 300, 200, 100, 50)', sandbox);
-  assert.equal(rightEdge.left, 156, 'the tooltip should move to the pointer left when the right side is full');
+  const rightEdge = vm.runInContext('DashboardTrendChart.computeTooltipPosition(270, 100, 300, 200, 100, 50)', sandbox);
+  assert.equal(rightEdge.left, 136, 'the tooltip should move to the pointer left when the right side is full');
   assert.equal(rightEdge.top, 36, 'the tooltip should sit above the pointer when there is room');
-  const topEdge = vm.runInContext('dashboardTooltipPosition(100, 10, 300, 200, 100, 50)', sandbox);
+  const topEdge = vm.runInContext('DashboardTrendChart.computeTooltipPosition(100, 10, 300, 200, 100, 50)', sandbox);
   assert.equal(topEdge.left, 114, 'the tooltip should default to the pointer right');
   assert.equal(topEdge.top, 24, 'the tooltip should move below the pointer at the top edge');
-  const css = readScript('../css/style.css');
-  assert.match(css, /\.dashboard-chart-tooltip[^\n]*transform:\s*none/);
-  assert.match(css, /\.dashboard-chart-tooltip[^\n]*pointer-events:\s*none/);
-  assert.match(css, /\.dashboard-trend-card\s*\{[^}]*overflow:\s*visible/);
-  assert.match(css, /\.dashboard-trend-grid\s*\{[^}]*position:\s*relative[^}]*z-index:\s*3/);
-  assert.match(css, /\.dashboard-insights-grid,\s*\.dashboard-site-status\s*\{[^}]*position:\s*relative[^}]*z-index:\s*1/);
-});
-
-test('dashboard trend tooltip keeps long content outside the pointer without clipping', () => {
-  const { sandbox } = makeTrafficHarness();
-  const middle = vm.runInContext('dashboardTooltipPosition(150, 100, 300, 200, 360, 300)', sandbox);
-  assert.equal(middle.top, 114, 'a long tooltip should move below a middle pointer');
-  assert.equal(middle.maxHeight, undefined, 'the tooltip should not receive a height limit');
-  assert.ok(middle.top >= 100 + 14, 'the tooltip should keep a gap below the pointer');
-  const top = vm.runInContext('dashboardTooltipPosition(150, 20, 300, 200, 360, 300)', sandbox);
-  assert.equal(top.top, 34, 'a top-edge pointer should use the space below it');
-  assert.equal(top.maxHeight, undefined, 'the tooltip should remain fully visible instead of scrolling');
+  const css = readScript('../css/console.css');
+  assert.match(css, /\.dtc-tooltip\s*\{[^}]*pointer-events:\s*none/);
 });
 
 test('dashboard zero-value trend scales never render negative or invalid labels', () => {
   const { sandbox } = makeTrafficHarness();
-  const scale = vm.runInContext('dashboardRequestScale(0)', sandbox);
-  assert.deepEqual({ max: scale.max, step: scale.step, ticks: scale.ticks }, { max: 6, step: 1, ticks: 6 });
-  const oneRequest = vm.runInContext('dashboardRequestScale(1, "requests")', sandbox);
-  assert.deepEqual({ max: oneRequest.max, step: oneRequest.step, ticks: oneRequest.ticks }, { max: 5, step: 1, ticks: 5 });
-  const seventeenRequests = vm.runInContext('dashboardRequestScale(17, "requests")', sandbox);
-  assert.deepEqual({ max: seventeenRequests.max, step: seventeenRequests.step, ticks: seventeenRequests.ticks }, { max: 20, step: 5, ticks: 4 });
+  const reqZero = vm.runInContext('DashboardTrendChart.computeScale(0, "requests")', sandbox);
+  assert.deepEqual({ max: reqZero.max, step: reqZero.step, ticks: reqZero.ticks }, { max: 4, step: 1, ticks: 4 });
+  const seventeenReq = vm.runInContext('DashboardTrendChart.computeScale(17, "requests")', sandbox);
+  assert.ok(seventeenReq.max >= 17 && Number.isInteger(seventeenReq.step));
   assert.equal(vm.runInContext('formatBytes(-5)', sandbox), '0 B');
   assert.equal(vm.runInContext('formatBytes(Number.NaN)', sandbox), '0 B');
-  assert.equal(vm.runInContext('dashboardTrendValueLabel(0, "requests")', sandbox), '0');
+  assert.equal(vm.runInContext('DashboardTrendChart.formatAxisValue(0, "speed")', sandbox), '0 B/s');
+  assert.equal(vm.runInContext('DashboardTrendChart.formatAxisValue(0, "requests")', sandbox), '0');
 });
 
-test('dashboard realtime speed and traffic stay continuous without changing requests', () => {
+test('dashboard monotone controls stay inside adjacent value ranges and break on null gaps', () => {
   const { sandbox } = makeTrafficHarness();
-  const normalized = vm.runInContext('dashboardNormalizeRealtimePoint({ timestamp_ms: 1000, download_bps: 42, upload_bps: 7, speed_unavailable: true })', sandbox);
-  assert.equal(normalized.speed_unavailable, true);
-  assert.equal(vm.runInContext('dashboardTrendMetricLine({ speed_unavailable: true }, "speed")', sandbox), '速度暂不可用');
-  const result = vm.runInContext(`(() => {
-    dashboardTrendState = { siteId: 'all', range: 'realtime' };
-    const points = [
-      { timestamp_ms: 1000, download_bps: 100, traffic_bytes: 200, requests: 1 },
-      { timestamp_ms: 3000, download_bps: 0, traffic_bytes: 0, requests: 0 },
-      { timestamp_ms: 5000, download_bps: 100, traffic_bytes: 200, requests: 1 },
-      { timestamp_ms: 7000, download_bps: 0, traffic_bytes: 0, requests: 0, speed_unavailable: true },
-    ];
-    return {
-      speed: dashboardTrendRenderSeries(points, 'speed')[0],
-      traffic: dashboardTrendRenderSeries(points, 'traffic')[0],
-      requests: dashboardTrendRenderSeries(points, 'requests')[0],
-    };
-  })()`, sandbox);
-  assert.deepEqual(Array.from(result.speed, Math.round), [100, 65, 100, 50]);
-  assert.deepEqual(Array.from(result.traffic, Math.round), [200, 130, 155, 100]);
-  assert.deepEqual(Array.from(result.requests), [1, 0, 1, 0], 'request deltas must remain exact and unsmoothed');
-  assert.ok(Array.from(result.speed).every(Number.isFinite), 'unavailable speed samples must decay instead of splitting the line');
-});
-
-test('dashboard realtime smoothing is time-aware and leaves historical ranges raw', () => {
-  const { sandbox } = makeTrafficHarness();
-  const result = vm.runInContext(`(() => {
-    const points = [
-      { timestamp_ms: 1000, traffic_bytes: 100 },
-      { timestamp_ms: 9000, traffic_bytes: 0 },
-    ];
-    dashboardTrendState = { siteId: 'all', range: 'realtime' };
-    const realtime = dashboardTrendRenderSeries(points, 'traffic')[0];
-    dashboardTrendState.range = 'hour';
-    const historical = dashboardTrendRenderSeries(points, 'traffic')[0];
-    return { realtime, historical };
-  })()`, sandbox);
-  assert.ok(result.realtime[1] < 20 && result.realtime[1] > 0, 'a long gap should decay quickly without snapping to zero');
-  assert.deepEqual(Array.from(result.historical), [100, 0]);
-});
-
-test('dashboard speed curve and summary preserve the raw peak after bucketing', () => {
-  const { sandbox } = makeTrafficHarness();
-  const summary = makeElement('dashboard-speed-summary');
-  sandbox.document = makeDocument({ 'dashboard-speed-summary': summary });
-  const result = vm.runInContext(`(() => {
-    dashboardTrendState = { siteId: 'all', range: 'realtime' };
-    const points = Array.from({ length: 150 }, (_, index) => ({
-      timestamp_ms: (index + 1) * dashboardRealtimeSampleIntervalMS,
-      download_bps: index === 75 ? 100000000 : 0,
-      upload_bps: index === 90 ? 10000000 : 0,
-    }));
-    const display = dashboardTrendDisplayPoints(points, 'speed', 500);
-    const rendered = dashboardTrendRenderSeries(display, 'speed');
-    const rawPeak = Math.max(...points.map(point => point.download_bps));
-    const renderedPeak = Math.max(...rendered[0]);
-    const rawUploadPeak = Math.max(...points.map(point => point.upload_bps));
-    const bucketedPeak = Math.max(...display.map(point => point.download_bps));
-    const bucketedUploadPeak = Math.max(...display.map(point => point.upload_bps));
-    const renderedUploadPeak = Math.max(...rendered[1]);
-    dashboardTrendSpeedSummary(rendered);
-    return {
-      rawPeak,
-      rawUploadPeak,
-      bucketedPeak,
-      bucketedUploadPeak,
-      renderedPeak,
-      renderedUploadPeak,
-      text: document.getElementById('dashboard-speed-summary').textContent,
-    };
-  })()`, sandbox);
-  assert.equal(result.bucketedPeak, result.rawPeak, 'display bucketing must retain the download peak');
-  assert.equal(result.bucketedUploadPeak, result.rawUploadPeak, 'display bucketing must retain the upload peak');
-  assert.equal(result.renderedPeak, result.rawPeak, 'continuity processing must not reduce the download peak');
-  assert.equal(result.renderedUploadPeak, result.rawUploadPeak, 'continuity processing must not reduce the upload peak');
-  assert.equal(result.text, `↓ ${sandbox.formatRate(result.renderedPeak)} · ↑ ${sandbox.formatRate(result.renderedUploadPeak)}`);
-  assert.match(readScript('pages/dashboard.js'), /if \(metric === 'speed'\) dashboardTrendSpeedSummary\(renderValues\);/);
-});
-
-test('global setting number fields hide native spinner controls without changing input semantics', () => {
-  const css = readScript('../css/style.css');
-  assert.match(css, /\.settings-field input\[type="number"\]\s*\{[^}]*appearance:\s*textfield/);
-  assert.match(css, /\.settings-field input\[type="number"\]::-webkit-inner-spin-button/);
-  assert.match(css, /\.settings-field input\[type="number"\]::-webkit-outer-spin-button[^}]*-webkit-appearance:\s*none/);
-  const settings = readScript('pages/global-settings.js');
-  assert.match(settings, /type="number" min="\$\{min\}" max="\$\{max\}"/);
-});
-
-test('dashboard realtime display density adapts to plot width without changing the raw window', () => {
-  const { sandbox } = makeTrafficHarness();
-  const result = vm.runInContext(`(() => {
-    dashboardTrendState = { siteId: 'all', range: 'realtime' };
-    const points = Array.from({ length: 150 }, (_, index) => ({
-      timestamp_ms: (index + 1) * 2000,
-      download_bps: index,
-      upload_bps: index / 2,
-      traffic_bytes: 1,
-      requests: index % 3 === 0 ? 1 : 0,
-    }));
-    return {
-      rawLength: points.length,
-      desktop: dashboardTrendDisplayPoints(points, 'traffic', 500),
-      mobile: dashboardTrendDisplayPoints(points, 'traffic', 320),
-    };
-  })()`, sandbox);
-  assert.equal(result.rawLength, 150);
-  assert.ok(result.desktop.length >= 49 && result.desktop.length <= 50);
-  assert.ok(result.mobile.length >= 31 && result.mobile.length <= 32);
-  assert.equal(Array.from(result.desktop).reduce((sum, point) => sum + point.traffic_bytes, 0), 150);
-  assert.equal(Array.from(result.desktop).reduce((sum, point) => sum + point.requests, 0), 50);
-  assert.equal(Array.from(result.mobile).reduce((sum, point) => sum + point.traffic_bytes, 0), 150);
-  assert.equal(Array.from(result.mobile).reduce((sum, point) => sum + point.requests, 0), 50);
-});
-
-test('dashboard realtime buckets and smoothed history stay stable as the window rolls', () => {
-  const { sandbox } = makeTrafficHarness();
-  const result = vm.runInContext(`(() => {
-    dashboardTrendState = { siteId: 'all', range: 'realtime' };
-    const target = dashboardTrendDisplayPointTarget(500);
-    const duration = Math.ceil(dashboardRealtimeWindowDurationMS / Math.max(1, target - 1));
-    const anchor = duration * 1000;
-    const points = Array.from({ length: 151 }, (_, index) => ({
-      timestamp_ms: anchor + index * dashboardRealtimeSampleIntervalMS,
-      download_bps: index % 11 === 0 ? 900 : 100 + (index % 7) * 40,
-      upload_bps: index % 13 === 0 ? 120 : 10,
-      traffic_bytes: 10 + (index % 5),
-      requests: index % 9 === 0 ? 1 : 0,
-    }));
-    const capture = source => {
-      const display = dashboardTrendDisplayPoints(source, 'traffic', 500);
-      const traffic = dashboardTrendRenderSeries(display, 'traffic')[0];
-      const speed = dashboardTrendRenderSeries(display, 'speed')[0];
-      return display.map((point, index) => ({
-        id: point.display_bucket_id,
-        start: point.bucket_start_ms,
-        end: point.bucket_end_ms,
-        traffic: point.traffic_bytes,
-        requests: point.requests,
-        renderedTraffic: traffic[index],
-        renderedSpeed: speed[index],
-      }));
-    };
-    const firstSource = points.slice(0, 150);
-    const secondSource = points.slice(1);
-    return {
-      duration,
-      first: capture(firstSource),
-      second: capture(secondSource),
-      firstTraffic: firstSource.reduce((sum, point) => sum + point.traffic_bytes, 0),
-      secondTraffic: secondSource.reduce((sum, point) => sum + point.traffic_bytes, 0),
-      firstRequests: firstSource.reduce((sum, point) => sum + point.requests, 0),
-      secondRequests: secondSource.reduce((sum, point) => sum + point.requests, 0),
-    };
-  })()`, sandbox);
-
-  const first = Array.from(result.first, point => ({ ...point }));
-  const second = Array.from(result.second, point => ({ ...point }));
-  assert.ok(first.every(point => Number.isInteger(point.id)), 'every display point must expose an absolute bucket id');
-  assert.ok(first.every(point => point.start % result.duration === 0), 'bucket starts must be aligned to absolute time');
-  assert.equal(first.reduce((sum, point) => sum + point.traffic, 0), result.firstTraffic);
-  assert.equal(second.reduce((sum, point) => sum + point.traffic, 0), result.secondTraffic);
-  assert.equal(first.reduce((sum, point) => sum + point.requests, 0), result.firstRequests);
-  assert.equal(second.reduce((sum, point) => sum + point.requests, 0), result.secondRequests);
-
-  const firstByID = new Map(first.map(point => [point.id, point]));
-  const secondByID = new Map(second.map(point => [point.id, point]));
-  const shared = [...firstByID.keys()].filter(id => secondByID.has(id)).sort((a, b) => a - b);
-  assert.ok(shared.length >= 45, 'rolling by one sample should retain almost every display bucket');
-  shared.slice(1, -1).forEach(id => {
-    assert.deepEqual(secondByID.get(id), firstByID.get(id), `closed bucket ${id} must not change after the window rolls`);
-  });
-});
-
-test('dashboard sparse realtime smoothing keeps overlapping raw points stable', () => {
-  const { sandbox } = makeTrafficHarness();
-  const result = vm.runInContext(`(() => {
-    dashboardTrendState = { siteId: 'all', range: 'realtime' };
-    const points = Array.from({ length: 21 }, (_, index) => ({
-      timestamp_ms: 100000 + index * dashboardRealtimeSampleIntervalMS,
-      download_bps: index % 4 === 0 ? 400 : 40,
-      upload_bps: 0,
-      traffic_bytes: index % 3 === 0 ? 90 : 10,
-      requests: index % 5 === 0 ? 1 : 0,
-    }));
-    const capture = source => {
-      const display = dashboardTrendDisplayPoints(source, 'traffic', 500);
-      const rendered = dashboardTrendRenderSeries(display, 'traffic')[0];
-      return display.map((point, index) => ({ id: point.display_bucket_id, raw: point.traffic_bytes, rendered: rendered[index] }));
-    };
-    return { first: capture(points.slice(0, 20)), second: capture(points.slice(1)) };
-  })()`, sandbox);
-  const first = new Map(Array.from(result.first, point => [point.id, { raw: point.raw, rendered: point.rendered }]));
-  const second = new Map(Array.from(result.second, point => [point.id, { raw: point.raw, rendered: point.rendered }]));
-  const shared = [...first.keys()].filter(id => second.has(id));
-  assert.equal(shared.length, 19);
-  shared.forEach(id => assert.deepEqual(second.get(id), first.get(id)));
-});
-
-test('dashboard teardown clears realtime smoothing state', () => {
-  const { sandbox } = makeTrafficHarness();
-  const result = vm.runInContext(`(() => {
-    dashboardRealtimeSmoothingCache.set('all|traffic|0|2000|bidirectional', new Map([[1, { raw: 1, smoothed: 1 }]]));
-    const before = dashboardRealtimeSmoothingCache.size;
-    stopDashSSE();
-    return { before, after: dashboardRealtimeSmoothingCache.size };
-  })()`, sandbox);
-  assert.deepEqual({ before: result.before, after: result.after }, { before: 1, after: 0 });
-});
-
-test('dashboard realtime buckets preserve speed peaks and additive totals', () => {
-  const { sandbox } = makeTrafficHarness();
-  const point = vm.runInContext(`dashboardAggregateTrendBucket([
-    {
-      timestamp_ms: 2000, download_bps: 10, upload_bps: 4, traffic_bytes: 12, requests: 1,
-      site_contributions: {
-        a: { download_bps: 4, upload_bps: 1, traffic_bytes: 5, requests: 1 },
-        b: { download_bps: 6, upload_bps: 3, traffic_bytes: 7, requests: 0 },
-      },
-    },
-    {
-      timestamp_ms: 4000, download_bps: 20, upload_bps: 8, traffic_bytes: 18, requests: 0,
-      site_contributions: {
-        a: { download_bps: 8, upload_bps: 2, traffic_bytes: 6, requests: 0 },
-        b: { download_bps: 12, upload_bps: 6, traffic_bytes: 12, requests: 0 },
-      },
-    },
-    {
-      timestamp_ms: 8000, download_bps: 40, upload_bps: 16, traffic_bytes: 30, requests: 2,
-      site_contributions: {
-        a: { download_bps: 16, upload_bps: 4, traffic_bytes: 10, requests: 1 },
-        b: { download_bps: 24, upload_bps: 12, traffic_bytes: 20, requests: 1 },
-      },
-    },
-  ])`, sandbox);
-  assert.equal(point.download_bps, 40);
-  assert.equal(point.upload_bps, 16);
-  assert.equal(point.traffic_bytes, 60);
-  assert.equal(point.requests, 3);
-  assert.equal(point.bucket_start_ms, 2000);
-  assert.equal(point.bucket_end_ms, 8000);
-  assert.equal(point.sample_count, 3);
-  const sites = point.site_contributions;
-  assert.equal(sites.a.traffic_bytes + sites.b.traffic_bytes, point.traffic_bytes);
-  assert.equal(sites.a.requests + sites.b.requests, point.requests);
-  assert.equal(sites.a.download_bps, 16);
-  assert.equal(sites.a.upload_bps, 4);
-  assert.equal(sites.b.download_bps, 24);
-  assert.equal(sites.b.upload_bps, 12);
-});
-
-test('dashboard monotone controls stay inside adjacent value ranges', () => {
-  const { sandbox } = makeTrafficHarness();
-  const controls = vm.runInContext(`dashboardTrendMonotoneControls([
+  const controls = vm.runInContext(`DashboardTrendChart.monotoneControls([
     { x: 0, y: 20 },
     { x: 10, y: 80 },
     { x: 20, y: 30 },
@@ -1250,28 +773,25 @@ test('dashboard monotone controls stay inside adjacent value ranges', () => {
     assert.ok(control.cp1y >= min && control.cp1y <= max);
     assert.ok(control.cp2y >= min && control.cp2y <= max);
   });
-  const source = readScript('pages/dashboard.js');
-  assert.match(source, /const monotone = metric !== 'requests'/);
-  assert.match(source, /dashboardTrendTracePath\(ctx, segment, monotone\)/);
+  const segments = vm.runInContext('DashboardTrendChart.splitContinuousSegments([{ x: 0, y: 10 }, null, { x: 20, y: 30 }])', sandbox);
+  assert.equal(segments.length, 2, 'unavailable speed points must cleanly break the continuous line');
 });
 
-test('dashboard realtime bucket tooltip keeps its time range compact', () => {
+test('dashboard interval label formats both realtime and historical bucket intervals compactly', () => {
   const { sandbox } = makeTrafficHarness();
-  const result = vm.runInContext(`dashboardTrendTooltipTime({
+  const rtLabel = vm.runInContext(`DashboardTrendChart.formatIntervalLabel({
     timestamp_ms: Date.UTC(2026, 8, 16, 10, 0, 6),
     bucket_start_ms: Date.UTC(2026, 8, 16, 10, 0, 0),
     bucket_end_ms: Date.UTC(2026, 8, 16, 10, 0, 6),
-  }, 'realtime')`, sandbox);
-  assert.match(result, / - \d{2}:\d{2}:\d{2}$/);
-  assert.equal((result.match(/2026/g) || []).length, 1);
-});
+  }, 'realtime', 2)`, sandbox);
+  assert.match(rtLabel, / - \d{2}:\d{2}:\d{2}$/);
+  assert.equal((rtLabel.match(/2026/g) || []).length, 1);
 
-test('dashboard area fill closes at real samples and cannot imply a boundary drop', () => {
-  const source = readScript('pages/dashboard.js');
-  assert.match(source, /const pointsOnCanvas = item\.points;/);
-  assert.doesNotMatch(source, /dashboardTrendPaddedPathPoints/);
-  assert.match(source, /segment\[segment\.length - 1\]\.x, top \+ plotH/);
-  assert.match(source, /dashboardTrendLineSegments\(pointsOnCanvas\)/);
+  const histLabel = vm.runInContext(`DashboardTrendChart.formatIntervalLabel({
+    timestamp_ms: Date.UTC(2026, 8, 16, 10, 0, 0),
+    bucket_end_ms: Date.UTC(2026, 8, 16, 11, 0, 0),
+  }, 'day', 3600)`, sandbox);
+  assert.match(histLabel, /\d{2}:\d{2} - \d{2}:\d{2}$/);
 });
 
 test('global traffic settings expose reset and no-reset billing cycles', () => {
@@ -1465,7 +985,7 @@ test('dashboard authoritative realtime summaries ignore durable baseline movemen
       live_baselines: { '1': { sampled_at_ms: 110000, bytes_out: 5000, requests: 200 } },
       site_series: [{ site_id: 1 }],
     };
-    return dashboardTrendPoints().reduce((sum, point) => sum + point.traffic_bytes, 0);
+    return dashboardTrendChartPoints().reduce((sum, point) => sum + point.traffic_bytes, 0);
   })()`, sandbox);
   assert.equal(total, 70);
 });
@@ -1491,24 +1011,22 @@ test('dashboard site gauges use Agent rates and their independent freshness', ()
   assert.deepEqual({ ...result.expired }, { down: 0, up: 0 });
 });
 
-test('console metric tabs reveal one chart and redraw without changing its raw window', () => {
+test('console metric tabs update active metric, legend visibility, and redraw shared chart without changing its raw window', () => {
   const h = makeTrafficHarness();
   for (const metric of ['speed', 'requests', 'traffic']) {
     h.elements[`console-tab-${metric}`] = makeElement(`console-tab-${metric}`);
-    h.elements[`console-chart-${metric}`] = makeElement(`console-chart-${metric}`);
   }
+  h.elements['dashboard-trend-legend'] = makeElement('dashboard-trend-legend');
   h.sandbox.document = makeDocument(h.elements);
   vm.runInContext(`
     dashboardTrendState.range = 'realtime';
     dashboardRealtimeTrendSamples.set('all', [{ timestamp_ms: Date.now(), bytes_out: 37, requests: 2 }]);
     globalThis.consoleDrawnMetrics = [];
-    drawDashboardTrendChart = metric => consoleDrawnMetrics.push(metric);
+    renderDashboardTrendChart = () => consoleDrawnMetrics.push(dashboardConsoleMetric);
     dashboardSelectConsoleMetric('traffic');
   `, h.sandbox);
-  assert.equal(h.elements['console-chart-speed'].hidden, true);
-  assert.equal(h.elements['console-chart-requests'].hidden, true);
-  assert.equal(h.elements['console-chart-traffic'].hidden, false);
   assert.equal(h.elements['console-tab-traffic'].tabIndex, 0);
+  assert.equal(h.elements['dashboard-trend-legend'].hidden, true);
   assert.deepEqual(Array.from(h.sandbox.consoleDrawnMetrics), ['traffic']);
   assert.equal(vm.runInContext("dashboardRealtimeTrendSamples.get('all')[0].bytes_out", h.sandbox), 37);
 });

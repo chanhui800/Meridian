@@ -567,24 +567,31 @@ func (pm *ProxyManager) dashboardSnapshotWithSites(sites []Site, settings System
 		return nil, err
 	}
 	for _, live := range nodeLiveBySite {
-		if !live.Running {
-			continue
-		}
-		pendingRequests := live.Requests - live.PersistedRequests
-		counterEpochChanged := live.CounterEpoch != 0 && live.PersistedCounterEpoch != 0 && live.CounterEpoch != live.PersistedCounterEpoch
-		if (live.ReportSessionID != "" && live.ReportSessionID != live.PersistedReportSessionID) || counterEpochChanged || live.Requests < live.PersistedRequests {
-			// A new Agent session or per-site counter epoch restarts the
-			// cumulative value. Its live count must be added in full; subtracting
-			// the previous watermark would hide requests until the next report.
-			pendingRequests = live.Requests
-		}
-		if pendingRequests > 0 {
+		if pendingRequests := nodeLivePendingRequests(live); pendingRequests > 0 {
 			monthlyRequests = saturatingAddInt64(monthlyRequests, pendingRequests)
 		}
 	}
 	snapshot := pm.dashboardSnapshotFromSites(sites, monthlyBySite, nodeLiveBySite, settings, now)
 	snapshot.MonthlyRequests = monthlyRequests
 	return snapshot, nil
+}
+
+func nodeLivePendingRequests(live NodeSiteLiveTraffic) int64 {
+	if !live.Running {
+		return 0
+	}
+	pendingRequests := live.Requests - live.PersistedRequests
+	counterEpochChanged := live.CounterEpoch != 0 && live.PersistedCounterEpoch != 0 && live.CounterEpoch != live.PersistedCounterEpoch
+	if (live.ReportSessionID != "" && live.ReportSessionID != live.PersistedReportSessionID) || counterEpochChanged || live.Requests < live.PersistedRequests {
+		// A new Agent session or per-site counter epoch restarts the
+		// cumulative value. Its live count must be added in full; subtracting
+		// the previous watermark would hide requests until the next report.
+		pendingRequests = live.Requests
+	}
+	if pendingRequests < 0 {
+		return 0
+	}
+	return pendingRequests
 }
 
 // TrafficSnapshot builds the authoritative global traffic payload: every DB

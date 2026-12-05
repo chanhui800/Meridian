@@ -270,17 +270,26 @@ func (d *DB) SaveSiteIconPack(pack SiteIconPack) error {
 	if len(iconsJSON) > maxSiteIconPackBytes {
 		return fmt.Errorf("icon pack is too large")
 	}
-	var activeID int64
-	err = d.db.QueryRow("SELECT id FROM site_icon_packs WHERE is_active=1 ORDER BY id LIMIT 1").Scan(&activeID)
-	if errors.Is(err, sql.ErrNoRows) {
-		_, err = d.db.Exec("INSERT INTO site_icon_packs (pack_name, description, source_url, icons_json, is_active) VALUES (?,?,?,?,1)", pack.Name, pack.Description, pack.SourceURL, string(iconsJSON))
+	tx, err := d.db.Begin()
+	if err != nil {
 		return err
+	}
+	defer tx.Rollback()
+	var activeID int64
+	err = tx.QueryRow("SELECT id FROM site_icon_packs WHERE is_active=1 ORDER BY id LIMIT 1").Scan(&activeID)
+	if errors.Is(err, sql.ErrNoRows) {
+		if _, err = tx.Exec("INSERT INTO site_icon_packs (pack_name, description, source_url, icons_json, is_active) VALUES (?,?,?,?,1)", pack.Name, pack.Description, pack.SourceURL, string(iconsJSON)); err != nil {
+			return err
+		}
+		return tx.Commit()
 	}
 	if err != nil {
 		return err
 	}
-	_, err = d.db.Exec("UPDATE site_icon_packs SET pack_name=?, description=?, source_url=?, icons_json=?, is_active=1, updated_at=CURRENT_TIMESTAMP WHERE id=?", pack.Name, pack.Description, pack.SourceURL, string(iconsJSON), activeID)
-	return err
+	if _, err = tx.Exec("UPDATE site_icon_packs SET pack_name=?, description=?, source_url=?, icons_json=?, is_active=1, updated_at=CURRENT_TIMESTAMP WHERE id=?", pack.Name, pack.Description, pack.SourceURL, string(iconsJSON), activeID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (d *DB) CreateSiteIconPack(pack SiteIconPack) (SiteIconPack, error) {
@@ -295,20 +304,28 @@ func (d *DB) CreateSiteIconPack(pack SiteIconPack) (SiteIconPack, error) {
 	if len(iconsJSON) > maxSiteIconPackBytes {
 		return SiteIconPack{}, fmt.Errorf("icon pack is too large")
 	}
+	tx, err := d.db.Begin()
+	if err != nil {
+		return SiteIconPack{}, err
+	}
+	defer tx.Rollback()
 	var activeCount int
-	if err := d.db.QueryRow("SELECT COUNT(*) FROM site_icon_packs WHERE is_active=1").Scan(&activeCount); err != nil {
+	if err := tx.QueryRow("SELECT COUNT(*) FROM site_icon_packs WHERE is_active=1").Scan(&activeCount); err != nil {
 		return SiteIconPack{}, err
 	}
 	isActive := 0
 	if activeCount == 0 {
 		isActive = 1
 	}
-	result, err := d.db.Exec("INSERT INTO site_icon_packs (pack_name, description, source_url, icons_json, is_active) VALUES (?,?,?,?,?)", pack.Name, pack.Description, pack.SourceURL, string(iconsJSON), isActive)
+	result, err := tx.Exec("INSERT INTO site_icon_packs (pack_name, description, source_url, icons_json, is_active) VALUES (?,?,?,?,?)", pack.Name, pack.Description, pack.SourceURL, string(iconsJSON), isActive)
 	if err != nil {
 		return SiteIconPack{}, err
 	}
 	id, err := result.LastInsertId()
 	if err != nil {
+		return SiteIconPack{}, err
+	}
+	if err := tx.Commit(); err != nil {
 		return SiteIconPack{}, err
 	}
 	pack.ID = id

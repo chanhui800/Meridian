@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"fmt"
 	"time"
 )
 
@@ -118,6 +119,34 @@ func sameTrafficByteTotalsVersion(a, b trafficTotalsVersion) bool {
 
 func sameTrafficRequestTotalsVersion(a, b trafficTotalsVersion) bool {
 	return a.Epoch == b.Epoch && a.RequestGeneration == b.RequestGeneration && a.DataVersion == b.DataVersion && a.SchemaVersion == b.SchemaVersion
+}
+
+// trafficTotalsVersionKey returns a compact generation token that changes on
+// every persisted traffic or site-counter mutation. Dashboard trend caches key
+// on it so historical responses never lag behind newly persisted rows.
+func (d *DB) trafficTotalsVersionKey() string {
+	if d == nil || d.db == nil {
+		return ""
+	}
+	d.trafficTotalsMu.Lock()
+	defer d.trafficTotalsMu.Unlock()
+	ctx := context.Background()
+	conn, err := d.db.Conn(ctx)
+	if err != nil {
+		return ""
+	}
+	defer conn.Close()
+	version, err := readTrafficTotalsVersion(ctx, conn)
+	if err != nil {
+		version, err = initializeTrafficTotalsVersion(ctx, conn)
+		if err != nil {
+			return ""
+		}
+		d.trafficTotals = nil
+		d.trafficRequestTotal = nil
+		d.trafficTotalsEpoch, d.trafficTotalsSchema = version.Epoch, version.SchemaVersion
+	}
+	return fmt.Sprintf("%s:%d:%d:%d:%d", version.Epoch, version.Generation, version.RequestGeneration, version.DataVersion, version.SchemaVersion)
 }
 
 func copyTrafficTotals(values map[int64]int64) map[int64]int64 {

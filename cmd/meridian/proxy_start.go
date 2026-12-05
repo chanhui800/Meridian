@@ -15,6 +15,27 @@ import (
 	"time"
 )
 
+const (
+	maxSiteProxyRequests         = 8192
+	maxHTTP2StreamsPerConnection = 250
+)
+
+func http2ServerConfig() *http.HTTP2Config {
+	return &http.HTTP2Config{MaxConcurrentStreams: maxHTTP2StreamsPerConnection}
+}
+
+func newConfiguredProxyTransport(pathTargetMode bool) *http.Transport {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSClientConfig = secureTLSConfig("")
+	// Attempt HTTP/2 over TLS ALPN on HTTPS upstreams (both fixed and
+	// path-target) and fall back automatically to HTTP/1.1 when unsupported.
+	transport.ForceAttemptHTTP2 = true
+	transport.ResponseHeaderTimeout = 30 * time.Second
+	transport.MaxIdleConns = 256
+	transport.MaxIdleConnsPerHost = 128
+	return transport
+}
+
 func (pm *ProxyManager) StartSite(site Site) error {
 	pm.lifecycleMu.Lock()
 	defer pm.lifecycleMu.Unlock()
@@ -168,6 +189,13 @@ func (pm *ProxyManager) StartSite(site Site) error {
 		failoverState:  newUpstreamFailoverState(),
 		trafficCounter: site.runtimeTrafficCounter,
 	}
+	if site.runtimeTrafficCounter != nil && site.runtimeTrafficCounter.requestSlots != nil {
+		// Agent route bundles share this site-scoped gate across generations so
+		// draining requests and newly routed requests consume the same capacity.
+		inst.requestSlots = site.runtimeTrafficCounter.requestSlots
+	} else {
+		inst.requestSlots = make(chan struct{}, maxSiteProxyRequests)
+	}
 	installed := false
 	defer func() {
 		if !installed {
@@ -229,10 +257,7 @@ func (pm *ProxyManager) StartSite(site Site) error {
 		}
 		return dynamicState == nil || !dynamicState.hasLearnedPlaybackPath(path, time.Now())
 	}
-	proxyTransport := http.DefaultTransport.(*http.Transport).Clone()
-	proxyTransport.TLSClientConfig = secureTLSConfig("")
-	proxyTransport.ResponseHeaderTimeout = 30 * time.Second
-	proxyTransport.MaxIdleConnsPerHost = 32
+	proxyTransport := newConfiguredProxyTransport(pathTargetMode)
 	var proxyRoundTripper http.RoundTripper = proxyTransport
 	if pathTargetMode {
 		guardedTransport, guardErr := newPathTargetTransport(proxyTransport, pm.dynamicRuntime.resolver, &pm.dynamicRuntime.selfTargets, pm.pathTargetDialer)
@@ -316,6 +341,19 @@ func (pm *ProxyManager) StartSite(site Site) error {
 					for _, name := range []string{"Range", "If-Range", "If-Modified-Since", "If-None-Match"} {
 						proxyReq.Out.Header.Del(name)
 					}
+				} else if pathTargetMode {
+					proxyReq.Out.Header.Set("Accept-Encoding", "identity")
+				}
+			}
+			if proxyReq.In != nil && proxyReq.In.URL != nil && (isEmbyUserIdentityPath(proxyReq.In.Method, proxyReq.In.URL.Path) || (pathTargetMode && isEmbySystemInfoPath(proxyReq.In.Method, proxyReq.In.URL.Path))) {
+				proxyReq.Out.Header.Set("Accept-Encoding", "identity")
+				if isEmbyUserIdentityPath(proxyReq.In.Method, proxyReq.In.URL.Path) && !pm.database.hasKnownUserIdentityForRequest(site.ID, proxyReq.In) {
+					proxyReq.Out.Header.Del("If-None-Match")
+					proxyReq.Out.Header.Del("If-Modified-Since")
+				}
+				if pathTargetMode && isEmbySystemInfoPath(proxyReq.In.Method, proxyReq.In.URL.Path) && !pm.database.hasKnownPathTargetSourceName(site.ID, proxyReq.In) {
+					proxyReq.Out.Header.Del("If-None-Match")
+					proxyReq.Out.Header.Del("If-Modified-Since")
 				}
 			}
 			proxyReq.Out = ownConfiguredRequestDiagnosticsContext(proxyReq.Out)
@@ -324,6 +362,14 @@ func (pm *ProxyManager) StartSite(site Site) error {
 			observeRequestDiagnosticsResponse(resp)
 			if err := captureMediaLibraryCounts(resp, pm.database, site.ID); err != nil {
 				return err
+			}
+			if err := captureEmbyUserIdentity(resp, pm.database, site.ID); err != nil {
+				return err
+			}
+			if pathTargetMode {
+				if err := capturePathTargetSourceName(resp, pm.database, site.ID); err != nil {
+					return err
+				}
 			}
 			if site.WatchHistoryEnabled {
 				if err := captureWatchHistoryMetadata(resp, pm.database, site.ID); err != nil {
@@ -434,8 +480,13 @@ func (pm *ProxyManager) StartSite(site Site) error {
 		requestController, accepted := inst.beginHTTPRequest(w)
 		if !accepted {
 			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
 			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = w.Write([]byte(`{"error":"site is stopping"}`))
+			message := "site request capacity reached"
+			if !inst.isAccepting() {
+				message = "site is stopping"
+			}
+			_, _ = fmt.Fprintf(w, `{"error":%q}`, message)
 			return
 		}
 		defer inst.endHTTPRequest(requestController)
@@ -458,8 +509,11 @@ func (pm *ProxyManager) StartSite(site Site) error {
 			requestCtx = pathTargetRequestContext(requestCtx, r.URL, requestPathTarget)
 		}
 		backendTracker := &backendAddressTracker{}
-		backendTracker.SetURL(routedUpstream(r))
 		requestCtx = context.WithValue(requestCtx, backendAddressContextKey{}, backendTracker)
+		observedUser := &embyObservedUserTracker{}
+		requestCtx = context.WithValue(requestCtx, embyObservedUserContextKey{}, observedUser)
+		observedSourceName := &pathTargetObservedSourceNameTracker{}
+		requestCtx = context.WithValue(requestCtx, pathTargetObservedSourceNameContextKey{}, observedSourceName)
 		diagnostics := newRequestDiagnosticsTracker(requestStartedAt, r)
 		requestCtx = context.WithValue(requestCtx, requestDiagnosticsContextKey{}, diagnostics)
 		stopInstanceCancel := context.AfterFunc(inst.ctx, requestCancel)
@@ -468,6 +522,7 @@ func (pm *ProxyManager) StartSite(site Site) error {
 			requestCancel()
 		}()
 		r = r.WithContext(requestCtx)
+		backendTracker.SetURL(routedUpstream(r))
 		requestLogWriter := &requestLogResponseWriter{ResponseWriter: w, diagnostics: diagnostics}
 		requestLogRequest := r
 		if pathTargetMode {
@@ -485,6 +540,7 @@ func (pm *ProxyManager) StartSite(site Site) error {
 			requestLogRequest.URL = &logURL
 		}
 		requestLogEntry := newRequestLogEvent(site, requestLogRequest, inst.trustedProxies, policy)
+		requestLogEntry.startedAtMS = requestStartedAt.UnixMilli()
 		if pathTargetMode && requestPathTargetErr == nil {
 			// Playback and stop observers use the resolved source API path rather
 			// than the gateway path that embeds a target authority.
@@ -513,6 +569,63 @@ func (pm *ProxyManager) StartSite(site Site) error {
 			} else {
 				finishWatchHistoryCapture(watchHistoryCapture, pm.database, site, r, inst.trustedProxies, diagnostics.upstreamResponseStatusCode(), requestStartedAt)
 				pm.accountRetention.Observe(site, r, inst.trustedProxies, requestLogEntry.ResourceCategory, requestLogEntry.StatusCode, requestStartedAt, requestEndedAt)
+			}
+			userSourceKey := userIdentitySourceKeyFromRequest(r)
+			resolvedUserID, resolvedUserName := pm.database.resolveRequestUserIdentity(site.ID, userSourceKey, r)
+			requestLogEntry.UserName = resolvedUserName
+			requestLogEntry.UserID = resolvedUserID
+			requestLogEntry.SourceKey = userSourceKey
+			if countryDenialReason == "" && resolvedUserName == "" &&
+				requestLogEntry.StatusCode >= http.StatusOK && requestLogEntry.StatusCode < http.StatusMultipleChoices &&
+				userIdentityLookupEligibleCategory(requestLogEntry.ResourceCategory) &&
+				!isReservedDynamicRoute(r.URL.Path) && r.Method != http.MethodOptions {
+				lookupUpstream := routedUpstream(r)
+				if pathTargetMode {
+					lookupUpstream = requestPathTarget
+				} else if lookupUpstream != nil && !sameRedirectAuthority(target, lookupUpstream) {
+					// Never replay client credentials to a cross-authority upstream.
+					lookupUpstream = nil
+				}
+				if lookupUpstream != nil {
+					maybeLookupEmbyUserIdentityAsync(
+						inst.ctx,
+						pm.database,
+						proxyRoundTripper,
+						site,
+						lookupUpstream,
+						r,
+						userSourceKey,
+						resolvedUserID,
+						policy,
+						inst.trustedProxies,
+						configuredHeaders,
+						&inst.backgroundWG,
+					)
+				}
+			}
+			if pathTargetMode {
+				sourceName := observedSourceName.Get()
+				if sourceName == "" {
+					sourceName = pm.database.resolvePathTargetSourceName(site.ID, userSourceKey, requestLogEntry.BackendAddress)
+				}
+				if sourceName == "" && countryDenialReason == "" && requestPathTarget != nil &&
+					requestLogEntry.StatusCode >= http.StatusOK && requestLogEntry.StatusCode < http.StatusMultipleChoices &&
+					userIdentityLookupEligibleCategory(requestLogEntry.ResourceCategory) &&
+					r.Method != http.MethodOptions {
+					maybeLookupPathTargetSourceNameAsync(
+						inst.ctx,
+						pm.database,
+						proxyRoundTripper,
+						site,
+						requestPathTarget,
+						r,
+						policy,
+						inst.trustedProxies,
+						configuredHeaders,
+						&inst.backgroundWG,
+					)
+				}
+				requestLogEntry.SourceName = sourceName
 			}
 			pm.database.EnqueueRequestLog(requestLogEntry)
 			if panicValue != nil {
@@ -604,6 +717,10 @@ func (pm *ProxyManager) StartSite(site Site) error {
 			r = r.WithContext(context.WithValue(r.Context(), mainVideoDirectFallbackContextKey{}, directTarget))
 		}
 
+		if webSocketRequiresHTTP11(r) {
+			writeWebSocketHTTP11Required(w)
+			return
+		}
 		if hasUpgradeIntent(r) {
 			if !isWebSocketUpgrade(r) {
 				w.Header().Set("Content-Type", "application/json")
@@ -682,12 +799,13 @@ func (pm *ProxyManager) StartSite(site Site) error {
 		if err != nil {
 			return fmt.Errorf("listen %s: %w", listenAddr, err)
 		}
+		listener = limitListener(listener, maxIngressConnections)
 		if siteTLSConfig := pm.siteTLSConfigSnapshot(); siteTLSConfig != nil {
 			listener = tls.NewListener(listener, siteTLSConfig)
 		}
-		listener = limitListener(listener, 2048)
 		server = &http.Server{
 			Handler:           handler,
+			HTTP2:             http2ServerConfig(),
 			ReadHeaderTimeout: 10 * time.Second,
 			ReadTimeout:       0,
 			WriteTimeout:      0,

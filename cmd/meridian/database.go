@@ -59,8 +59,13 @@ type DB struct {
 	nodeTLSMutationMu           sync.Mutex
 	watchHistoryMetadataMu      sync.Mutex
 	watchHistoryMetadata        map[watchHistoryMetadataKey]watchHistoryMetadataEntry
+	userIdentities              *userIdentityCache
+	sourceNames                 *pathTargetSourceNameCache
 	watchHistoryStops           *watchHistoryStopState
-	watchHistoryWriteMu         sync.Mutex
+	watchHistoryWriteMu         sync.RWMutex
+	onWatchHistoryWritten       func()
+	lastRequestLogPruneMS       atomic.Int64
+	requestLogRowsSincePrune    atomic.Int64
 	agentLiveMu                 sync.RWMutex
 	agentLive                   map[nodeLiveTrafficKey]nodeLiveTrafficState
 }
@@ -72,11 +77,13 @@ func openDB(path string) (*DB, error) {
 		return nil, err
 	}
 	sqlDB.SetMaxOpenConns(1)
-	d := &DB{db: sqlDB, dbPath: path, agentSecurityLastLog: make(map[string]time.Time), agentLive: make(map[nodeLiveTrafficKey]nodeLiveTrafficState)}
+	d := &DB{db: sqlDB, dbPath: path, agentSecurityLastLog: make(map[string]time.Time), agentLive: make(map[nodeLiveTrafficKey]nodeLiveTrafficState), userIdentities: newUserIdentityCache(), sourceNames: newPathTargetSourceNameCache()}
 	if err := d.migrate(); err != nil {
 		sqlDB.Close()
 		return nil, err
 	}
+	d.loadUserIdentityCache()
+	d.loadPathTargetSourceNameCache()
 	admission, err := readControllerNodeAdmission(sqlDB)
 	if err != nil {
 		sqlDB.Close()

@@ -6,8 +6,11 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 )
+
+var acmeLockOwnerCounter atomic.Uint64
 
 const acmeIssueLeaseTTL = 10 * time.Minute
 
@@ -58,5 +61,5 @@ func (d *DB) releaseACMELock(owner string) error {
 }
 
 func newACMELockOwner() string {
-	return fmt.Sprintf("meridian-%d-%d", os.Getpid(), time.Now().UnixNano())
+	return fmt.Sprintf("meridian-%d-%d-%d", os.Getpid(), time.Now().UnixNano(), acmeLockOwnerCounter.Add(1))
 }

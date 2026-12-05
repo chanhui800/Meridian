@@ -202,32 +202,34 @@ async function testTMDBConnection() {
   if (!payload.token && !(tmdbSettingsCache && tmdbSettingsCache.configured)) {
     return Toast.error('请先填写 TMDB Read Access Token');
   }
+  const generation = tmdbSettingsLoadGeneration;
   const button = document.getElementById('tmdb-test');
   const status = document.getElementById('tmdb-settings-status');
   setTMDBActionState(button, true, '正在测试…', '测试连接');
   if (status) status.setAttribute('aria-busy', 'true');
   try {
     const result = await API.testTMDBSettings(payload);
-    if (!result) return;
+    if (!result || generation !== tmdbSettingsLoadGeneration || Router.current !== 'settings-tmdb') return;
     if (result.connected !== true) throw new Error(result.message || 'TMDB 连接测试失败');
     Toast.success('TMDB 连接正常');
-    if (status) {
-      status.classList.remove('is-unconfigured');
+    if (status && status.isConnected) {
+      status.classList.remove('is-unconfigured', 'is-error', 'is-disabled');
       status.classList.add('is-configured');
       status.querySelector('strong').textContent = 'TMDB 连接正常';
       status.querySelector('small').textContent = 'Token 可用，媒体资料补全服务连接正常。';
     }
     if (result.settings) tmdbSettingsCache = normalizeTMDBSettings(result.settings);
   } catch (error) {
+    if (generation !== tmdbSettingsLoadGeneration || Router.current !== 'settings-tmdb') return;
     Toast.error(error.message || 'TMDB 连接测试失败');
-    if (status) {
-      status.classList.remove('is-configured');
+    if (status && status.isConnected) {
+      status.classList.remove('is-configured', 'is-unconfigured', 'is-disabled');
       status.classList.add('is-error');
       status.querySelector('strong').textContent = 'TMDB 连接失败';
       status.querySelector('small').textContent = error.message || '请检查 Token 和服务器网络。';
     }
   } finally {
-    if (status) status.removeAttribute('aria-busy');
+    if (status && status.isConnected) status.removeAttribute('aria-busy');
     if (button && button.isConnected) setTMDBActionState(button, false, '', '测试连接');
   }
 }

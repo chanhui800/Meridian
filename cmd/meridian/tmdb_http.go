@@ -44,7 +44,12 @@ func (a *App) handleTMDBSettings(w http.ResponseWriter, r *http.Request) {
 			settings.Enabled = *input.Enabled
 		}
 		if input.Language != "" {
-			settings.Language = input.Language
+			normalizedLanguage, err := normalizeTMDBLanguage(input.Language)
+			if err != nil {
+				a.jsonErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			settings.Language = normalizedLanguage
 		}
 		if input.HistoryRetentionDays != nil {
 			settings.HistoryRetentionDays = *input.HistoryRetentionDays
@@ -75,7 +80,8 @@ func (a *App) handleTMDBSettings(w http.ResponseWriter, r *http.Request) {
 			a.jsonErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if replaceToken || input.Language != "" {
+		languageChanged := input.Language != "" && settings.Language != stored.Language
+		if replaceToken || languageChanged {
 			_ = a.db.resetTMDBJobs()
 		}
 		if service := a.tmdbService(); service != nil {
@@ -119,6 +125,10 @@ func (a *App) handleTMDBCacheClear(w http.ResponseWriter, r *http.Request) {
 	if err := a.db.clearTMDBCache(scope); err != nil {
 		a.jsonErr(w, http.StatusInternalServerError, "清理 TMDB 缓存失败")
 		return
+	}
+	if service := a.tmdbService(); service != nil {
+		service.clearImageCache()
+		service.Wake()
 	}
 	settings, err := a.db.tmdbPublicSettings()
 	if err != nil {
@@ -224,7 +234,7 @@ func tmdbChineseError(err error) string {
 }
 
 func (d *DB) resetTMDBJobs() error {
-	_, err := d.db.Exec(`UPDATE tmdb_jobs SET state='pending', next_attempt_at_ms=0, lease_until_ms=0, last_error_code='', updated_at_ms=?`, time.Now().UnixMilli())
+	_, err := d.db.Exec(`UPDATE tmdb_jobs SET state='pending', attempts=0, next_attempt_at_ms=0, lease_until_ms=0, last_error_code='', revision=revision+1, updated_at_ms=?`, time.Now().UnixMilli())
 	return err
 }
 

@@ -5,17 +5,30 @@ import (
 	"sync"
 )
 
+const maxIngressConnections = 8192
+
 // limitListener caps the number of accepted connections that have not yet
 // been closed. Waiting Accept calls are released when the listener is closed.
 func limitListener(listener net.Listener, maxConnections int) net.Listener {
+	return limitListeners([]net.Listener{listener}, maxConnections)[0]
+}
+
+// limitListeners gives a server's IPv4 and IPv6 listeners a shared connection
+// budget. Each listener can still close independently during shutdown.
+func limitListeners(listeners []net.Listener, maxConnections int) []net.Listener {
 	if maxConnections <= 0 {
 		panic("maxConnections must be positive")
 	}
-	return &connectionLimitListener{
-		Listener: listener,
-		permits:  make(chan struct{}, maxConnections),
-		done:     make(chan struct{}),
+	permits := make(chan struct{}, maxConnections)
+	limited := make([]net.Listener, len(listeners))
+	for i, listener := range listeners {
+		limited[i] = &connectionLimitListener{
+			Listener: listener,
+			permits:  permits,
+			done:     make(chan struct{}),
+		}
 	}
+	return limited
 }
 
 type connectionLimitListener struct {

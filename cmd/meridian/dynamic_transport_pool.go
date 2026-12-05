@@ -316,15 +316,14 @@ func (p *dynamicTransportPool) borrow(ctx context.Context, target *url.URL, pins
 		buildErr = fmt.Errorf("dynamic transport builder returned no transport")
 	}
 	if buildErr == nil {
-		// Clone only this validated, proxy-free builder. No default transport,
-		// global TLS session cache, or HTTP/2 connection pool is inherited.
+		// Clone only this validated, proxy-free builder. No default transport
+		// or global TLS session cache is inherited; HTTPS targets attempt HTTP/2
+		// via ALPN and automatically fall back to HTTP/1.1 when unsupported.
 		transport = strict.Clone()
 		transport.Proxy = nil
 		transport.DisableKeepAlives = false
 		transport.DisableCompression = true
-		transport.ForceAttemptHTTP2 = false
-		transport.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
-		transport.TLSClientConfig.NextProtos = []string{"http/1.1"}
+		transport.ForceAttemptHTTP2 = true
 		transport.MaxIdleConns = dynamicTransportIdleConnsPerHost
 		transport.MaxIdleConnsPerHost = dynamicTransportIdleConnsPerHost
 		transport.MaxConnsPerHost = max(2, p.limits.MaxStreams)
@@ -478,7 +477,7 @@ func (l *dynamicTransportLease) RoundTrip(req *http.Request) (*http.Response, er
 		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()
 		}
-		if responseConn != nil {
+		if responseConn != nil && !isHTTP2Conn(responseConn) {
 			_ = responseConn.Close()
 		}
 		l.Close()
@@ -488,8 +487,22 @@ func (l *dynamicTransportLease) RoundTrip(req *http.Request) (*http.Response, er
 		l.Close()
 		return resp, nil
 	}
-	resp.Body = &dynamicTransportResponseBody{ReadCloser: resp.Body, ctx: req.Context(), conn: responseConn, lease: l}
+	bodyConn := responseConn
+	if resp.ProtoMajor >= 2 || isHTTP2Conn(responseConn) {
+		bodyConn = nil
+	}
+	resp.Body = &dynamicTransportResponseBody{ReadCloser: resp.Body, ctx: req.Context(), conn: bodyConn, lease: l}
 	return resp, nil
+}
+
+func isHTTP2Conn(conn net.Conn) bool {
+	if conn == nil {
+		return false
+	}
+	if tlsConn, ok := conn.(interface{ ConnectionState() tls.ConnectionState }); ok {
+		return tlsConn.ConnectionState().NegotiatedProtocol == "h2"
+	}
+	return false
 }
 
 func dynamicIPsFromKey(value string) []net.IP {

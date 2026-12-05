@@ -182,7 +182,8 @@ func (a *App) publicHostRouter(panel http.Handler) http.Handler {
 			handler, configured, mode := a.pm.PublicHostRoute(host)
 			if configured {
 				directTLS := a.panelTLSEnabled && directTLSHost == host
-				if mode == ingressModeHost && !directTLS && !a.panelBindLoopback && !isTrustedProxy(remoteAddressIP(r.RemoteAddr), a.trustedProxies) {
+				proxySource := a.panelExternalProxyEnabled && isTrustedProxy(remoteAddressIP(r.RemoteAddr), a.trustedProxies)
+				if mode == ingressModeHost && !directTLS && !a.panelBindLoopback && !proxySource {
 					w.Header().Set("Content-Type", "application/json")
 					w.WriteHeader(http.StatusForbidden)
 					_, _ = w.Write([]byte(`{"error":"host-only ingress requires a configured proxy source"}`))

@@ -149,6 +149,12 @@ func (w *certificateWorker) process(job certificateJob) {
 		w.mu.Unlock()
 		return
 	}
+	if w.ctx.Err() != nil {
+		w.mu.Lock()
+		delete(w.running, job.nodeID)
+		w.mu.Unlock()
+		return
+	}
 	if job.attempt >= len(certificateRetryDelays) {
 		w.mu.Lock()
 		delete(w.running, job.nodeID)
@@ -158,9 +164,13 @@ func (w *certificateWorker) process(job certificateJob) {
 	}
 	delay := certificateRetryDelays[job.attempt]
 	next := certificateJob{nodeID: job.nodeID, attempt: job.attempt + 1}
-	log.Printf("[edge-certificate] node %d provisioning failed: %v; retrying in %s", job.nodeID, err, delay)
 	w.mu.Lock()
 	delete(w.running, job.nodeID)
+	if w.ctx.Err() != nil {
+		w.mu.Unlock()
+		return
+	}
+	log.Printf("[edge-certificate] node %d provisioning failed: %v; retrying in %s", job.nodeID, err, delay)
 	// Keep one timer per node. The timer callback verifies that it is still
 	// the current timer before re-queueing, so a manual enqueue or shutdown
 	// cannot be followed by a stale retry callback.

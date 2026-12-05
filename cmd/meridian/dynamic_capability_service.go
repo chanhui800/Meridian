@@ -523,8 +523,32 @@ func applyDynamicCapabilityRequiredHeaders(header http.Header, claims dynamicCap
 	}
 }
 
+func dynamicCapabilityRequestBodyIsEmpty(w http.ResponseWriter, r *http.Request) bool {
+	if r.ContentLength != 0 || len(r.TransferEncoding) > 0 {
+		return false
+	}
+	if r.Body == nil || r.Body == http.NoBody {
+		return true
+	}
+	if r.ProtoMajor != 2 {
+		return false
+	}
+	// HTTP/2 supplies a request body even when HEADERS ends an empty stream.
+	// Require EOF rather than trusting Content-Length: 0: a peer may leave the
+	// stream open or send contradictory DATA. Only inspect one byte, with a
+	// stream deadline so an unfinished body cannot hold admission indefinitely.
+	controller := http.NewResponseController(w)
+	if err := controller.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		return false
+	}
+	var probe [1]byte
+	count, readErr := r.Body.Read(probe[:])
+	clearErr := controller.SetReadDeadline(time.Time{})
+	return count == 0 && readErr == io.EOF && clearErr == nil
+}
+
 func (i *dynamicCapabilityIssuer) serve(w http.ResponseWriter, r *http.Request) {
-	if i == nil || i.state == nil || r == nil || (r.Method != http.MethodGet && r.Method != http.MethodHead) || r.ContentLength > 0 || len(r.TransferEncoding) > 0 || r.Body != nil && r.Body != http.NoBody || r.URL.RawPath != "" {
+	if i == nil || i.state == nil || r == nil || (r.Method != http.MethodGet && r.Method != http.MethodHead) || r.ContentLength != 0 || len(r.TransferEncoding) > 0 || r.URL.RawPath != "" {
 		writeDynamicCapabilityUnavailable(w)
 		return
 	}
@@ -556,6 +580,12 @@ func (i *dynamicCapabilityIssuer) serve(w http.ResponseWriter, r *http.Request) 
 		!i.policy.sourceEnabled(claims.Source) || claims.Target == "" || !validDynamicCapabilityResource(claims.Source, claims.Kind, claims.Depth) ||
 		claims.IssuedAt <= 0 || claims.ExpiresAt <= claims.IssuedAt || issuedAt.After(now.Add(30*time.Second)) ||
 		!expiresAt.After(now) || expiresAt.Sub(issuedAt) > maximumLifetime || !i.state.hasCapability(token, now) {
+		writeDynamicCapabilityUnavailable(w)
+		return
+	}
+	// Only probe HTTP/2 stream EOF after the capability token and state have
+	// been authenticated so unauthenticated peers cannot hold 1s read slots.
+	if !dynamicCapabilityRequestBodyIsEmpty(w, r) {
 		writeDynamicCapabilityUnavailable(w)
 		return
 	}

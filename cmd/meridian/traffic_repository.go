@@ -99,6 +99,8 @@ type NodeSiteLiveTraffic struct {
 	Running                  bool
 	CumulativeBytesIn        int64
 	CumulativeBytesOut       int64
+	PersistedBytesIn         int64
+	PersistedBytesOut        int64
 	Requests                 int64
 	PersistedRequests        int64
 	PersistedReportSessionID string
@@ -452,6 +454,8 @@ func (d *DB) NodeSiteLiveTrafficSnapshot(now time.Time) (map[int64]NodeSiteLiveT
 		if err := rows.Scan(&value.SiteID, &value.NodeID, &value.CumulativeBytesIn, &value.CumulativeBytesOut, &value.Requests, &value.PersistedRequests, &value.PersistedReportSessionID, &persistedBootID, &value.CacheSizeBytes, &value.SampledAtMS, &nodeLastSeenMS, &nodeEnabled, &listenerError, &dnsStatus, &activeSession, &reportedSession); err != nil {
 			return nil, err
 		}
+		value.PersistedBytesIn = value.CumulativeBytesIn
+		value.PersistedBytesOut = value.CumulativeBytesOut
 		if separator := strings.LastIndexByte(persistedBootID, ':'); separator >= 0 {
 			value.PersistedCounterEpoch, _ = strconv.ParseUint(persistedBootID[separator+1:], 10, 64)
 		}
@@ -533,6 +537,37 @@ func queryTrafficTrendLogsGrouped(queryer trafficTrendRowsQueryer, siteID *int64
 		logs = append(logs, l)
 	}
 	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Include any legacy traffic_logs rows whose recorded_at_ms is still 0 so
+	// historical trends match SumTrafficSince / SumRequestsSince exactly.
+	startText := start.In(time.Local).Format("2006-01-02 15:04:05")
+	endText := end.In(time.Local).Format("2006-01-02 15:04:05")
+	legacyQuery := "SELECT site_id, bytes_in, bytes_out, requests, recorded_at FROM traffic_logs WHERE recorded_at_ms=0 AND recorded_at>=? AND recorded_at<?"
+	legacyArgs := []any{startText, endText}
+	if siteID != nil {
+		legacyQuery += " AND site_id=?"
+		legacyArgs = append(legacyArgs, *siteID)
+	}
+	legacyRows, err := queryer.Query(legacyQuery, legacyArgs...)
+	if err != nil {
+		return nil, err
+	}
+	defer legacyRows.Close()
+	for legacyRows.Next() {
+		var l TrafficLog
+		if err := legacyRows.Scan(&l.SiteID, &l.BytesIn, &l.BytesOut, &l.Requests, &l.RecordedAt); err != nil {
+			return nil, err
+		}
+		wallMS := trafficWallClockMillis(l.RecordedAt)
+		if wallMS < startMS || wallMS >= endMS {
+			continue
+		}
+		l.RecordedAtMS = startMS + ((wallMS-startMS)/bucketMS)*bucketMS
+		l.RecordedAt = time.UnixMilli(l.RecordedAtMS).In(time.Local).Format("2006-01-02 15:04:05")
+		logs = append(logs, l)
+	}
+	if err := legacyRows.Err(); err != nil {
 		return nil, err
 	}
 	return logs, nil
@@ -627,7 +662,8 @@ func (d *DB) pruneTrafficLogs(now time.Time) error {
 	}
 	// Legacy rows written before recorded_at_ms existed only carry the
 	// DATETIME column and would otherwise be retained forever.
-	if _, err := tx.Exec("DELETE FROM traffic_logs WHERE recorded_at_ms=0 AND recorded_at<?", now.Add(-trafficLogRetention)); err != nil {
+	cutoffText := now.Add(-trafficLogRetention).In(time.Local).Format("2006-01-02 15:04:05")
+	if _, err := tx.Exec("DELETE FROM traffic_logs WHERE recorded_at_ms=0 AND recorded_at<?", cutoffText); err != nil {
 		return err
 	}
 	if _, err := tx.Exec("DELETE FROM node_site_traffic_logs WHERE recorded_at_ms<?", cutoffMS); err != nil {

@@ -554,7 +554,7 @@ func newDynamicTransportWithDialerTimeout(target *url.URL, pinnedIPs []net.IP, d
 
 	transport := &http.Transport{
 		Proxy:                 nil,
-		ForceAttemptHTTP2:     false,
+		ForceAttemptHTTP2:     true,
 		DisableKeepAlives:     true,
 		DisableCompression:    true,
 		TLSClientConfig:       secureTLSConfig(expectedHost),

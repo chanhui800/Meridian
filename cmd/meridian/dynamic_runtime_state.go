@@ -783,10 +783,13 @@ func (s *dynamicSiteState) registerCapability(token, cacheKey string, expiresAt,
 	defer s.mu.Unlock()
 	if existingToken := s.capabilityByTarget[cacheKey]; existingToken != "" {
 		key := sha256.Sum256([]byte(existingToken))
-		if entry, exists := s.capabilities[key]; exists && entry.token == existingToken && entry.cacheKey == cacheKey {
+		idleExpiry := time.Duration(s.limits.IdleExpirySeconds) * time.Second
+		if entry, exists := s.capabilities[key]; exists && entry.token == existingToken && entry.cacheKey == cacheKey && dynamicCapabilityEntryValid(entry, now, idleExpiry) {
 			entry.pendingUses++
 			s.capabilities[key] = entry
 			return existingToken, true
+		} else if exists && entry.token == existingToken && entry.pendingUses == 0 {
+			s.deleteCapabilityLocked(key, entry)
 		}
 		delete(s.capabilityByTarget, cacheKey)
 	}

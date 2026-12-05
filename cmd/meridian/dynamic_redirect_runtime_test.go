@@ -972,7 +972,7 @@ func TestDynamicRedirectRuntimeRebuildsHeadersAndCleansResponse(t *testing.T) {
 	if len(factoryPins) != 1 || factoryPins[0] != "1.1.1.1" {
 		t.Fatalf("factory pins=%v, want [1.1.1.1]", factoryPins)
 	}
-	if createdTransport == nil || createdTransport.Proxy != nil || !createdTransport.DisableKeepAlives || !createdTransport.DisableCompression || createdTransport.ForceAttemptHTTP2 || createdTransport.MaxConnsPerHost != 1 {
+	if createdTransport == nil || createdTransport.Proxy != nil || !createdTransport.DisableKeepAlives || !createdTransport.DisableCompression || !createdTransport.ForceAttemptHTTP2 || createdTransport.MaxConnsPerHost != 1 {
 		t.Fatalf("unsafe dynamic transport settings: %#v", createdTransport)
 	}
 	if createdTransport.TLSClientConfig == nil || createdTransport.TLSClientConfig.InsecureSkipVerify || createdTransport.TLSClientConfig.ServerName != "cdn.example.com" {

@@ -1646,7 +1646,7 @@ func TestSessionCookiesUseTransportSecurity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse trusted proxies: %v", err)
 	}
-	app := &App{trustedProxies: trusted}
+	app := &App{trustedProxies: trusted, panelExternalProxyEnabled: true}
 	tests := []struct {
 		name             string
 		url              string
@@ -6748,6 +6748,7 @@ func TestHostOnlyIngressOnPublicBindAllowsOnlyTrustedProxySources(t *testing.T) 
 		t.Fatal(err)
 	}
 	app.trustedProxies = []*net.IPNet{loopback}
+	app.panelExternalProxyEnabled = true
 	app.pm.SetTrustedProxies(app.trustedProxies)
 	app.pm.SetHostOnlyIngressSafe(true)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("trusted")) }))

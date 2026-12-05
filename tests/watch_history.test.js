@@ -1372,3 +1372,65 @@ test('watch history async loads are scoped to the active route and generation', 
   assert.match(history, /watchHistoryRefreshOpenDetails\(\)/);
   assert.match(history, /watchHistoryDetailItemID/);
 });
+
+test('watch history and live playback show login username and never fall back to raw hex user_id', () => {
+  const sandbox = loadWatchHistoryHelpers();
+  const hexUserID = '0123456789abcdef0123456789abcdef';
+  const resolved = {
+    id: 10,
+    title: '沙丘',
+    site_name: '主站',
+    user_name: 'alice',
+    user_id: hexUserID,
+    client_name: 'Infuse',
+  };
+  assert.equal(sandbox.watchHistoryIdentityLabel(resolved), 'alice · Infuse');
+  const resolvedCard = sandbox.watchHistoryCardHTML(resolved, 0, { source: 'live', live: true });
+  assert.match(resolvedCard, /alice · Infuse/);
+  assert.doesNotMatch(resolvedCard, new RegExp(hexUserID));
+
+  const unresolved = {
+    id: 11,
+    title: '沙丘',
+    site_name: '主站',
+    user_name: '',
+    user_id: hexUserID,
+    client_name: 'Infuse',
+  };
+  assert.equal(sandbox.watchHistoryIdentityLabel(unresolved), 'Infuse');
+  const unresolvedCard = sandbox.watchHistoryCardHTML(unresolved, 0);
+  const unresolvedDetail = sandbox.watchHistoryDetailsHTML(unresolved);
+  assert.doesNotMatch(unresolvedCard, new RegExp(hexUserID));
+  assert.doesNotMatch(unresolvedDetail, new RegExp(hexUserID));
+  assert.doesNotMatch(unresolvedDetail, /观看用户/);
+});
+
+test('path-target detected source_name replaces raw server address on cards and details while keeping fallback', () => {
+  const sandbox = loadWatchHistoryHelpers();
+  const sourceKey = 'b'.repeat(64);
+  const named = {
+    id: 21,
+    site_id: 4,
+    site_name: '通用入口',
+    source_key: sourceKey,
+    source_address: 'https://origin.example:443',
+    source_name: 'Nebula Emby',
+    title: '星际穿越',
+    media_type: 'movie',
+    match_status: 'no_confident_match',
+  };
+  for (const context of [{}, { source: 'live', live: true }]) {
+    const html = sandbox.watchHistoryCardHTML(named, 0, context);
+    assert.match(html, /目标站点/);
+    assert.match(html, /Nebula Emby/);
+    assert.doesNotMatch(html, /origin\.example/);
+  }
+  const detail = sandbox.watchHistoryDetailsHTML(named);
+  assert.match(detail, /<dt>目标站点<\/dt><dd>Nebula Emby<\/dd>/);
+  assert.doesNotMatch(detail, /origin\.example/);
+  assert.match(detail, /暂未匹配到 TMDB 资料/);
+
+  const fixed = { id: 22, site_name: '固定站点', source_name: 'Should Not Leak', title: '沙丘', media_type: 'movie' };
+  assert.doesNotMatch(sandbox.watchHistoryCardHTML(fixed, 0), /Should Not Leak/);
+  assert.doesNotMatch(sandbox.watchHistoryDetailsHTML(fixed), /Should Not Leak/);
+});

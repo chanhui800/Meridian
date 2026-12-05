@@ -31,7 +31,9 @@ type ProxyInstance struct {
 	lifecycleMu     sync.Mutex
 	closing         bool
 	activeRequests  sync.WaitGroup
+	backgroundWG    sync.WaitGroup
 	activeHTTP      map[*http.ResponseController]struct{}
+	requestSlots    chan struct{}
 	hijackedConns   map[net.Conn]struct{}
 	portServing     atomic.Bool
 	portServeFailed atomic.Bool
@@ -74,6 +76,25 @@ type ProxyInstance struct {
 	failoverState  *upstreamFailoverState
 }
 
+func (inst *ProxyInstance) acquireRequestSlot() bool {
+	if inst == nil || inst.requestSlots == nil {
+		return true
+	}
+	select {
+	case inst.requestSlots <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (inst *ProxyInstance) releaseRequestSlot() {
+	if inst == nil || inst.requestSlots == nil {
+		return
+	}
+	<-inst.requestSlots
+}
+
 // edgeSiteTrafficCounter is the stable, per-controller-site counter owned by
 // an Agent runtime. It deliberately lives outside ProxyInstance so a routing
 // bundle can be replaced without resetting counters or losing bytes from
@@ -89,10 +110,16 @@ type edgeSiteTrafficCounter struct {
 	// dashboard trend snapshot uses it to detect a flush that raced its SQLite
 	// history read and retries without double-counting the same bytes.
 	flushGeneration atomic.Uint64
-	// activeRequests tracks handlers admitted to this site generation. It is
-	// deliberately separate from pendingRequest, which counts traffic waiting
-	// for persistence and may remain non-zero after a request has completed.
+	// activeRequests tracks handlers admitted across every routing generation
+	// for this controller site. It is deliberately separate from pendingRequest,
+	// which counts traffic waiting for persistence and may remain non-zero after
+	// a request has completed. admissionMu makes slot acquisition/release atomic
+	// with the active watermark used by retired-counter GC. retired prevents a
+	// handler holding an old generation's pointer from reopening a removed gate.
+	admissionMu    sync.Mutex
+	retired        bool
 	activeRequests atomic.Int64
+	requestSlots   chan struct{}
 	epoch          uint64
 }
 
@@ -242,30 +269,76 @@ func isSiteIngressClosedError(err error) bool {
 }
 
 func (inst *ProxyInstance) beginRequest() bool {
+	counter := inst.trafficCounter
+	if counter != nil {
+		counter.admissionMu.Lock()
+		if counter.retired {
+			counter.admissionMu.Unlock()
+			return false
+		}
+	}
+	if !inst.acquireRequestSlot() {
+		if counter != nil {
+			counter.admissionMu.Unlock()
+		}
+		return false
+	}
 	inst.lifecycleMu.Lock()
-	defer inst.lifecycleMu.Unlock()
 	if inst.closing {
+		inst.lifecycleMu.Unlock()
+		inst.releaseRequestSlot()
+		if counter != nil {
+			counter.admissionMu.Unlock()
+		}
 		return false
 	}
 	inst.activeRequests.Add(1)
-	if inst.trafficCounter != nil {
-		inst.trafficCounter.activeRequests.Add(1)
+	if counter != nil {
+		counter.activeRequests.Add(1)
+	}
+	inst.lifecycleMu.Unlock()
+	if counter != nil {
+		counter.admissionMu.Unlock()
 	}
 	return true
 }
 
 func (inst *ProxyInstance) endRequest() {
-	if inst.trafficCounter != nil {
-		inst.trafficCounter.activeRequests.Add(-1)
+	counter := inst.trafficCounter
+	if counter != nil {
+		counter.admissionMu.Lock()
+	}
+	inst.releaseRequestSlot()
+	if counter != nil {
+		counter.activeRequests.Add(-1)
+		counter.admissionMu.Unlock()
 	}
 	inst.activeRequests.Done()
 }
 
 func (inst *ProxyInstance) beginHTTPRequest(w http.ResponseWriter) (*http.ResponseController, bool) {
 	controller := http.NewResponseController(w)
+	counter := inst.trafficCounter
+	if counter != nil {
+		counter.admissionMu.Lock()
+		if counter.retired {
+			counter.admissionMu.Unlock()
+			return nil, false
+		}
+	}
+	if !inst.acquireRequestSlot() {
+		if counter != nil {
+			counter.admissionMu.Unlock()
+		}
+		return nil, false
+	}
 	inst.lifecycleMu.Lock()
-	defer inst.lifecycleMu.Unlock()
 	if inst.closing {
+		inst.lifecycleMu.Unlock()
+		inst.releaseRequestSlot()
+		if counter != nil {
+			counter.admissionMu.Unlock()
+		}
 		return nil, false
 	}
 	if inst.activeHTTP == nil {
@@ -273,18 +346,31 @@ func (inst *ProxyInstance) beginHTTPRequest(w http.ResponseWriter) (*http.Respon
 	}
 	inst.activeHTTP[controller] = struct{}{}
 	inst.activeRequests.Add(1)
-	if inst.trafficCounter != nil {
-		inst.trafficCounter.activeRequests.Add(1)
+	if counter != nil {
+		counter.activeRequests.Add(1)
+	}
+	inst.lifecycleMu.Unlock()
+	if counter != nil {
+		counter.admissionMu.Unlock()
 	}
 	return controller, true
 }
 
 func (inst *ProxyInstance) endHTTPRequest(controller *http.ResponseController) {
+	counter := inst.trafficCounter
+	if counter != nil {
+		counter.admissionMu.Lock()
+	}
 	inst.lifecycleMu.Lock()
 	delete(inst.activeHTTP, controller)
 	inst.lifecycleMu.Unlock()
-	if inst.trafficCounter != nil {
-		inst.trafficCounter.activeRequests.Add(-1)
+	// Return capacity before lowering the stable counter watermark. Retired
+	// counter GC holds admissionMu while checking both values, so it cannot
+	// replace this semaphore in the middle of request completion.
+	inst.releaseRequestSlot()
+	if counter != nil {
+		counter.activeRequests.Add(-1)
+		counter.admissionMu.Unlock()
 	}
 	inst.activeRequests.Done()
 }
@@ -341,10 +427,10 @@ func (inst *ProxyInstance) shutdown(ctx context.Context) error {
 	// be closed per site. Set deadlines while holding lifecycleMu: a handler
 	// cannot unregister and let its connection be reused by another Host between
 	// the active check and the deadline change.
-	now := time.Now()
+	expired := time.Unix(1, 0)
 	for controller := range inst.activeHTTP {
-		_ = controller.SetReadDeadline(now)
-		_ = controller.SetWriteDeadline(now)
+		_ = controller.SetReadDeadline(expired)
+		_ = controller.SetWriteDeadline(expired)
 	}
 	inst.lifecycleMu.Unlock()
 
@@ -368,9 +454,12 @@ func (inst *ProxyInstance) shutdown(ctx context.Context) error {
 	}()
 	select {
 	case <-drained:
+		inst.backgroundWG.Wait()
 		inst.dynamicState.close()
 		return nil
 	case <-ctx.Done():
+		inst.activeRequests.Wait()
+		inst.backgroundWG.Wait()
 		return ctx.Err()
 	}
 }
@@ -390,9 +479,6 @@ func (inst *ProxyInstance) drain(ctx context.Context) error {
 	if inst.listener != nil {
 		_ = inst.listener.Close()
 	}
-	if inst.server != nil {
-		_ = inst.server.Close()
-	}
 	if inst.transport != nil {
 		inst.transport.CloseIdleConnections()
 	}
@@ -404,6 +490,10 @@ func (inst *ProxyInstance) drain(ctx context.Context) error {
 	}()
 	select {
 	case <-drained:
+		if inst.cancel != nil {
+			inst.cancel()
+		}
+		inst.backgroundWG.Wait()
 		if inst.dynamicState != nil {
 			inst.dynamicState.close()
 		}
@@ -414,10 +504,10 @@ func (inst *ProxyInstance) drain(ctx context.Context) error {
 		if inst.cancel != nil {
 			inst.cancel()
 		}
-		now := time.Now()
+		expired := time.Unix(1, 0)
 		for controller := range inst.activeHTTP {
-			_ = controller.SetReadDeadline(now)
-			_ = controller.SetWriteDeadline(now)
+			_ = controller.SetReadDeadline(expired)
+			_ = controller.SetWriteDeadline(expired)
 		}
 		inst.lifecycleMu.Unlock()
 		for _, conn := range connections {
@@ -427,6 +517,7 @@ func (inst *ProxyInstance) drain(ctx context.Context) error {
 		// observe the cancellation before the hot-reload caller closes the old
 		// bundle's database.
 		inst.activeRequests.Wait()
+		inst.backgroundWG.Wait()
 		if inst.dynamicState != nil {
 			inst.dynamicState.close()
 		}

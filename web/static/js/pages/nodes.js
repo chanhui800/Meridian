@@ -757,7 +757,26 @@ function renderNodes() {
   const page = document.getElementById('page-nodes');
   page.innerHTML = `<div class="console-page fleet-console">
     <header class="console-heading"><div><p class="console-eyebrow">流量出口</p><h1>节点调度</h1><p class="console-lead">管理边缘节点，为每个站点选择合适的访问出口。</p></div><button type="button" class="console-button is-primary" id="node-add"><span aria-hidden="true">＋</span>添加节点</button></header>
-    <section class="fleet-overview" aria-label="调度概览"><div><span>全局出口</span><strong id="nodes-current-exit">—</strong><small class="console-mono" id="nodes-current-exit-note">正在读取…</small></div><div><span>在线节点</span><strong id="nodes-online-summary">—</strong><small>实时 Agent 心跳</small></div><div><span>启用调度的站点</span><strong id="nodes-routes-summary">—</strong><small>其余站点使用主控入口</small></div></section>
+    <section class="fleet-overview" aria-label="调度概览">
+      <div class="fleet-kpi-card">
+        <div class="fleet-kpi-top"><span class="fleet-kpi-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M2 12h20M12 3a15.3 15.3 0 0 1 4 9 15.3 15.3 0 0 1-4 9 15.3 15.3 0 0 1-4-9 15.3 15.3 0 0 1 4-9Z"/></svg></span><span class="fleet-kpi-badge">主出口</span></div>
+        <span>全局出口</span>
+        <strong id="nodes-current-exit">—</strong>
+        <small class="console-mono" id="nodes-current-exit-note">正在读取…</small>
+      </div>
+      <div class="fleet-kpi-card">
+        <div class="fleet-kpi-top"><span class="fleet-kpi-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><polyline points="3 12 7 12 10 5 14 19 17 12 21 12"/></svg></span><span class="fleet-kpi-badge">健康</span></div>
+        <span>在线节点</span>
+        <strong id="nodes-online-summary">—</strong>
+        <small>实时 Agent 心跳</small>
+      </div>
+      <div class="fleet-kpi-card">
+        <div class="fleet-kpi-top"><span class="fleet-kpi-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="19" cy="18" r="2"/><path d="M7 12h5M14 11l3.3-3.5M14 13l3.3 3.5"/></svg></span><span class="fleet-kpi-badge">路由</span></div>
+        <span>启用调度的站点</span>
+        <strong id="nodes-routes-summary">—</strong>
+        <small>其余站点使用主控入口</small>
+      </div>
+    </section>
     <section class="fleet-policy-shell console-panel" aria-labelledby="fleet-policy-title"><div class="fleet-policy-line"><div><h2 id="fleet-policy-title">全局策略</h2><p id="node-scheduler-state">按健康状态、额度与优先级自动选择</p></div><fieldset class="fleet-policy-options"><legend class="sr-only">选择全局调度策略</legend><label><input type="radio" name="node-mode" id="node-mode-auto" value="auto" checked><span>自动择优</span></label><label><input type="radio" name="node-mode" id="node-mode-manual" value="manual"><span>固定节点</span></label></fieldset><button type="button" class="console-button" id="node-save-scheduler" disabled>保存策略</button></div><div id="node-manual-choices" class="fleet-node-choices" hidden></div></section>
     <section class="console-panel fleet-management"><div class="fleet-management-heading"><div class="fleet-tabs" role="tablist" aria-label="节点与站点管理"><button type="button" id="nodes-tab-fleet" role="tab" aria-controls="nodes-panel-fleet" aria-selected="true" tabindex="0">边缘节点<span id="nodes-fleet-count">0</span></button><button type="button" id="nodes-tab-routes" role="tab" aria-controls="nodes-panel-routes" aria-selected="false" tabindex="-1">站点路由<span id="nodes-route-count">0</span></button></div><span class="fleet-update-state" id="nodes-load-state" role="status">正在读取…</span><button type="button" class="console-button fleet-refresh" id="nodes-refresh" aria-label="刷新节点和站点路由"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5M6.2 6.2A8 8 0 0 1 19.7 12M4.3 12A8 8 0 0 0 17.8 17.8"/></svg></button></div>
       <div id="nodes-panel-fleet" role="tabpanel" aria-labelledby="nodes-tab-fleet"><div id="node-list" class="fleet-list"><div class="console-empty">正在读取节点…</div></div></div>

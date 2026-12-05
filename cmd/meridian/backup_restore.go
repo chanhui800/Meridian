@@ -125,6 +125,7 @@ type backupPanelSettings struct {
 	ListenPort          int
 	TLSEnabled          int
 	Configured          int
+	TLSDisabledReason   string
 	ACMEEmail           string
 	ACMEDNSProvider     string
 	ACMETokenCiphertext string
@@ -906,7 +907,10 @@ func (a *App) buildBackupToFile(password string, includeTLS bool) (builtBackupFi
 			if candidate.path == "" {
 				continue
 			}
-			if err := addBackupEntry(zipWriter, &files, &expandedSize, candidate.name, candidate.path); err != nil {
+			certificatePairFilesMu.RLock()
+			err := addBackupEntry(zipWriter, &files, &expandedSize, candidate.name, candidate.path)
+			certificatePairFilesMu.RUnlock()
+			if err != nil {
 				return builtBackupFile{}, fmt.Errorf("读取 %s: %w", candidate.name, err)
 			}
 		}
@@ -1476,10 +1480,25 @@ func reencryptRestoredSecrets(path string, oldJWT, oldHeaderKey, newJWT, newHead
 	}
 	defer tx.Rollback()
 	// Restoring a database must never revive a JWT issued from that snapshot,
-	// including when the destination happens to use the same JWT secret. Bump
-	// every administrator session version while the staged DB is still offline.
-	if _, err := tx.Exec(`UPDATE users SET session_version=CASE WHEN session_version<1 THEN 2 ELSE session_version+1 END`); err != nil {
+	// including when the destination happens to use the same JWT secret. Older
+	// backups predate session_version; add it before invalidating their sessions.
+	usersExist, err := backupSQLiteTableExists(tx, "users")
+	if err != nil {
 		return err
+	}
+	if usersExist {
+		hasSessionVersion, err := backupSQLiteColumnExists(tx, "users", "session_version")
+		if err != nil {
+			return err
+		}
+		if !hasSessionVersion {
+			if _, err := tx.Exec(`ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 1`); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec(`UPDATE users SET session_version=CASE WHEN session_version<1 THEN 2 ELSE session_version+1 END`); err != nil {
+			return err
+		}
 	}
 	rows, err := tx.Query("SELECT id, target_url, upstream_headers FROM sites WHERE upstream_headers <> '' AND upstream_headers <> '[]'")
 	if err != nil {
@@ -1527,6 +1546,10 @@ func reencryptRestoredSecrets(path string, oldJWT, oldHeaderKey, newJWT, newHead
 		}
 		updates = append(updates, update{id: id, raw: string(encoded)})
 	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
 	if err := rows.Close(); err != nil {
 		return err
 	}
@@ -1535,22 +1558,34 @@ func reencryptRestoredSecrets(path string, oldJWT, oldHeaderKey, newJWT, newHead
 			return err
 		}
 	}
-	var telegramCiphertext string
-	err = tx.QueryRow("SELECT bot_token_ciphertext FROM telegram_report_settings WHERE id=1").Scan(&telegramCiphertext)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	telegramTableExists, err := backupSQLiteTableExists(tx, "telegram_report_settings")
+	if err != nil {
 		return err
 	}
-	if telegramCiphertext != "" {
-		token, err := decryptTelegramBotTokenWithSecret(telegramCiphertext, oldJWT)
+	if telegramTableExists {
+		hasTokenColumn, err := backupSQLiteColumnExists(tx, "telegram_report_settings", "bot_token_ciphertext")
 		if err != nil {
-			return fmt.Errorf("无法解密 Telegram Bot Token: %w", err)
-		}
-		migrated, err := encryptTelegramBotTokenWithSecret(token, newJWT)
-		if err != nil {
-			return fmt.Errorf("无法迁移 Telegram Bot Token: %w", err)
-		}
-		if _, err := tx.Exec("UPDATE telegram_report_settings SET bot_token_ciphertext=? WHERE id=1", migrated); err != nil {
 			return err
+		}
+		if hasTokenColumn {
+			var telegramCiphertext string
+			err = tx.QueryRow("SELECT bot_token_ciphertext FROM telegram_report_settings WHERE id=1").Scan(&telegramCiphertext)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if telegramCiphertext != "" {
+				token, err := decryptTelegramBotTokenWithSecret(telegramCiphertext, oldJWT)
+				if err != nil {
+					return fmt.Errorf("无法解密 Telegram Bot Token: %w", err)
+				}
+				migrated, err := encryptTelegramBotTokenWithSecret(token, newJWT)
+				if err != nil {
+					return fmt.Errorf("无法迁移 Telegram Bot Token: %w", err)
+				}
+				if _, err := tx.Exec("UPDATE telegram_report_settings SET bot_token_ciphertext=? WHERE id=1", migrated); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	hasACMEToken, err := backupSQLiteColumnExists(tx, "panel_settings", "acme_token_ciphertext")
@@ -1640,6 +1675,10 @@ func reencryptRestoredSecrets(path string, oldJWT, oldHeaderKey, newJWT, newHead
 			}
 			updates = append(updates, probeUpdate{id: item.id, ciphertext: migrated})
 		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
 		if err := rows.Close(); err != nil {
 			return err
 		}
@@ -1684,6 +1723,10 @@ func reencryptRestoredSecrets(path string, oldJWT, oldHeaderKey, newJWT, newHead
 				return fmt.Errorf("无法迁移观看历史 Token: %w", err)
 			}
 			updates = append(updates, watchTokenUpdate{id: item.id, ciphertext: migrated})
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
 		}
 		if err := rows.Close(); err != nil {
 			return err
@@ -1746,6 +1789,10 @@ func reencryptRestoredSecrets(path string, oldJWT, oldHeaderKey, newJWT, newHead
 			}
 			updates = append(updates, inboxTokenUpdate{id: id, payload: string(encoded)})
 		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
 		if err := rows.Close(); err != nil {
 			return err
 		}
@@ -1776,6 +1823,20 @@ func backupSQLiteColumnExists(queryer interface {
 		if name == columnName {
 			return true, nil
 		}
+	}
+	return false, rows.Err()
+}
+
+func backupSQLiteTableExists(queryer interface {
+	Query(string, ...any) (*sql.Rows, error)
+}, tableName string) (bool, error) {
+	rows, err := queryer.Query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1", tableName)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	if rows.Next() {
+		return true, nil
 	}
 	return false, rows.Err()
 }
@@ -1818,6 +1879,7 @@ func backupHasJWTProtectedTokenFile(path string) (bool, error) {
 	// ephemeral JWT secret would be unrecoverable after the next restart
 	// rotates that secret, so they must trip the same guard.
 	for _, protected := range []struct{ table, column string }{
+		{table: "panel_settings", column: "acme_token_ciphertext"},
 		{table: "control_nodes", column: "probe_secret_ciphertext"},
 		{table: "watch_sessions", column: "token_ciphertext"},
 		{table: "watch_history_inbox", column: "payload_json"},
@@ -1863,9 +1925,9 @@ func readBackupPanelSettings(db *sql.DB) (*backupPanelSettings, error) {
 		return nil, err
 	}
 	var settings backupPanelSettings
-	err := db.QueryRow(`SELECT panel_domain, route_domain, listen_port, tls_enabled, configured,
+	err := db.QueryRow(`SELECT panel_domain, route_domain, listen_port, tls_enabled, configured, tls_disabled_reason,
 		acme_email, acme_dns_provider, acme_token_ciphertext, acme_staging FROM panel_settings WHERE id=1`).Scan(
-		&settings.PanelDomain, &settings.RouteDomain, &settings.ListenPort, &settings.TLSEnabled, &settings.Configured,
+		&settings.PanelDomain, &settings.RouteDomain, &settings.ListenPort, &settings.TLSEnabled, &settings.Configured, &settings.TLSDisabledReason,
 		&settings.ACMEEmail, &settings.ACMEDNSProvider, &settings.ACMETokenCiphertext, &settings.ACMEStaging,
 	)
 	if err != nil {
@@ -1883,6 +1945,7 @@ func ensureBackupPanelACMEColumns(db *sql.DB) error {
 		{"acme_dns_provider", "TEXT NOT NULL DEFAULT 'cloudflare'"},
 		{"acme_token_ciphertext", "TEXT NOT NULL DEFAULT ''"},
 		{"acme_staging", "INTEGER NOT NULL DEFAULT 0"},
+		{"tls_disabled_reason", "TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, column := range columns {
 		exists, err := backupSQLiteColumnExists(db, "panel_settings", column.name)
@@ -1911,9 +1974,9 @@ func preserveBackupPanelSettings(path string, settings *backupPanelSettings) err
 	if err := ensureBackupPanelACMEColumns(db); err != nil {
 		return err
 	}
-	_, err = db.Exec(`UPDATE panel_settings SET panel_domain=?, route_domain=?, listen_port=?, tls_enabled=?, configured=?,
+	_, err = db.Exec(`UPDATE panel_settings SET panel_domain=?, route_domain=?, listen_port=?, tls_enabled=?, configured=?, tls_disabled_reason=?,
 		acme_email=?, acme_dns_provider=?, acme_token_ciphertext=?, acme_staging=?, updated_at=CURRENT_TIMESTAMP WHERE id=1`,
-		settings.PanelDomain, settings.RouteDomain, settings.ListenPort, settings.TLSEnabled, settings.Configured,
+		settings.PanelDomain, settings.RouteDomain, settings.ListenPort, settings.TLSEnabled, settings.Configured, settings.TLSDisabledReason,
 		settings.ACMEEmail, settings.ACMEDNSProvider, settings.ACMETokenCiphertext, settings.ACMEStaging)
 	return err
 }
@@ -2808,6 +2871,10 @@ func applyPendingRestore(dbPath string) (*restoreAppliedState, error) {
 			}
 			_ = os.RemoveAll(rollback) // #nosec G703 G304 -- fixed rollback suffix path.
 			_ = os.RemoveAll(pending)  // #nosec G703 G304 -- fixed pending suffix path.
+		} else if !rollbackReady {
+			// No applied marker was written, so live state has not been touched.
+			// Discard a partial snapshot and retain pending for a clean retry.
+			_ = os.RemoveAll(rollback) // #nosec G703 G304 -- fixed rollback suffix path.
 		}
 	}()
 	for _, suffix := range []string{"", "-wal", "-shm"} {
@@ -2825,7 +2892,6 @@ func applyPendingRestore(dbPath string) (*restoreAppliedState, error) {
 	if err := writePrivateFileAtomic(filepath.Join(rollback, "restore.json"), markerData); err != nil { // #nosec G703 G304 -- rollback is the fixed restore directory.
 		return nil, err
 	}
-	rollbackReady = true
 	if markerIncludesTLS(marker) {
 		if err := snapshotTLSNamespace(dbPath, rollback); err != nil {
 			return nil, err
@@ -2837,6 +2903,10 @@ func applyPendingRestore(dbPath string) (*restoreAppliedState, error) {
 	if err := writePrivateFileAtomic(appliedMarker, []byte("pending validation\n")); err != nil { // #nosec G703 G304 -- fixed restore marker suffix.
 		return nil, err
 	}
+	// Only the complete database and TLS snapshot plus the durable applied
+	// marker authorize rollback. Failures before this point leave the live DB
+	// and TLS namespace untouched.
+	rollbackReady = true
 	if markerIncludesTLS(marker) {
 		if err := replaceTLSNamespaceWithPending(dbPath); err != nil {
 			return nil, err

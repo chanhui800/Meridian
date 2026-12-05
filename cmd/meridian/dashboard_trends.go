@@ -59,6 +59,7 @@ func (pm *ProxyManager) cacheDashboardTrend(key string, response *dashboardTrend
 
 type dashboardTrendPoint struct {
 	TimestampMS       int64                         `json:"timestamp_ms"`
+	BucketEndMS       int64                         `json:"bucket_end_ms,omitempty"`
 	Traffic           int64                         `json:"traffic_bytes"`
 	BytesIn           int64                         `json:"bytes_in"`
 	BytesOut          int64                         `json:"bytes_out"`
@@ -66,7 +67,29 @@ type dashboardTrendPoint struct {
 	DownloadBPS       float64                       `json:"download_bps"`
 	UploadBPS         float64                       `json:"upload_bps"`
 	SpeedUnavailable  bool                          `json:"speed_unavailable,omitempty"`
+	UnavailableSites  int                           `json:"unavailable_sites,omitempty"`
+	TotalAgentSites   int                           `json:"total_agent_sites,omitempty"`
 	SiteContributions map[int64]dashboardTrendPoint `json:"site_contributions,omitempty"`
+}
+
+// dashboardTrendSummary provides server-authoritative aggregate KPIs for the
+// active range so the dashboard summary bar stays consistent with the plotted
+// points and top KPI cards across all tabs.
+type dashboardTrendSummary struct {
+	TotalTraffic       int64   `json:"total_traffic"`
+	TotalBytesIn       int64   `json:"total_bytes_in"`
+	TotalBytesOut      int64   `json:"total_bytes_out"`
+	TotalRequests      int64   `json:"total_requests"`
+	PeakDownloadBPS    float64 `json:"peak_download_bps"`
+	PeakUploadBPS      float64 `json:"peak_upload_bps"`
+	AvgDownloadBPS     float64 `json:"avg_download_bps"`
+	AvgUploadBPS       float64 `json:"avg_upload_bps"`
+	CurrentDownloadBPS float64 `json:"current_download_bps"`
+	CurrentUploadBPS   float64 `json:"current_upload_bps"`
+	PeakRequests       int64   `json:"peak_requests"`
+	PeakTraffic        int64   `json:"peak_traffic"`
+	UnavailableSites   int     `json:"unavailable_sites,omitempty"`
+	TotalAgentSites    int     `json:"total_agent_sites,omitempty"`
 }
 
 // dashboardTrendBaseline is the last cumulative Agent counter that is
@@ -83,6 +106,7 @@ type dashboardTrendBaseline struct {
 type dashboardTrendsResponse struct {
 	SiteID         string `json:"site_id"`
 	Range          string `json:"range"`
+	Mode           string `json:"mode"`
 	BillingMode    string `json:"billing_mode"`
 	TimezoneOffset int    `json:"timezone_offset_minutes"`
 	StartMS        int64  `json:"start_ms"`
@@ -95,11 +119,20 @@ type dashboardTrendsResponse struct {
 	// fallback from a durable live baseline when merging the client tail.
 	LiveBaselines    map[int64]dashboardTrendBaseline `json:"live_baselines"`
 	BucketSeconds    int64                            `json:"bucket_seconds"`
+	Summary          dashboardTrendSummary            `json:"summary"`
 	Points           []dashboardTrendPoint            `json:"points"`
 	SiteSeries       []dashboardTrendSite             `json:"site_series"`
 	RealtimePoints   []dashboardTrendPoint            `json:"realtime_points"`
 	RealtimeEpoch    string                           `json:"realtime_epoch,omitempty"`
 	RealtimeRevision uint64                           `json:"realtime_revision,omitempty"`
+}
+
+type dashboardTrendValidationError struct {
+	message string
+}
+
+func (e dashboardTrendValidationError) Error() string {
+	return e.message
 }
 
 var errDashboardTrendPolicyChanged = errors.New("traffic billing policy changed during dashboard sampling")
@@ -169,14 +202,14 @@ func dashboardTrendWindowWithLocation(name string, now, customStart, customEnd t
 		start := customStart.In(location).Truncate(time.Minute)
 		end := customEnd.In(location).Truncate(time.Minute)
 		if start.IsZero() || end.IsZero() {
-			return "", time.Time{}, time.Time{}, 0, errors.New("custom trend range requires start and end")
+			return "", time.Time{}, time.Time{}, 0, dashboardTrendValidationError{message: "custom trend range requires start and end"}
 		}
 		if !end.After(start) {
-			return "", time.Time{}, time.Time{}, 0, errors.New("custom trend range end must be after start")
+			return "", time.Time{}, time.Time{}, 0, dashboardTrendValidationError{message: "custom trend range end must be after start"}
 		}
 		const maxCustomDuration = 366 * 24 * time.Hour
 		if end.Sub(start) > maxCustomDuration {
-			return "", time.Time{}, time.Time{}, 0, errors.New("custom trend range cannot exceed 366 days")
+			return "", time.Time{}, time.Time{}, 0, dashboardTrendValidationError{message: "custom trend range cannot exceed 366 days"}
 		}
 		// Keep the response compact while preserving minute precision for short
 		// windows. The largest range returns at most roughly 720 points.
@@ -191,11 +224,15 @@ func dashboardTrendWindowWithLocation(name string, now, customStart, customEnd t
 		}
 		return name, start, end, bucket, nil
 	default:
-		return "", time.Time{}, time.Time{}, 0, errors.New("invalid dashboard trend range")
+		return "", time.Time{}, time.Time{}, 0, dashboardTrendValidationError{message: "invalid dashboard trend range"}
 	}
 	localNow := now.In(location)
-	seconds := int64(bucket / time.Second)
-	bucketStart := time.Unix((localNow.Unix()/seconds)*seconds, 0).In(location)
+	dayStart := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, location)
+	elapsedToday := localNow.Sub(dayStart)
+	if elapsedToday < 0 {
+		elapsedToday = 0
+	}
+	bucketStart := dayStart.Add((elapsedToday / bucket) * bucket)
 	end := bucketStart.Add(bucket)
 	start := end.Add(-duration)
 	return name, start, end, bucket, nil
@@ -313,8 +350,19 @@ func dashboardTrendPoints(start, end time.Time, bucket time.Duration, rangeName 
 		count = 1
 	}
 	points := make([]dashboardTrendPoint, count)
+	endMS := end.UnixMilli()
 	for i := range points {
-		points[i].TimestampMS = start.Add(time.Duration(i) * bucket).UnixMilli()
+		bStart := start.Add(time.Duration(i) * bucket)
+		bEnd := start.Add(time.Duration(i+1) * bucket)
+		if bEnd.After(end) {
+			bEnd = end
+		}
+		points[i].TimestampMS = bStart.UnixMilli()
+		if bEndMS := bEnd.UnixMilli(); bEndMS > points[i].TimestampMS {
+			points[i].BucketEndMS = bEndMS
+		} else {
+			points[i].BucketEndMS = endMS
+		}
 	}
 	bucketMS := bucket.Milliseconds()
 	if bucketMS <= 0 {
@@ -355,13 +403,15 @@ func dashboardTrendPoints(start, end time.Time, bucket time.Duration, rangeName 
 				seconds = end.Sub(bucketStart).Seconds()
 			}
 		} else if !current.Before(bucketStart) && current.Before(bucketStart.Add(bucket)) {
-			// The final bucket is still accumulating. Every range except custom
-			// aligns its last bucket around the current wall-clock bucket, so
-			// dividing its partial bytes by the full bucket understates the live
-			// rate — by 3x at 14:20 on the day range and by up to ~120x on the
-			// month range. The custom branch above and the client both divide by
-			// the elapsed time, so this branch has to match.
+			// The final bucket is still accumulating. Clamp the denominator to
+			// at least 60 seconds (matching the 1-minute ledger granularity) so
+			// a report arriving 1 second past an hour/minute boundary cannot
+			// produce an artificial 5x-60x speed spike.
 			elapsed := current.Sub(bucketStart).Seconds()
+			const minPartialBucketSeconds = 60.0
+			if elapsed < minPartialBucketSeconds {
+				elapsed = minPartialBucketSeconds
+			}
 			if elapsed < seconds {
 				seconds = elapsed
 			}
@@ -422,26 +472,33 @@ func (pm *ProxyManager) dashboardTrendsWithCurrentPolicy(siteID *int64, rangeNam
 	var customStart, customEnd time.Time
 	if len(customWindow) > 0 {
 		if len(customWindow) != 2 {
-			return nil, errors.New("custom trend range requires start and end")
+			return nil, dashboardTrendValidationError{message: "custom trend range requires start and end"}
 		}
 		customStart, customEnd = customWindow[0], customWindow[1]
 	}
-	name, start, end, bucket, err := dashboardTrendWindowWithLocation(rangeName, time.Now(), customStart, customEnd, trendLocation)
+	now := time.Now()
+	name, start, end, bucket, err := dashboardTrendWindowWithLocation(rangeName, now, customStart, customEnd, trendLocation)
 	if err != nil {
 		return nil, err
 	}
-	now := time.Now()
 	siteKey := "all"
 	if siteID != nil {
 		siteKey = strconv.FormatInt(*siteID, 10)
 	}
-	cacheKey := fmt.Sprintf("%p|%s|%s|%s|%d|%d|%d|%d", pm.database, siteKey, name, trafficBillingModeLabel(billingMode), start.UnixMilli(), end.UnixMilli(), bucket/time.Second, settings.ScheduleTimezone)
-	cacheTTL := 30 * time.Second
-	if strings.EqualFold(name, "realtime") {
-		cacheTTL = 3 * time.Second
+	dbVersion := pm.database.trafficTotalsVersionKey()
+	cacheKey := ""
+	if dbVersion != "" {
+		cacheKey = fmt.Sprintf("%p|%s|%s|%s|%s|%d|%d|%d|%d", pm.database, dbVersion, siteKey, name, trafficBillingModeLabel(billingMode), start.UnixMilli(), end.UnixMilli(), bucket/time.Second, settings.ScheduleTimezone)
 	}
-	if cached := pm.dashboardTrendCached(cacheKey, now); cached != nil {
-		return pm.dashboardTrendWithRealtimeWindow(cached, siteID)
+	isLiveWindow := !now.Before(start) && now.Before(end)
+	cacheTTL := 30 * time.Second
+	if strings.EqualFold(name, "realtime") || isLiveWindow {
+		cacheTTL = 2 * time.Second
+	}
+	if cacheKey != "" {
+		if cached := pm.dashboardTrendCached(cacheKey, now); cached != nil {
+			return pm.dashboardTrendWithRealtimeWindow(cached, siteID)
+		}
 	}
 	var pendingBySite map[int64]dashboardPendingTraffic
 	var localBaselines map[int64]dashboardTrendBaseline
@@ -456,6 +513,20 @@ func (pm *ProxyManager) dashboardTrendsWithCurrentPolicy(siteID *int64, rangeNam
 		}
 		if attempt == 2 || pm.dashboardTrendGenerationsMatch(siteID, generations) {
 			break
+		}
+	}
+	if isLiveWindow {
+		if nodeLiveBySite, liveErr := pm.database.NodeSiteLiveTrafficSnapshot(now); liveErr == nil {
+			for liveSiteID, live := range nodeLiveBySite {
+				if siteID != nil && *siteID != liveSiteID {
+					continue
+				}
+				if pendingRequests := nodeLivePendingRequests(live); pendingRequests > 0 {
+					entry := pendingBySite[liveSiteID]
+					entry.Requests = saturatingAddInt64(entry.Requests, pendingRequests)
+					pendingBySite[liveSiteID] = entry
+				}
+			}
 		}
 	}
 	sites, err := pm.database.ListSites()
@@ -519,6 +590,10 @@ func (pm *ProxyManager) dashboardTrendsWithCurrentPolicy(siteID *int64, rangeNam
 			asOfMS = baseline.SampledAtMS
 		}
 	}
+	mode := "history"
+	if name == "realtime" {
+		mode = "realtime"
+	}
 	response := &dashboardTrendsResponse{
 		SiteID: func() string {
 			if siteID == nil {
@@ -527,6 +602,7 @@ func (pm *ProxyManager) dashboardTrendsWithCurrentPolicy(siteID *int64, rangeNam
 			return strconv.FormatInt(*siteID, 10)
 		}(),
 		Range:          name,
+		Mode:           mode,
 		BillingMode:    trafficBillingModeLabel(billingMode),
 		TimezoneOffset: settings.ScheduleTimezone,
 		StartMS:        start.UnixMilli(),
@@ -534,6 +610,7 @@ func (pm *ProxyManager) dashboardTrendsWithCurrentPolicy(siteID *int64, rangeNam
 		AsOfMS:         asOfMS,
 		LiveBaselines:  liveBaselines,
 		BucketSeconds:  int64(bucket / time.Second),
+		Summary:        computeDashboardTrendSummary(points, start, end, now, false),
 		Points:         points,
 		SiteSeries:     siteSeries,
 	}
@@ -541,8 +618,69 @@ func (pm *ProxyManager) dashboardTrendsWithCurrentPolicy(siteID *int64, rangeNam
 	if err != nil {
 		return nil, err
 	}
-	pm.cacheDashboardTrend(cacheKey, response, now.Add(cacheTTL))
+	if cacheKey != "" {
+		pm.cacheDashboardTrend(cacheKey, response, now.Add(cacheTTL))
+	}
 	return response, nil
+}
+
+func computeDashboardTrendSummary(points []dashboardTrendPoint, start, end, now time.Time, realtime bool) dashboardTrendSummary {
+	var summary dashboardTrendSummary
+	if len(points) == 0 {
+		return summary
+	}
+	var validSpeedCount int
+	var sumDownBPS, sumUpBPS float64
+	for _, point := range points {
+		summary.TotalTraffic = saturatingAddInt64(summary.TotalTraffic, point.Traffic)
+		summary.TotalBytesIn = saturatingAddInt64(summary.TotalBytesIn, point.BytesIn)
+		summary.TotalBytesOut = saturatingAddInt64(summary.TotalBytesOut, point.BytesOut)
+		summary.TotalRequests = saturatingAddInt64(summary.TotalRequests, point.Requests)
+		if point.Requests > summary.PeakRequests {
+			summary.PeakRequests = point.Requests
+		}
+		if point.Traffic > summary.PeakTraffic {
+			summary.PeakTraffic = point.Traffic
+		}
+		if !point.SpeedUnavailable {
+			validSpeedCount++
+			sumDownBPS += point.DownloadBPS
+			sumUpBPS += point.UploadBPS
+			if point.DownloadBPS > summary.PeakDownloadBPS {
+				summary.PeakDownloadBPS = point.DownloadBPS
+			}
+			if point.UploadBPS > summary.PeakUploadBPS {
+				summary.PeakUploadBPS = point.UploadBPS
+			}
+		}
+	}
+	last := points[len(points)-1]
+	summary.CurrentDownloadBPS = last.DownloadBPS
+	summary.CurrentUploadBPS = last.UploadBPS
+	summary.UnavailableSites = last.UnavailableSites
+	summary.TotalAgentSites = last.TotalAgentSites
+	if realtime {
+		if validSpeedCount > 0 {
+			summary.AvgDownloadBPS = sumDownBPS / float64(validSpeedCount)
+			summary.AvgUploadBPS = sumUpBPS / float64(validSpeedCount)
+		}
+		return summary
+	}
+	effectiveSeconds := end.Sub(start).Seconds()
+	if !now.Before(start) && now.Before(end) {
+		elapsed := now.Sub(start).Seconds()
+		if elapsed < 60 {
+			elapsed = 60
+		}
+		if elapsed < effectiveSeconds {
+			effectiveSeconds = elapsed
+		}
+	}
+	if effectiveSeconds > 0 {
+		summary.AvgDownloadBPS = float64(summary.TotalBytesOut) / effectiveSeconds
+		summary.AvgUploadBPS = float64(summary.TotalBytesIn) / effectiveSeconds
+	}
+	return summary
 }
 
 func (pm *ProxyManager) dashboardTrendWithRealtimeWindow(response *dashboardTrendsResponse, siteID *int64) (*dashboardTrendsResponse, error) {
@@ -556,6 +694,9 @@ func (pm *ProxyManager) dashboardTrendWithRealtimeWindow(response *dashboardTren
 	current := *response
 	current.RealtimePoints = window.Points
 	current.RealtimeEpoch, current.RealtimeRevision = window.Epoch, window.Revision
+	if current.Mode == "realtime" {
+		current.Summary = computeDashboardTrendSummary(window.Points, time.Time{}, time.Time{}, time.Time{}, true)
+	}
 	return &current, nil
 }
 
@@ -609,7 +750,12 @@ func (a *App) handleDashboardTrends(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
 	trend, err := a.pm.dashboardTrends(siteID, rangeName, customWindow...)
 	if err != nil {
-		a.jsonErr(w, http.StatusBadRequest, err.Error())
+		var validationErr dashboardTrendValidationError
+		if errors.As(err, &validationErr) {
+			a.jsonErr(w, http.StatusBadRequest, validationErr.Error())
+			return
+		}
+		a.jsonErr(w, http.StatusInternalServerError, "load dashboard trends failed")
 		return
 	}
 	if elapsed := time.Since(started); elapsed > 500*time.Millisecond {

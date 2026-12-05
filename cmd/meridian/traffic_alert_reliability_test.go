@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -14,7 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -201,6 +202,22 @@ func TestTelegramAlertStaleFailureCannotInvalidateNewReservation(t *testing.T) {
 	}
 }
 
+const trafficAlertArithmeticReady = "entered alert handler with an accepted tiny quota"
+
+type trafficAlertArithmeticOutput struct {
+	buffer bytes.Buffer
+	ready  chan struct{}
+	once   sync.Once
+}
+
+func (output *trafficAlertArithmeticOutput) Write(payload []byte) (int, error) {
+	written, err := output.buffer.Write(payload)
+	if bytes.Contains(output.buffer.Bytes(), []byte(trafficAlertArithmeticReady)) {
+		output.once.Do(func() { close(output.ready) })
+	}
+	return written, err
+}
+
 func TestTelegramAlertArithmeticRemainsBoundedForTinyQuota(t *testing.T) {
 	if os.Getenv("MERIDIAN_ALERT_BUCKET_TEST_CHILD") == "1" {
 		database, err := openDB(os.Getenv("MERIDIAN_ALERT_BUCKET_TEST_DB"))
@@ -221,7 +238,12 @@ func TestTelegramAlertArithmeticRemainsBoundedForTinyQuota(t *testing.T) {
 		if _, err := database.UpdateControlNode(node.ID, input, true, now); err != nil {
 			t.Fatal(err)
 		}
-		fmt.Println("entered alert handler with an accepted tiny quota")
+		fmt.Println(trafficAlertArithmeticReady)
+		// The parent starts the calculation deadline before allowing the handler
+		// to run. Database setup must not consume this bounded-work budget.
+		if _, err := io.ReadFull(os.Stdin, make([]byte, 1)); err != nil {
+			t.Fatalf("parent did not permit the calculation: %v", err)
+		}
 		response := httptest.NewRecorder()
 		(&App{db: database}).handleTelegramTrafficAlerts(response, httptest.NewRequest(http.MethodGet, "/api/telegram-alerts", nil))
 		if response.Code != http.StatusOK {
@@ -233,21 +255,62 @@ func TestTelegramAlertArithmeticRemainsBoundedForTinyQuota(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	child := exec.CommandContext(ctx, binary, "-test.run=^TestTelegramAlertArithmeticRemainsBoundedForTinyQuota$", "-test.v")
 	child.Env = append(os.Environ(), "MERIDIAN_ALERT_BUCKET_TEST_CHILD=1",
 		"MERIDIAN_ALERT_BUCKET_TEST_DB="+filepath.Join(t.TempDir(), "fixture.db"),
 		"GORACE="+os.Getenv("GORACE")+" atexit_sleep_ms=0")
-	output, runErr := child.CombinedOutput()
-	if !strings.Contains(string(output), "entered alert handler with an accepted tiny quota") {
-		t.Fatalf("fixture did not reach handler: %v\n%s", runErr, output)
+	input, err := child.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
 	}
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		t.Fatalf("alert calculation exhausted the isolated process deadline\n%s", output)
+	defer input.Close()
+	output := &trafficAlertArithmeticOutput{ready: make(chan struct{})}
+	// Identical stdout/stderr writers are called serially by os/exec. Read the
+	// buffer only after Wait has joined its output-copy goroutine.
+	child.Stdout, child.Stderr = output, output
+	child.WaitDelay = time.Second
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
 	}
-	if runErr != nil {
-		t.Fatalf("alert fixture failed: %v\n%s", runErr, output)
+	done := make(chan error, 1)
+	go func() { done <- child.Wait() }()
+	setupTimer := time.NewTimer(time.Minute)
+	defer setupTimer.Stop()
+	select {
+	case <-output.ready:
+	case runErr := <-done:
+		t.Fatalf("fixture did not reach handler: %v\n%s", runErr, output.buffer.String())
+	case <-setupTimer.C:
+		cancel()
+		runErr := <-done
+		t.Fatalf("fixture setup exhausted its independent deadline: %v\n%s", runErr, output.buffer.String())
+	case <-ctx.Done():
+		<-done
+		t.Fatalf("fixture setup canceled: %v\n%s", ctx.Err(), output.buffer.String())
+	}
+	setupTimer.Stop()
+	calculationTimer := time.NewTimer(3 * time.Second)
+	defer calculationTimer.Stop()
+	if _, err := input.Write([]byte{1}); err != nil {
+		cancel()
+		runErr := <-done
+		t.Fatalf("start alert calculation: %v; fixture: %v\n%s", err, runErr, output.buffer.String())
+	}
+	_ = input.Close()
+	select {
+	case runErr := <-done:
+		if runErr != nil {
+			t.Fatalf("alert fixture failed: %v\n%s", runErr, output.buffer.String())
+		}
+	case <-calculationTimer.C:
+		cancel()
+		<-done
+		t.Fatalf("alert calculation exhausted the isolated 3-second deadline\n%s", output.buffer.String())
+	case <-ctx.Done():
+		<-done
+		t.Fatalf("alert calculation canceled: %v\n%s", ctx.Err(), output.buffer.String())
 	}
 }
 

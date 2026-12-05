@@ -928,6 +928,23 @@ func (m *panelCertificateManager) attachDB(db *DB) {
 	m.mu.Unlock()
 }
 
+func readCertificatePairFilesLocked(certFile, keyFile string) ([]byte, []byte, error, error) {
+	if certFile == "" || keyFile == "" {
+		return nil, nil, os.ErrNotExist, os.ErrNotExist
+	}
+	if filepath.Dir(certFile) == filepath.Dir(keyFile) {
+		if directory, err := filepath.EvalSymlinks(filepath.Dir(certFile)); err == nil {
+			certFile = filepath.Join(directory, filepath.Base(certFile))
+			keyFile = filepath.Join(directory, filepath.Base(keyFile))
+		} else if errors.Is(err, os.ErrNotExist) {
+			return nil, nil, err, err
+		}
+	}
+	certPEM, certErr := os.ReadFile(certFile) // #nosec G304 G703 -- certFile is a manager-owned TLS path captured at construction.
+	keyPEM, keyErr := os.ReadFile(keyFile)    // #nosec G304 G703 -- keyFile is a manager-owned TLS path captured at construction.
+	return certPEM, keyPEM, certErr, keyErr
+}
+
 func (m *panelCertificateManager) status(settings PanelSettings, activePanelDomain, activeRouteDomain string, activeListenPort int, tlsEnabled bool) panelCertificateStatus {
 	status := panelCertificateStatus{
 		Available:          m != nil && m.certFile != "" && m.keyFile != "",
@@ -952,9 +969,11 @@ func (m *panelCertificateManager) status(settings PanelSettings, activePanelDoma
 	// panel handshakes whenever a status poll hit a slow disk.
 	m.mu.Lock()
 	status.Issuing = m.issuing
-	certFile, _ := m.panelPairPaths()
+	certFile, keyFile := m.panelPairPaths()
 	m.mu.Unlock()
-	data, err := os.ReadFile(certFile) // #nosec G304 G703 -- certFile is an administrator-configured TLS path captured when the certificate manager is created, never an HTTP request value.
+	certificatePairFilesMu.RLock()
+	data, keyPEM, err, keyErr := readCertificatePairFilesLocked(certFile, keyFile)
+	certificatePairFilesMu.RUnlock()
 	if err != nil {
 		return status
 	}
@@ -982,10 +1001,15 @@ func (m *panelCertificateManager) status(settings PanelSettings, activePanelDoma
 	status.CertificateMatchesRouteWildcard = certificateHasExactDNSName(certificate, wildcardDomain)
 	now := time.Now()
 	timeValid := !now.Before(certificate.NotBefore) && now.Before(certificate.NotAfter)
+	keyPairValid := keyErr == nil
+	if keyPairValid {
+		_, pairErr := tls.X509KeyPair(data, keyPEM)
+		keyPairValid = pairErr == nil
+	}
 	chainValid := configuredPanelDomain != "" && status.CertificateMatchesRouteWildcard &&
-		verifyCertificateChainForHost(certFile, configuredPanelDomain) == nil &&
-		verifyCertificateChainForHost(certFile, routeProbeHost) == nil
-	status.CertificateValid = timeValid && chainValid
+		verifyCertificateChainPEMForHost(data, configuredPanelDomain, nil) == nil &&
+		verifyCertificateChainPEMForHost(data, routeProbeHost, nil) == nil
+	status.CertificateValid = timeValid && chainValid && keyPairValid
 	status.Subject = certificate.Subject.CommonName
 	status.ExpiresAt = certificate.NotAfter.UTC().Format(time.RFC3339)
 	days := int(time.Until(certificate.NotAfter).Hours() / 24)
@@ -1219,6 +1243,7 @@ func (m *panelCertificateManager) tlsConfig(enabled bool) (*tls.Config, bool, er
 	}
 	return &tls.Config{
 		MinVersion: tls.VersionTLS12,
+		NextProtos: []string{"h2", "http/1.1"},
 		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 			m.mu.Lock()
 			defer m.mu.Unlock()
@@ -1244,6 +1269,10 @@ func validatePanelCertificateRequest(email, token string) error {
 }
 
 func (m *panelCertificateManager) issueCloudflare(ctx context.Context, email, token, panelDomain, routeDomain string, staging bool) (*issuedPanelCertificate, error) {
+	return m.issueCloudflareWithCommit(ctx, email, token, panelDomain, routeDomain, staging, nil)
+}
+
+func (m *panelCertificateManager) issueCloudflareWithCommit(ctx context.Context, email, token, panelDomain, routeDomain string, staging bool, onIssued func(*issuedPanelCertificate) error) (*issuedPanelCertificate, error) {
 	settings, err := normalizeManagedPanelSettings(panelDomain, routeDomain)
 	if err != nil {
 		return nil, err
@@ -1254,7 +1283,7 @@ func (m *panelCertificateManager) issueCloudflare(ctx context.Context, email, to
 	// therefore outside the wildcard's coverage. Edge nodes obtain their own
 	// per-node certificate through the renewal path and never receive this key.
 	identifiers := panelCertificateIdentifiers(settings)
-	return m.issueCloudflareForIdentifiers(ctx, email, token, settings.RouteDomain, identifiers, staging)
+	return m.issueCloudflareForIdentifiersWithOptions(ctx, email, token, settings.RouteDomain, identifiers, staging, true, onIssued)
 }
 
 // reusableCertificateForIdentifiers returns the currently installed panel
@@ -1269,8 +1298,10 @@ func (m *panelCertificateManager) reusableCertificateForIdentifiers(identifiers 
 	m.mu.Lock()
 	certFile, keyFile := m.panelPairPaths()
 	m.mu.Unlock()
-	data, err := os.ReadFile(certFile) // #nosec G304 G703 -- certFile is the manager-owned TLS path captured at construction.
-	if err != nil {
+	certificatePairFilesMu.RLock()
+	data, keyPEM, err, keyErr := readCertificatePairFilesLocked(certFile, keyFile)
+	certificatePairFilesMu.RUnlock()
+	if err != nil || keyErr != nil {
 		return nil
 	}
 	block, _ := pem.Decode(data)
@@ -1302,10 +1333,6 @@ func (m *panelCertificateManager) reusableCertificateForIdentifiers(identifiers 
 			return nil
 		}
 	}
-	keyPEM, err := os.ReadFile(keyFile) // #nosec G304 G703 -- keyFile is the manager-owned TLS path captured at construction.
-	if err != nil {
-		return nil
-	}
 	pair, err := tls.X509KeyPair(data, keyPEM)
 	if err != nil {
 		return nil
@@ -1328,7 +1355,13 @@ func panelCertificateIdentifiers(settings PanelSettings) []string {
 // set. Edge certificates include a node-unique SAN alongside the shared
 // wildcard, so each node uses a distinct ACME identifier set and does not
 // consume the exact-set rate limit shared by every other node.
+// This entrypoint never reuses the Controller's Panel key pair so per-node
+// edge certificates strictly maintain panel/edge key separation.
 func (m *panelCertificateManager) issueCloudflareForIdentifiers(ctx context.Context, email, token, routeDomain string, identifiers []string, staging bool) (*issuedPanelCertificate, error) {
+	return m.issueCloudflareForIdentifiersWithOptions(ctx, email, token, routeDomain, identifiers, staging, false, nil)
+}
+
+func (m *panelCertificateManager) issueCloudflareForIdentifiersWithOptions(ctx context.Context, email, token, routeDomain string, identifiers []string, staging, allowPanelReuse bool, onIssued func(*issuedPanelCertificate) error) (*issuedPanelCertificate, error) {
 	normalizedRoute, err := normalizeRouteDomain(routeDomain)
 	if err != nil {
 		return nil, fmt.Errorf("invalid route domain: %w", err)
@@ -1388,8 +1421,13 @@ func (m *panelCertificateManager) issueCloudflareForIdentifiers(ctx context.Cont
 	// well inside its renewal window, reuse it instead of burning a duplicate
 	// against the CA's per-week duplicate-certificate quota. Staging requests
 	// are explicit test issuances and always proceed.
-	if !staging {
+	if !staging && allowPanelReuse {
 		if reused := m.reusableCertificateForIdentifiers(cleanIdentifiers); reused != nil {
+			if onIssued != nil {
+				if err := onIssued(reused); err != nil {
+					return nil, err
+				}
+			}
 			return reused, nil
 		}
 	}
@@ -1452,7 +1490,13 @@ func (m *panelCertificateManager) issueCloudflareForIdentifiers(ctx context.Cont
 	if err != nil {
 		return nil, fmt.Errorf("validate issued certificate pair: %w", err)
 	}
-	return &issuedPanelCertificate{certPEM: certPEM, keyPEM: keyPEM, certificate: certificate}, nil
+	issued := &issuedPanelCertificate{certPEM: certPEM, keyPEM: keyPEM, certificate: certificate}
+	if onIssued != nil {
+		if err := onIssued(issued); err != nil {
+			return nil, err
+		}
+	}
+	return issued, nil
 }
 
 func (m *panelCertificateManager) install(issued *issuedPanelCertificate, activate bool) error {
@@ -1468,8 +1512,11 @@ func (m *panelCertificateManager) install(issued *issuedPanelCertificate, activa
 	if err := installCertificatePairAtomic(certFile, keyFile, issued.certPEM, issued.keyPEM); err != nil {
 		return fmt.Errorf("install certificate pair: %w", err)
 	}
-	if err := writePrivateFileAtomic(filepath.Join(m.accountDir, "enabled"), []byte("enabled\n")); err != nil {
-		return fmt.Errorf("write panel TLS enabled marker: %w", err)
+	certificatePairFilesMu.Lock()
+	writeErr := writePrivateFileAtomic(filepath.Join(m.accountDir, "enabled"), []byte("enabled\n"))
+	certificatePairFilesMu.Unlock()
+	if writeErr != nil {
+		return fmt.Errorf("write panel TLS enabled marker: %w", writeErr)
 	}
 	if activate {
 		certificate := issued.certificate
@@ -1499,7 +1546,9 @@ func (m *panelCertificateManager) disable() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.currentCertificate = nil
+	certificatePairFilesMu.Lock()
 	err := os.Remove(filepath.Join(m.accountDir, "enabled")) // #nosec G703 -- accountDir is the managed TLS directory and enabled is a fixed marker basename.
+	certificatePairFilesMu.Unlock()
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -1512,6 +1561,9 @@ func readOptionalFile(filename string) ([]byte, bool, error) {
 	}
 	root, err := os.OpenRoot(filepath.Dir(filename))
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
 		return nil, false, err
 	}
 	file, err := root.Open(filepath.Base(filename))
@@ -1546,6 +1598,8 @@ func (m *panelCertificateManager) backupInstalledFiles() (installedPanelCertific
 	var backup installedPanelCertificateBackup
 	var err error
 	certFile, keyFile := m.panelPairPaths()
+	certificatePairFilesMu.RLock()
+	defer certificatePairFilesMu.RUnlock()
 	if backup.certPEM, backup.certExists, err = readOptionalFile(certFile); err != nil {
 		return installedPanelCertificateBackup{}, fmt.Errorf("back up certificate chain: %w", err)
 	}
@@ -1587,9 +1641,11 @@ func (m *panelCertificateManager) restoreInstalledFiles(backup installedPanelCer
 		// newly-created atomic pointer before restoring the legacy paths.
 		atomicCert, _ := m.panelAtomicPairPaths()
 		currentDir := filepath.Dir(atomicCert)
+		certificatePairFilesMu.Lock()
 		if err := os.Remove(currentDir); err != nil && !errors.Is(err, os.ErrNotExist) { // #nosec G703 -- currentDir is derived from the manager's validated TLS path.
 			if removeAllErr := os.RemoveAll(currentDir); removeAllErr != nil { // #nosec G703 -- currentDir is derived from the manager's validated TLS path.
-				return fmt.Errorf("remove new certificate pointer: %w", err)
+				certificatePairFilesMu.Unlock()
+				return fmt.Errorf("remove new certificate pointer: %w", removeAllErr)
 			}
 		}
 		// New managers keep operator-provided cert/key files outside Meridian's
@@ -1597,15 +1653,21 @@ func (m *panelCertificateManager) restoreInstalledFiles(backup installedPanelCer
 		// state directory may restore those historical paths.
 		if m.stateDir == "" {
 			if err := restoreOptionalFile(keyFile, backup.keyPEM, backup.keyExists); err != nil {
+				certificatePairFilesMu.Unlock()
 				return fmt.Errorf("restore certificate key: %w", err)
 			}
 			if err := restoreOptionalFile(certFile, backup.certPEM, backup.certExists); err != nil {
+				certificatePairFilesMu.Unlock()
 				return fmt.Errorf("restore certificate chain: %w", err)
 			}
 		}
+		certificatePairFilesMu.Unlock()
 	}
-	if err := restoreOptionalFile(filepath.Join(m.accountDir, "enabled"), backup.marker, backup.markerExists); err != nil {
-		return fmt.Errorf("restore TLS marker: %w", err)
+	certificatePairFilesMu.Lock()
+	markerErr := restoreOptionalFile(filepath.Join(m.accountDir, "enabled"), backup.marker, backup.markerExists)
+	certificatePairFilesMu.Unlock()
+	if markerErr != nil {
+		return fmt.Errorf("restore TLS marker: %w", markerErr)
 	}
 	// Reload the restored pair instead of dropping the in-memory certificate.
 	// tlsConfig's GetCertificate fails every handshake while this pointer is nil,

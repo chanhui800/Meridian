@@ -313,9 +313,10 @@ type AgentRuntimeConfig struct {
 	DNSGraceDeadlines    map[int64]int64 `json:"dns_grace_deadlines,omitempty"`
 	// Log settings are refreshed with every config response without rebuilding
 	// routes or disrupting admitted playback. Older Agents ignore this field.
-	RequestLogPolicy   *AgentRequestLogPolicy   `json:"request_log_policy,omitempty"`
-	ClientAccessPolicy *AgentClientAccessPolicy `json:"client_access_policy,omitempty"`
-	Routes             []AgentSiteRoute         `json:"routes"`
+	RequestLogPolicy       *AgentRequestLogPolicy   `json:"request_log_policy,omitempty"`
+	ClientAccessPolicy     *AgentClientAccessPolicy `json:"client_access_policy,omitempty"`
+	RequestProtocolVersion int                      `json:"request_protocol_version,omitempty"`
+	Routes                 []AgentSiteRoute         `json:"routes"`
 }
 
 func deriveNodeRuntimeKey(master []byte, nodeGUID, purpose string) []byte {
@@ -1611,7 +1612,8 @@ func (a *App) buildAgentConfigForRequest(ctx context.Context, token string, now 
 	config := AgentRuntimeConfig{SchemaVersion: agentConfigSchemaVersion, ConfigRevision: node.ConfigRevision, NodeGUID: node.GUID, EntryMode: "direct",
 		HTTPPort: 0, HTTPSPort: node.Port, ListenFamily: listenFamily,
 		DynamicKey: encodeRuntimeKey(dynamicKey), ProbeSecret: probeSecretText, AgentLeaseID: leaseID,
-		CacheClearGeneration: node.CacheClearGeneration, RequestLogPolicy: newAgentRequestLogPolicy(settings), ClientAccessPolicy: newAgentClientAccessPolicy(settings), Routes: routes}
+		RequestProtocolVersion: agentRequestProtocolVersion,
+		CacheClearGeneration:   node.CacheClearGeneration, RequestLogPolicy: newAgentRequestLogPolicy(settings), ClientAccessPolicy: newAgentClientAccessPolicy(settings), Routes: routes}
 	if agentSupportsDNSGrace(clientVersion) {
 		config.DNSGraceDeadlines, err = siteNodeDNSGraceDeadlinesTx(tx, node.ID, now)
 		if err != nil {

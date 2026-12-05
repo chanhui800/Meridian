@@ -357,3 +357,455 @@ func TestEdgeStopIntentAuthenticatedReportAndACKWithLoggingDisabled(t *testing.T
 		t.Fatalf("Agent replay/log policy changed playback effects: sessions=%d logs=%d", sessionCount, logCount)
 	}
 }
+
+func TestEdgeAgentRestartAndRouteReorderKeepSingleActiveSession(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer upstream.Close()
+	app := newTestApp(t)
+	now := time.Now()
+	node, enrollment, err := app.db.CreateControlNode(NodeCreateInput{Name: "restart-agent", Address: "203.0.113.46", Port: 9090}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, agentToken, err := app.db.EnrollControlNode(enrollment, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherSite, err := app.db.CreateSiteRecord(Site{Name: "other-restart-site", ListenPort: freePort(t), PublicHost: "other-restart.example.test", IngressMode: ingressModeHost, TargetURL: upstream.URL, WatchHistoryEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	site, err := app.db.CreateSiteRecord(Site{Name: "target-restart-site", PublicHost: "target-restart.example.test", IngressMode: ingressModeHost, TargetURL: upstream.URL, WatchHistoryEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []*Site{otherSite, site} {
+		if _, err := app.db.SaveSiteNodeSchedule(s.ID, true, "fixed", node.ID, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := app.db.db.Exec("UPDATE site_node_schedules SET desired_node_id=? WHERE site_id=?", node.ID, s.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	stateDir := t.TempDir()
+	spoolKey := bytes.Repeat([]byte{0x6b}, 32)
+	makeRoute := func(s *Site) AgentSiteRoute {
+		return AgentSiteRoute{
+			SiteID: s.ID, Host: s.PublicHost, TargetURL: upstream.URL, PlaybackMode: "direct", FailoverTargets: "[]", StreamHostsRaw: "[]",
+			Site: Site{Name: s.Name, ListenPort: s.ListenPort, TargetURL: upstream.URL, PlaybackMode: "direct", MainVideoStreamMode: "proxy", StreamHosts: "[]", UAMode: passthroughUAMode, ClientIPMode: clientIPModeBoth, WatchHistoryEnabled: true},
+		}
+	}
+
+	// Simulate process 1 (before Agent upgrade/restart): target site gets local ID 1.
+	runtime1 := &edgeAgentRuntime{stateDir: stateDir}
+	if err := runtime1.events.initWithRawKey(stateDir, spoolKey, nil); err != nil {
+		t.Fatal(err)
+	}
+	bundle1, err := buildEdgeProxy(AgentRuntimeConfig{
+		SchemaVersion: 1, NodeGUID: "restart-agent-guid", HTTPSPort: 19090, DynamicKey: testEdgeRuntimeKey(t),
+		RequestLogPolicy: newAgentRequestLogPolicy(SystemSettings{LogEnabled: false, LogLevel: "info"}),
+		Routes:           []AgentSiteRoute{makeRoute(site)},
+	}, runtime1)
+	if err != nil {
+		_ = runtime1.events.close()
+		t.Fatal(err)
+	}
+	bundle1.handler.ServeHTTP(httptest.NewRecorder(), stopTestRequest(t, t.Context(), site.PublicHost, "/Sessions/Playing/Progress", "restart-user-token"))
+	events1 := runtime1.events.snapshot()
+	if len(events1) != 1 || events1[0].WatchHistory == nil {
+		bundle1.close()
+		_ = runtime1.events.close()
+		t.Fatalf("process 1 spooled events=%d, want 1", len(events1))
+	}
+	firstProof := events1[0].WatchHistory.ClientIdentityHash
+	if firstProof == watchHistoryRequestIdentityHash(site.ID, "restart-user-token", "phone-a", "Origami") {
+		bundle1.close()
+		_ = runtime1.events.close()
+		t.Fatal("Agent proof was not isolated from Controller jwtSecret")
+	}
+	result, err := app.db.RecordNodeReportResult(agentToken, NodeReport{
+		BootID: "boot-1", ReportSessionID: "session-1", CounterEpoch: "kernel:eth0", Sequence: 1, InterfaceName: "eth0", Events: events1,
+	}, time.Now())
+	if err != nil || len(result.AcceptedEventUIDs) != 1 {
+		bundle1.close()
+		_ = runtime1.events.close()
+		t.Fatalf("process 1 report ACK=%d err=%v", len(result.AcceptedEventUIDs), err)
+	}
+	if err := runtime1.events.ack(events1); err != nil {
+		bundle1.close()
+		_ = runtime1.events.close()
+		t.Fatal(err)
+	}
+	bundle1.close()
+	if err := runtime1.events.close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate process 2 (after Agent upgrade/restart with different ephemeral
+	// jwtSecret and shifted local route ID = 2, reusing the same stateDir/spoolKey).
+	savedSecret := append([]byte(nil), jwtSecret...)
+	jwtSecret = bytes.Repeat([]byte{0x9c}, 32)
+	runtime2 := &edgeAgentRuntime{stateDir: stateDir}
+	if err := runtime2.events.initWithRawKey(stateDir, spoolKey, nil); err != nil {
+		jwtSecret = savedSecret
+		t.Fatal(err)
+	}
+	defer func() { _ = runtime2.events.close() }()
+	bundle2, err := buildEdgeProxy(AgentRuntimeConfig{
+		SchemaVersion: 1, NodeGUID: "restart-agent-guid", HTTPSPort: 19090, DynamicKey: testEdgeRuntimeKey(t),
+		RequestLogPolicy: newAgentRequestLogPolicy(SystemSettings{LogEnabled: false, LogLevel: "info"}),
+		Routes:           []AgentSiteRoute{makeRoute(otherSite), makeRoute(site)},
+	}, runtime2)
+	if err != nil {
+		jwtSecret = savedSecret
+		t.Fatal(err)
+	}
+	defer bundle2.close()
+	// Progress and then Stopped on the restarted Agent.
+	bundle2.handler.ServeHTTP(httptest.NewRecorder(), stopTestRequest(t, t.Context(), site.PublicHost, "/Sessions/Playing/Progress", "restart-user-token"))
+	bundle2.handler.ServeHTTP(httptest.NewRecorder(), stopTestRequest(t, t.Context(), site.PublicHost, "/Sessions/Playing/Stopped", "restart-user-token"))
+	// Restore Controller's stable jwtSecret before Controller ingests the report.
+	jwtSecret = savedSecret
+
+	deadline := time.Now().Add(time.Second)
+	var events2 []NodeRequestEvent
+	for {
+		events2 = runtime2.events.snapshot()
+		if len(events2) >= 2 {
+			hasConfirmed := false
+			for _, ev := range events2 {
+				if ev.WatchHistory != nil && ev.WatchHistory.ClientStopOutcome == "confirmed" {
+					hasConfirmed = true
+					break
+				}
+			}
+			if hasConfirmed {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("restarted Agent did not spool progress + confirmed stop: count=%d", len(events2))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if events2[0].WatchHistory.ClientIdentityHash != firstProof {
+		t.Fatal("Agent restart or route reordering changed ClientIdentityHash")
+	}
+	result, err = app.db.RecordNodeReportResult(agentToken, NodeReport{
+		BootID: "boot-1", ReportSessionID: "session-2", CounterEpoch: "kernel:eth0", Sequence: 1, InterfaceName: "eth0", Events: events2,
+	}, time.Now())
+	if err != nil || len(result.AcceptedEventUIDs) != len(events2) {
+		t.Fatalf("process 2 report ACK=%d/%d err=%v", len(result.AcceptedEventUIDs), len(events2), err)
+	}
+	var sessionCount int
+	if err := app.db.db.QueryRow("SELECT COUNT(*) FROM watch_sessions WHERE site_id=?", site.ID).Scan(&sessionCount); err != nil {
+		t.Fatal(err)
+	}
+	if sessionCount != 1 {
+		t.Fatalf("Agent restart created duplicate watch_sessions rows: count=%d, want 1", sessionCount)
+	}
+	entry := waitStopTestOutcome(t, app.db, site.ID, "confirmed")
+	if entry.StoppedAtMS == 0 {
+		t.Fatalf("confirmed stop after Agent restart did not set stopped_at_ms: %+v", entry)
+	}
+	assertStopTestActive(t, app.db, site.ID, time.Now(), 0)
+}
+
+func TestEdgeFallbackSessionWithoutPlaySessionIDSurvivesRestartAndHotApply(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer upstream.Close()
+	app := newTestApp(t)
+	now := time.Now()
+	node, enrollment, err := app.db.CreateControlNode(NodeCreateInput{Name: "fallback-agent", Address: "203.0.113.47", Port: 9090}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, agentToken, err := app.db.EnrollControlNode(enrollment, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherSite, err := app.db.CreateSiteRecord(Site{Name: "fallback-other", ListenPort: freePort(t), PublicHost: "fallback-other.example.test", IngressMode: ingressModeHost, TargetURL: upstream.URL, WatchHistoryEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	site, err := app.db.CreateSiteRecord(Site{Name: "fallback-target", PublicHost: "fallback-target.example.test", IngressMode: ingressModeHost, TargetURL: upstream.URL, WatchHistoryEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []*Site{otherSite, site} {
+		if _, err := app.db.SaveSiteNodeSchedule(s.ID, true, "fixed", node.ID, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := app.db.db.Exec("UPDATE site_node_schedules SET desired_node_id=? WHERE site_id=?", node.ID, s.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	makeFallbackReq := func(path string) *http.Request {
+		req := httptest.NewRequest(http.MethodPost, "https://"+site.PublicHost+path, strings.NewReader(`{"ItemId":"fallback-item","UserId":"user-a","PositionTicks":100,"RunTimeTicks":1000}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Emby-Authorization", `MediaBrowser Token="fallback-secret", Client="Origami", DeviceId="phone-a"`)
+		return req.WithContext(context.WithValue(req.Context(), publicHostIngressContextKey{}, true))
+	}
+	makeRoute := func(s *Site) AgentSiteRoute {
+		return AgentSiteRoute{
+			SiteID: s.ID, Host: s.PublicHost, TargetURL: upstream.URL, PlaybackMode: "direct", FailoverTargets: "[]", StreamHostsRaw: "[]",
+			Site: Site{Name: s.Name, ListenPort: s.ListenPort, TargetURL: upstream.URL, PlaybackMode: "direct", MainVideoStreamMode: "proxy", StreamHosts: "[]", UAMode: passthroughUAMode, ClientIPMode: clientIPModeBoth, WatchHistoryEnabled: true},
+		}
+	}
+
+	stateDir := t.TempDir()
+	spoolKey := bytes.Repeat([]byte{0x4a}, 32)
+	runtime1 := &edgeAgentRuntime{stateDir: stateDir}
+	if err := runtime1.events.initWithRawKey(stateDir, spoolKey, nil); err != nil {
+		t.Fatal(err)
+	}
+	bundle1, err := buildEdgeProxy(AgentRuntimeConfig{
+		SchemaVersion: 1, NodeGUID: "fallback-guid", HTTPSPort: 19090, DynamicKey: testEdgeRuntimeKey(t),
+		RequestLogPolicy: newAgentRequestLogPolicy(SystemSettings{LogEnabled: false, LogLevel: "info"}),
+		Routes:           []AgentSiteRoute{makeRoute(site)},
+	}, runtime1)
+	if err != nil {
+		_ = runtime1.events.close()
+		t.Fatal(err)
+	}
+	runtime1.bundle = bundle1
+	bundle1.handler.ServeHTTP(httptest.NewRecorder(), makeFallbackReq("/Sessions/Playing/Progress"))
+
+	// Hot apply shifts route order (local ID 1 -> 2) and must copy stop state so
+	// an immediate /Stopped without another /Progress is still accepted.
+	bundle2, err := buildEdgeProxy(AgentRuntimeConfig{
+		SchemaVersion: 1, NodeGUID: "fallback-guid", HTTPSPort: 19090, DynamicKey: testEdgeRuntimeKey(t),
+		RequestLogPolicy: newAgentRequestLogPolicy(SystemSettings{LogEnabled: false, LogLevel: "info"}),
+		Routes:           []AgentSiteRoute{makeRoute(otherSite), makeRoute(site)},
+	}, runtime1)
+	if err != nil {
+		bundle1.close()
+		_ = runtime1.events.close()
+		t.Fatal(err)
+	}
+	bundle2.handler.ServeHTTP(httptest.NewRecorder(), makeFallbackReq("/Sessions/Playing/Stopped"))
+
+	deadline := time.Now().Add(time.Second)
+	var events []NodeRequestEvent
+	for {
+		events = runtime1.events.snapshot()
+		hasConfirmed := false
+		for _, ev := range events {
+			if ev.WatchHistory != nil && ev.WatchHistory.ClientStopOutcome == "confirmed" {
+				hasConfirmed = true
+				break
+			}
+		}
+		if hasConfirmed {
+			break
+		}
+		if time.Now().After(deadline) {
+			bundle2.close()
+			bundle1.close()
+			_ = runtime1.events.close()
+			t.Fatalf("hot-applied Agent did not spool confirmed stop: count=%d", len(events))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	firstHash := events[0].WatchHistory.SessionHash
+	for i, ev := range events {
+		if ev.WatchHistory == nil || ev.WatchHistory.SessionHash != firstHash {
+			bundle2.close()
+			bundle1.close()
+			_ = runtime1.events.close()
+			t.Fatalf("fallback SessionHash drifted at event %d across hot apply", i)
+		}
+	}
+	result, err := app.db.RecordNodeReportResult(agentToken, NodeReport{
+		BootID: "boot-fb", ReportSessionID: "session-fb", CounterEpoch: "kernel:eth0", Sequence: 1, InterfaceName: "eth0", Events: events,
+	}, time.Now())
+	if err != nil || len(result.AcceptedEventUIDs) != len(events) {
+		bundle2.close()
+		bundle1.close()
+		_ = runtime1.events.close()
+		t.Fatalf("fallback report ACK=%d/%d err=%v", len(result.AcceptedEventUIDs), len(events), err)
+	}
+	if err := runtime1.events.ack(events); err != nil {
+		bundle2.close()
+		bundle1.close()
+		_ = runtime1.events.close()
+		t.Fatal(err)
+	}
+	bundle2.close()
+	bundle1.close()
+	if err := runtime1.events.close(); err != nil {
+		t.Fatal(err)
+	}
+	// Also verify a full process restart with a rotated ephemeral jwtSecret keeps
+	// the exact same fallback SessionHash and merges into the single session row.
+	savedSecret := append([]byte(nil), jwtSecret...)
+	jwtSecret = bytes.Repeat([]byte{0x5e}, 32)
+	runtime2 := &edgeAgentRuntime{stateDir: stateDir}
+	if err := runtime2.events.initWithRawKey(stateDir, spoolKey, nil); err != nil {
+		jwtSecret = savedSecret
+		t.Fatal(err)
+	}
+	defer func() { _ = runtime2.events.close() }()
+	bundle3, err := buildEdgeProxy(AgentRuntimeConfig{
+		SchemaVersion: 1, NodeGUID: "fallback-guid", HTTPSPort: 19090, DynamicKey: testEdgeRuntimeKey(t),
+		RequestLogPolicy: newAgentRequestLogPolicy(SystemSettings{LogEnabled: false, LogLevel: "info"}),
+		Routes:           []AgentSiteRoute{makeRoute(otherSite), makeRoute(site)},
+	}, runtime2)
+	if err != nil {
+		jwtSecret = savedSecret
+		t.Fatal(err)
+	}
+	defer bundle3.close()
+	bundle3.handler.ServeHTTP(httptest.NewRecorder(), makeFallbackReq("/Sessions/Playing/Progress"))
+	bundle3.handler.ServeHTTP(httptest.NewRecorder(), makeFallbackReq("/Sessions/Playing/Stopped"))
+	jwtSecret = savedSecret
+	deadline = time.Now().Add(time.Second)
+	var restartEvents []NodeRequestEvent
+	for {
+		restartEvents = runtime2.events.snapshot()
+		hasConfirmed := false
+		for _, ev := range restartEvents {
+			if ev.WatchHistory != nil && ev.WatchHistory.ClientStopOutcome == "confirmed" {
+				hasConfirmed = true
+				break
+			}
+		}
+		if hasConfirmed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("restarted fallback Agent did not spool confirmed stop: count=%d", len(restartEvents))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	for i, ev := range restartEvents {
+		if ev.WatchHistory == nil || ev.WatchHistory.SessionHash != firstHash {
+			t.Fatalf("fallback SessionHash drifted at event %d across Agent restart", i)
+		}
+	}
+	result, err = app.db.RecordNodeReportResult(agentToken, NodeReport{
+		BootID: "boot-fb", ReportSessionID: "session-fb-2", CounterEpoch: "kernel:eth0", Sequence: 1, InterfaceName: "eth0", Events: restartEvents,
+	}, time.Now())
+	if err != nil || len(result.AcceptedEventUIDs) != len(restartEvents) {
+		t.Fatalf("restarted fallback report ACK=%d/%d err=%v", len(result.AcceptedEventUIDs), len(restartEvents), err)
+	}
+	var sessionCount int
+	if err := app.db.db.QueryRow("SELECT COUNT(*) FROM watch_sessions WHERE site_id=?", site.ID).Scan(&sessionCount); err != nil {
+		t.Fatal(err)
+	}
+	if sessionCount != 1 {
+		t.Fatalf("fallback session hot apply/restart created duplicate rows: count=%d", sessionCount)
+	}
+	assertStopTestActive(t, app.db, site.ID, time.Now(), 0)
+}
+
+func TestControllerCanonicalizesPlaySessionHashAcrossNodesAndDirect(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer upstream.Close()
+	app := newTestApp(t)
+	now := time.Now()
+	node1, enroll1, err := app.db.CreateControlNode(NodeCreateInput{Name: "node-1", Address: "203.0.113.51", Port: 9090}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, token1, err := app.db.EnrollControlNode(enroll1, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node2, enroll2, err := app.db.CreateControlNode(NodeCreateInput{Name: "node-2", Address: "203.0.113.52", Port: 9090}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, token2, err := app.db.EnrollControlNode(enroll2, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	site, err := app.db.CreateSiteRecord(Site{Name: "failover-site", PublicHost: "failover.example.test", IngressMode: ingressModeHost, TargetURL: upstream.URL, WatchHistoryEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.db.SaveSiteNodeSchedule(site.ID, true, "fixed", node1.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.db.db.Exec("UPDATE site_node_schedules SET desired_node_id=? WHERE site_id=?", node1.ID, site.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Also pre-seed a legacy active row produced by an older Agent binary
+	// (different session_hash, same site_id + media_item_id + play_session_id)
+	// to verify upgrading an Agent mid-playback collapses the legacy row instead
+	// of leaving two concurrent active sessions.
+	baseMS := now.Add(-10 * time.Second).UnixMilli()
+	legacyHash := strings.Repeat("f", 64)
+	if _, err := app.db.writeWatchHistoryBatch([]watchHistoryEvent{{
+		SiteID: site.ID, SessionHash: legacyHash, UpstreamItemID: "item-shared",
+		EventType: "progress", ObservedAtMS: baseMS - 5000, PositionTicks: 50, RunTimeTicks: 1000,
+		UserID: "user-1", UserName: "alice", DeviceID: "dev-1", ClientName: "Emby", PlaySessionID: "shared-play-session",
+		ClientIdentityHash: strings.Repeat("9", 64), ResponseStatusCode: http.StatusNoContent,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an older Agent (different arbitrary SessionHash) on node1 and a
+	// second Agent on node2 reporting the exact same PlaySessionId.
+	ev1 := watchHistoryEvent{
+		SiteID: site.ID, SessionHash: strings.Repeat("1", 64), UpstreamItemID: "item-shared",
+		EventType: "progress", ObservedAtMS: baseMS, PositionTicks: 100, RunTimeTicks: 1000,
+		UserID: "user-1", UserName: "alice", DeviceID: "dev-1", ClientName: "Emby", PlaySessionID: "shared-play-session",
+		ClientIdentityHash: strings.Repeat("a", 64), ResponseStatusCode: http.StatusNoContent,
+	}
+	ev2 := ev1
+	ev2.SessionHash = strings.Repeat("2", 64)
+	ev2.ObservedAtMS = baseMS + 5000
+	ev2.PositionTicks = 200
+	ev2.ClientIdentityHash = strings.Repeat("b", 64)
+
+	if _, err := app.db.RecordNodeReportResult(token1, NodeReport{
+		BootID: "b1", ReportSessionID: "s1", CounterEpoch: "kernel:eth0", Sequence: 1, InterfaceName: "eth0",
+		Events: []NodeRequestEvent{{
+			EventID: 1, EventUID: strings.Repeat("d", 32), SiteID: site.ID, Host: site.PublicHost,
+			Method: http.MethodPost, Path: "/Sessions/Playing/Progress", StatusCode: http.StatusNoContent,
+			RecordedAtMS: ev1.ObservedAtMS, ResourceCategory: requestLogCategoryPlaybackSync,
+			Priority: nodeEventPriorityCritical, SkipRequestLog: true, WatchHistory: &ev1,
+		}},
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.db.db.Exec("UPDATE site_node_schedules SET desired_node_id=? WHERE site_id=?", node2.ID, site.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.db.RecordNodeReportResult(token2, NodeReport{
+		BootID: "b2", ReportSessionID: "s2", CounterEpoch: "kernel:eth0", Sequence: 1, InterfaceName: "eth0",
+		Events: []NodeRequestEvent{{
+			EventID: 1, EventUID: strings.Repeat("e", 32), SiteID: site.ID, Host: site.PublicHost,
+			Method: http.MethodPost, Path: "/Sessions/Playing/Progress", StatusCode: http.StatusNoContent,
+			RecordedAtMS: ev2.ObservedAtMS, ResourceCategory: requestLogCategoryPlaybackSync,
+			Priority: nodeEventPriorityCritical, SkipRequestLog: true, WatchHistory: &ev2,
+		}},
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+
+	var sessionCount int
+	if err := app.db.db.QueryRow("SELECT COUNT(*) FROM watch_sessions WHERE site_id=?", site.ID).Scan(&sessionCount); err != nil {
+		t.Fatal(err)
+	}
+	if sessionCount != 1 {
+		t.Fatalf("same PlaySessionId across two Agents created %d sessions, want 1", sessionCount)
+	}
+	entries, err := app.db.ListWatchHistory(WatchHistoryFilter{SiteID: site.ID})
+	if err != nil || len(entries) != 1 || entries[0].PositionTicks != 200 || entries[0].StartedAtMS != baseMS-5000 {
+		t.Fatalf("unexpected canonicalized session entries=%+v err=%v", entries, err)
+	}
+}
