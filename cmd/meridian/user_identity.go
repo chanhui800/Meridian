@@ -1038,7 +1038,7 @@ func validEmbyMountForPathLookup(mount string) bool {
 	if mount == "" {
 		return true
 	}
-	if !strings.HasPrefix(mount, "/") || strings.ContainsAny(mount, "\\?#\r\n") || strings.Contains(mount, "..") {
+	if !strings.HasPrefix(mount, "/") || strings.HasPrefix(mount, "//") || strings.HasPrefix(mount, "/\\") || strings.ContainsAny(mount, "\\?#\r\n") || strings.Contains(mount, "..") {
 		return false
 	}
 	return true
