@@ -236,6 +236,7 @@ func main() {
 	// report: an alert goes out when a quota crosses the line, not on a schedule.
 	go runTelegramTrafficAlertScheduler(ctx, db)
 	tmdb := newTMDBService(db, nil)
+	db.onWatchHistoryWritten = tmdb.Wake
 	go tmdb.Run(ctx)
 
 	if panelHost != "" {
@@ -287,7 +288,7 @@ func main() {
 	mux.HandleFunc("/api/agent/client-access/watch", app.withAgentPreAuth(app.handleAgentClientAccessWatch))
 	mux.Handle("/api/agent/ws", websocket.Server{
 		Handshake: func(config *websocket.Config, request *http.Request) error {
-			preRelease, retryAfter, admitted := app.agentPreAuthAdmission().admit(requestClientKey(request, app.trustedProxies), time.Now())
+			preRelease, retryAfter, admitted := app.agentPreAuthAdmission().admit(requestClientKey(request, app.trustedProxies, app.panelExternalProxyEnabled), time.Now())
 			if !admitted {
 				return fmt.Errorf("agent authentication rate limit exceeded; retry after %s", retryAfter.Round(time.Millisecond))
 			}
@@ -364,18 +365,7 @@ func main() {
 
 	// HTTP/HTTPS server with graceful shutdown. Site listeners remain independently
 	// bound by ProxyManager and are not affected by PANEL_BIND_ADDR.
-	srv := &http.Server{
-		Addr:              addr,
-		Handler:           app.publicHostRouter(panelBodyReadDeadline(securityHeadersForProxies(mux, trustedProxies))),
-		ReadHeaderTimeout: 10 * time.Second,
-		// Shared-host site traffic can include long-running uploads. Header and
-		// per-endpoint body limits protect the panel without imposing a 30-second
-		// whole-request deadline on media traffic routed by Host.
-		ReadTimeout:    0,
-		WriteTimeout:   0, // no write timeout for streaming
-		IdleTimeout:    120 * time.Second,
-		MaxHeaderBytes: 64 << 10,
-	}
+	srv := newPanelHTTPServer(addr, app.publicHostRouter(panelBodyReadDeadline(securityHeadersForProxies(mux, trustedProxies, panelExternalProxyEnabled))))
 	panelListeners, listenerFailures, err := listenPanel(os.Getenv("PANEL_BIND_ADDR"), port)
 	if err != nil {
 		log.Fatalf("listen %s: %v", addr, err)
@@ -383,6 +373,7 @@ func main() {
 	for _, failure := range listenerFailures {
 		log.Printf("panel %s listener unavailable on %s: %v", failure.spec.network, failure.spec.address, failure.err)
 	}
+	panelListeners = limitListeners(panelListeners, maxIngressConnections)
 	if panelTLSEnabled {
 		for i, listener := range panelListeners {
 			panelListeners[i] = tls.NewListener(listener, panelTLSConfig)

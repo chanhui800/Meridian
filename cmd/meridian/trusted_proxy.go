@@ -84,9 +84,13 @@ func isTrustedProxy(ip net.IP, networks []*net.IPNet) bool {
 	return false
 }
 
-func requestClientKey(r *http.Request, trustedProxies []*net.IPNet) string {
+func requestClientKey(r *http.Request, trustedProxies []*net.IPNet, externalProxyEnabled ...bool) string {
 	peerIP := remoteAddressIP(r.RemoteAddr)
-	if isTrustedProxy(peerIP, trustedProxies) {
+	trustForwardedIdentity := isTrustedProxy(peerIP, trustedProxies)
+	if len(externalProxyEnabled) > 0 && !externalProxyEnabled[0] {
+		trustForwardedIdentity = false
+	}
+	if trustForwardedIdentity {
 		// The trusted edge must normalize the client address into a single
 		// X-Real-IP value. Never select from X-Forwarded-For: common
 		// $proxy_add_x_forwarded_for configurations retain attacker-supplied
@@ -218,9 +222,12 @@ func setTrustedForwardingHeaders(header http.Header, inbound *http.Request, trus
 	header.Set("X-Forwarded-Proto", forwardedProto)
 }
 
-func requestIsHTTPS(r *http.Request, trustedProxies []*net.IPNet) bool {
+func requestIsHTTPS(r *http.Request, trustedProxies []*net.IPNet, externalProxyEnabled ...bool) bool {
 	if r.TLS != nil {
 		return true
+	}
+	if len(externalProxyEnabled) > 0 && !externalProxyEnabled[0] {
+		return false
 	}
 	if !isTrustedProxy(remoteAddressIP(r.RemoteAddr), trustedProxies) {
 		return false

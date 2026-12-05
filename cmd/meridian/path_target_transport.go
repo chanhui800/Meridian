@@ -192,7 +192,9 @@ func (t *pathTargetTransport) RoundTrip(request *http.Request) (*http.Response, 
 }
 
 func (t *pathTargetTransport) dialTarget(ctx context.Context, target *url.URL, network string) (net.Conn, error) {
-	resolved, err := t.resolveTarget(ctx, target)
+	resolveCtx, cancelResolve := context.WithTimeout(ctx, dynamicDNSResolutionTimeout)
+	resolved, err := t.resolveTarget(resolveCtx, target)
+	cancelResolve()
 	if err != nil {
 		return nil, err
 	}
@@ -228,21 +230,51 @@ func (t *pathTargetTransport) dialContext(ctx context.Context, network, address 
 	if err != nil {
 		return nil, errPathTargetBlocked
 	}
-	for _, ip := range validated {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+	dialCtx, cancelDial := context.WithTimeout(ctx, dynamicPinnedDialTimeout)
+	defer cancelDial()
+	var lastErr error
+	for index, ip := range validated {
+		if err := dialCtx.Err(); err != nil {
+			lastErr = err
+			break
 		}
-		attemptCtx, cancel := context.WithTimeout(ctx, dynamicPinnedFallbackAttemptTimeout)
+		if err := resolved.policy.validateIP(ip); err != nil {
+			return nil, errPathTargetBlocked
+		}
+		deadline, ok := dialCtx.Deadline()
+		if !ok {
+			return nil, errPathTargetBlocked
+		}
+		attemptTimeout := time.Until(deadline) / time.Duration(len(validated)-index)
+		if index+1 < len(validated) {
+			attemptTimeout = min(attemptTimeout, dynamicPinnedFallbackAttemptTimeout)
+		}
+		if attemptTimeout <= 0 {
+			lastErr = context.DeadlineExceeded
+			break
+		}
+		attemptCtx, stopAttempt := context.WithTimeout(dialCtx, attemptTimeout)
 		connection, dialErr := t.dial(attemptCtx, network, net.JoinHostPort(ip.String(), port))
-		cancel()
-		if dialErr == nil {
+		attemptErr := attemptCtx.Err()
+		stopAttempt()
+		if dialErr == nil && attemptErr == nil && dialCtx.Err() == nil {
 			return connection, nil
 		}
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+		if connection != nil {
+			_ = connection.Close()
 		}
+		if dialErr == nil {
+			dialErr = attemptErr
+			if dialErr == nil {
+				dialErr = dialCtx.Err()
+			}
+		}
+		lastErr = dialErr
 	}
-	return nil, fmt.Errorf("path-target public destination could not be reached: %w", errPathTargetBlocked)
+	if lastErr == nil {
+		lastErr = errPathTargetBlocked
+	}
+	return nil, fmt.Errorf("path-target public destination could not be reached: %w", lastErr)
 }
 
 func (t *pathTargetTransport) CloseIdleConnections() {

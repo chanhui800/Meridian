@@ -53,10 +53,24 @@ function meridianParseDateTimeLocal(value) {
 
 function meridianParseDateTimeText(value) {
   const normalized = String(value || '').trim().replace(' ', 'T');
-  const match = normalized.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?/);
+  const match = normalized.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?$/i);
   if (!match) return NaN;
-  const timestamp = Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]), Number(match[4]), Number(match[5]), Number(match[6] || 0));
-  return timestamp - meridianTimezoneOffsetMinutes * 60000;
+  const utcMS = Date.UTC(
+    Number(match[1]),
+    Number(match[2]) - 1,
+    Number(match[3]),
+    Number(match[4]),
+    Number(match[5]),
+    Number(match[6] || 0),
+  );
+  const tz = match[7];
+  if (!tz || tz.toUpperCase() === 'Z') {
+    return utcMS;
+  }
+  const sign = tz[0] === '-' ? -1 : 1;
+  const digits = tz.slice(1).replace(':', '');
+  const offsetMinutes = sign * (Number(digits.slice(0, 2)) * 60 + Number(digits.slice(2, 4)));
+  return utcMS - offsetMinutes * 60000;
 }
 
 function meridianDateOnlyValue(dateOrTimestamp) {

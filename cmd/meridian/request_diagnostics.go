@@ -32,6 +32,7 @@ type RequestUpstreamAttempt struct {
 	AttemptIndex       int    `json:"attempt_index"`
 	SourceRole         string `json:"source_role,omitempty"`
 	Authority          string `json:"authority,omitempty"`
+	Protocol           string `json:"protocol,omitempty"`
 	StartedMS          *int64 `json:"started_ms,omitempty"`
 	FirstByteMS        *int64 `json:"first_byte_ms,omitempty"`
 	ResponseHeadersMS  *int64 `json:"response_headers_ms,omitempty"`
@@ -49,6 +50,8 @@ type RequestUpstreamAttempt struct {
 // Version zero identifies records produced before diagnostics were supported.
 type RequestDiagnostics struct {
 	DiagnosticsVersion        int                      `json:"diagnostics_version,omitempty"`
+	ClientProtocol            string                   `json:"client_protocol,omitempty"`
+	UpstreamProtocol          string                   `json:"upstream_protocol,omitempty"`
 	ResponseStatusCode        int                      `json:"response_status_code,omitempty"`
 	TerminationReason         string                   `json:"termination_reason,omitempty"`
 	DurationMS                *int64                   `json:"duration_ms,omitempty"`
@@ -85,6 +88,7 @@ type requestDiagnosticsAttempt struct {
 	index                                 int
 	startedAt, finishedAt, firstByte      time.Time
 	sourceRole, authority, outcome        string
+	protocol                              string
 	responseStatus                        int
 	headersObserved                       bool
 	newConnections, reusedConnections     bool
@@ -98,6 +102,7 @@ type requestDiagnosticsTracker struct {
 	mu                                                               sync.Mutex
 	startedAt                                                        time.Time
 	rangeMode                                                        int
+	clientProtocol                                                   string
 	upstreamFirstByte                                                time.Time
 	bodyFirstByte                                                    time.Time
 	bodyBytes                                                        int64
@@ -113,10 +118,18 @@ type requestDiagnosticsTracker struct {
 
 func newRequestDiagnosticsTracker(startedAt time.Time, req *http.Request) *requestDiagnosticsTracker {
 	rangeMode := 1
+	clientProtocol := ""
+	if req != nil {
+		clientProtocol = requestDiagnosticsProtocol(req.Proto)
+	}
 	if req != nil && strings.TrimSpace(req.Header.Get("Range")) != "" {
 		rangeMode = 2
 	}
-	return &requestDiagnosticsTracker{startedAt: startedAt, rangeMode: rangeMode}
+	return &requestDiagnosticsTracker{startedAt: startedAt, rangeMode: rangeMode, clientProtocol: clientProtocol}
+}
+
+func requestDiagnosticsProtocol(value string) string {
+	return requestDiagnosticsEnum(value, "HTTP/1.0", "HTTP/1.1", "HTTP/2.0")
 }
 
 func requestDiagnosticsFromContext(ctx context.Context) *requestDiagnosticsTracker {
@@ -195,6 +208,7 @@ func requestDiagnosticsConnectionState(newConnections, reusedConnections bool) s
 func (a *requestDiagnosticsAttempt) snapshot(requestStartedAt time.Time) RequestUpstreamAttempt {
 	result := RequestUpstreamAttempt{
 		AttemptIndex: a.index, SourceRole: a.sourceRole, Authority: a.authority,
+		Protocol:           a.protocol,
 		StartedMS:          requestDiagnosticsMS(a.startedAt.Sub(requestStartedAt)),
 		ResponseStatusCode: a.responseStatus, Outcome: a.outcome,
 		ConnectionState: requestDiagnosticsConnectionState(a.newConnections, a.reusedConnections),
@@ -320,6 +334,7 @@ func (t *requestDiagnosticsTracker) snapshot(now time.Time, responseStatus int, 
 	redirectCount, retryCount := t.redirectCount, t.retryCount
 	result := RequestDiagnostics{
 		DiagnosticsVersion: requestDiagnosticsVersion,
+		ClientProtocol:     t.clientProtocol,
 		ResponseStatusCode: responseStatus,
 		TerminationReason:  "completed",
 		DurationMS:         requestDiagnosticsMS(now.Sub(t.startedAt)),
@@ -342,6 +357,7 @@ func (t *requestDiagnosticsTracker) snapshot(now time.Time, responseStatus int, 
 	}
 	result.ConnectionState = requestDiagnosticsConnectionState(t.newConnections, t.reusedConnections)
 	if t.finalAttempt != nil {
+		result.UpstreamProtocol = t.finalAttempt.protocol
 		result.FinalConnectionState = requestDiagnosticsConnectionState(t.finalAttempt.newConnections, t.finalAttempt.reusedConnections)
 	}
 	if len(t.attempts) > 0 {
@@ -510,6 +526,9 @@ func finishRequestDiagnosticsRoundTrip(attempt *requestDiagnosticsAttempt, resp 
 	attempt.tracker.mu.Lock()
 	defer attempt.tracker.mu.Unlock()
 	attempt.finishedAt = now
+	if resp != nil {
+		attempt.protocol = requestDiagnosticsProtocol(resp.Proto)
+	}
 	if resp != nil && resp.StatusCode >= 100 && resp.StatusCode <= 599 {
 		attempt.responseStatus = resp.StatusCode
 		attempt.headersObserved = err == nil
@@ -770,6 +789,8 @@ func sanitizeRequestDiagnostics(value RequestDiagnostics) RequestDiagnostics {
 	if value.DiagnosticsVersion != requestDiagnosticsVersion {
 		return RequestDiagnostics{}
 	}
+	value.ClientProtocol = requestDiagnosticsProtocol(value.ClientProtocol)
+	value.UpstreamProtocol = requestDiagnosticsProtocol(value.UpstreamProtocol)
 	if value.ResponseStatusCode < 100 || value.ResponseStatusCode > 599 {
 		value.ResponseStatusCode = 0
 	}
@@ -809,6 +830,7 @@ func sanitizeRequestDiagnostics(value RequestDiagnostics) RequestDiagnostics {
 		previousIndex = attempt.AttemptIndex
 		attempt.SourceRole = requestDiagnosticsEnum(attempt.SourceRole, "configured", "dynamic")
 		attempt.Authority = requestDiagnosticsAuthority(attempt.Authority)
+		attempt.Protocol = requestDiagnosticsProtocol(attempt.Protocol)
 		if attempt.ResponseStatusCode < 100 || attempt.ResponseStatusCode > 599 {
 			attempt.ResponseStatusCode = 0
 		}
@@ -885,7 +907,7 @@ func validRequestDiagnosticsWire(value RequestDiagnostics) bool {
 		return false
 	}
 	remainingTextBytes := requestDiagnosticsMaxJSONBytes
-	for _, text := range []string{value.TerminationReason, value.ConnectionState, value.FinalConnectionState, value.CacheLookup, value.CacheWrite, value.CacheLookupReason, value.CacheWriteReason, value.CacheReason, value.ResponseType} {
+	for _, text := range []string{value.ClientProtocol, value.UpstreamProtocol, value.TerminationReason, value.ConnectionState, value.FinalConnectionState, value.CacheLookup, value.CacheWrite, value.CacheLookupReason, value.CacheWriteReason, value.CacheReason, value.ResponseType} {
 		if len(text) > remainingTextBytes {
 			return false
 		}
@@ -895,7 +917,7 @@ func validRequestDiagnosticsWire(value RequestDiagnostics) bool {
 		if len(attempt.Authority) > requestDiagnosticsMaxAuthorityBytes {
 			return false
 		}
-		for _, text := range []string{attempt.SourceRole, attempt.Authority, attempt.ConnectionState, attempt.Outcome} {
+		for _, text := range []string{attempt.SourceRole, attempt.Authority, attempt.Protocol, attempt.ConnectionState, attempt.Outcome} {
 			if len(text) > remainingTextBytes {
 				return false
 			}

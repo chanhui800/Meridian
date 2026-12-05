@@ -53,7 +53,7 @@ func TestTrustedProxyDefaultsAcceptOnlyPrivateAndLoopbackPeers(t *testing.T) {
 	}
 }
 
-func TestTrustedProxyDefaultsForwardClientIdentityAndHTTPS(t *testing.T) {
+func TestDefaultTrustedNetworksDoNotEnableForwardedIdentityWithoutExternalProxyMode(t *testing.T) {
 	trusted, err := parseTrustedProxyCIDRs("")
 	if err != nil {
 		t.Fatal(err)
@@ -64,12 +64,12 @@ func TestTrustedProxyDefaultsForwardClientIdentityAndHTTPS(t *testing.T) {
 		wantClient string
 		wantHTTPS  bool
 	}{
-		{name: "local IPv4 proxy", peer: "127.0.0.1:43210", wantClient: "203.0.113.25", wantHTTPS: true},
-		{name: "local IPv6 proxy", peer: "[::1]:43210", wantClient: "203.0.113.25", wantHTTPS: true},
-		{name: "private 10 proxy", peer: "10.42.0.1:43210", wantClient: "203.0.113.25", wantHTTPS: true},
-		{name: "Docker bridge proxy", peer: "172.17.0.1:43210", wantClient: "203.0.113.25", wantHTTPS: true},
-		{name: "private 192 proxy", peer: "192.168.1.1:43210", wantClient: "203.0.113.25", wantHTTPS: true},
-		{name: "IPv6 private proxy", peer: "[fd12:3456::1]:43210", wantClient: "203.0.113.25", wantHTTPS: true},
+		{name: "local IPv4 peer", peer: "127.0.0.1:43210", wantClient: "127.0.0.1"},
+		{name: "local IPv6 peer", peer: "[::1]:43210", wantClient: "::1"},
+		{name: "private 10 peer", peer: "10.42.0.1:43210", wantClient: "10.42.0.1"},
+		{name: "Docker bridge peer", peer: "172.17.0.1:43210", wantClient: "172.17.0.1"},
+		{name: "private 192 peer", peer: "192.168.1.1:43210", wantClient: "192.168.1.1"},
+		{name: "IPv6 private peer", peer: "[fd12:3456::1]:43210", wantClient: "fd12:3456::1"},
 		{name: "other loopback address", peer: "127.0.0.2:43210", wantClient: "127.0.0.2", wantHTTPS: false},
 		{name: "remote client", peer: "198.51.100.7:43210", wantClient: "198.51.100.7", wantHTTPS: false},
 	} {
@@ -80,16 +80,16 @@ func TestTrustedProxyDefaultsForwardClientIdentityAndHTTPS(t *testing.T) {
 			request.Header.Set("X-Forwarded-For", "192.0.2.99, 203.0.113.25")
 			request.Header.Set("X-Forwarded-Proto", "https")
 			request.Header.Set("Origin", "https://panel.example.com")
-			if got := requestClientKey(request, trusted); got != testCase.wantClient {
+			if got := requestClientKey(request, trusted, false); got != testCase.wantClient {
 				t.Fatalf("client key = %q, want %q", got, testCase.wantClient)
 			}
-			if got := requestIsHTTPS(request, trusted); got != testCase.wantHTTPS {
+			if got := requestIsHTTPS(request, trusted, false); got != testCase.wantHTTPS {
 				t.Fatalf("HTTPS = %t, want %t", got, testCase.wantHTTPS)
 			}
-			if got := requestHasSameOriginWithProxies(request, trusted); got != testCase.wantHTTPS {
+			if got := requestHasSameOriginWithProxies(request, trusted, false); got != testCase.wantHTTPS {
 				t.Fatalf("same origin = %t, want %t", got, testCase.wantHTTPS)
 			}
-			app := &App{trustedProxies: trusted}
+			app := &App{trustedProxies: trusted, panelExternalProxyEnabled: false}
 			response := httptest.NewRecorder()
 			app.setSessionCookie(response, request, "test-session")
 			cookies := response.Result().Cookies()
@@ -97,6 +97,67 @@ func TestTrustedProxyDefaultsForwardClientIdentityAndHTTPS(t *testing.T) {
 				t.Fatalf("unexpected session cookie security: %+v", cookies)
 			}
 		})
+	}
+}
+
+func TestForwardedIdentityRequiresExternalProxyMode(t *testing.T) {
+	trusted, err := parseTrustedProxyCIDRs("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodPost, "http://panel.example.test/api/auth/login", nil)
+	request.RemoteAddr = "172.17.0.1:43210"
+	request.Header.Set("X-Real-IP", "203.0.113.25")
+	request.Header.Set("X-Forwarded-Proto", "https")
+	if got := requestClientKey(request, trusted, false); got != "172.17.0.1" {
+		t.Fatalf("disabled external proxy trusted client identity %q", got)
+	}
+	if requestIsHTTPS(request, trusted, false) {
+		t.Fatal("disabled external proxy trusted forwarded HTTPS")
+	}
+	if got := requestClientKey(request, trusted, true); got != "203.0.113.25" {
+		t.Fatalf("enabled external proxy client identity = %q, want normalized forwarded IP", got)
+	}
+	if !requestIsHTTPS(request, trusted, true) {
+		t.Fatal("enabled external proxy did not honor forwarded HTTPS")
+	}
+}
+
+func TestHostOnlyIngressRequiresEnabledTrustedProxySource(t *testing.T) {
+	app := newTestApp(t)
+	trusted, err := parseTrustedProxyCIDRs("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.trustedProxies = trusted
+	app.panelBindLoopback = false
+	app.panelTLSEnabled = false
+	app.panelExternalProxyEnabled = false
+	app.panelHost = "panel.example.test"
+	site, err := app.db.CreateSiteRecord(Site{Name: "host-only-proxy-gate", PublicHost: "host-only.example.test", IngressMode: ingressModeHost, TargetURL: "http://127.0.0.1:18080"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.pm.mu.Lock()
+	app.pm.publicHosts[site.PublicHost] = site.ID
+	app.pm.publicHostModes[site.PublicHost] = ingressModeHost
+	app.pm.mu.Unlock()
+	router := app.publicHostRouter(http.NotFoundHandler())
+	request := func() *http.Request {
+		req := httptest.NewRequest(http.MethodGet, "http://"+site.PublicHost+"/", nil)
+		req.RemoteAddr = "172.17.0.1:43210"
+		return req
+	}
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request())
+	if response.Code != http.StatusForbidden {
+		t.Fatalf("host-only request from default private CIDR status=%d, want 403", response.Code)
+	}
+	app.panelExternalProxyEnabled = true
+	response = httptest.NewRecorder()
+	router.ServeHTTP(response, request())
+	if response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("enabled proxy source was rejected before the missing test handler: status=%d", response.Code)
 	}
 }
 

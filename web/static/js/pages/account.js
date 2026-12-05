@@ -20,9 +20,14 @@ function accountErrorMessage(error) {
 function syncAccountIdentity(username) {
   API.username = username;
   const initial = document.getElementById('avatar-initial');
+  const sidebarInitial = document.getElementById('sidebar-avatar-initial');
   const label = document.getElementById('sidebar-username');
-  if (initial) initial.textContent = (username || 'A')[0].toUpperCase();
+  const topbarLabel = document.getElementById('topbar-username');
+  const ch = (username || 'A')[0].toUpperCase();
+  if (initial) initial.textContent = ch;
+  if (sidebarInitial) sidebarInitial.textContent = ch;
   if (label) label.textContent = username || '管理员';
+  if (topbarLabel) topbarLabel.textContent = username || '管理员';
 }
 
 function renderAccountSummary(account) {
@@ -80,6 +85,7 @@ function renderAccount() {
         current_password: currentPassword,
         new_password: newPassword,
       });
+      if (!account) return;
       API.setSession(account);
       syncAccountIdentity(account.username);
       renderAccountSummary(account);

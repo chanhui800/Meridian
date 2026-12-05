@@ -162,6 +162,10 @@ func (m *meteredWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return nil, nil, fmt.Errorf("hijack not supported")
 }
 
+func (m *meteredWriter) Unwrap() http.ResponseWriter {
+	return m.ResponseWriter
+}
+
 // metered request body reader
 type meteredReader struct {
 	io.ReadCloser
@@ -240,6 +244,10 @@ func (w *rateLimitedWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 		return h.Hijack()
 	}
 	return nil, nil, fmt.Errorf("hijack not supported")
+}
+
+func (w *rateLimitedWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 // tunnelWriter meters, and optionally paces, bytes copied through a hijacked
@@ -341,4 +349,10 @@ func isWebSocketUpgrade(r *http.Request) bool {
 func hasUpgradeIntent(r *http.Request) bool {
 	return strings.TrimSpace(r.Header.Get("Upgrade")) != "" ||
 		headerHasToken(r.Header, "Connection", "upgrade")
+}
+
+func webSocketRequiresHTTP11(r *http.Request) bool {
+	return r.ProtoMajor >= 2 && (hasUpgradeIntent(r) ||
+		strings.TrimSpace(r.Header.Get("Sec-WebSocket-Key")) != "" ||
+		strings.TrimSpace(r.Header.Get("Sec-WebSocket-Version")) != "")
 }

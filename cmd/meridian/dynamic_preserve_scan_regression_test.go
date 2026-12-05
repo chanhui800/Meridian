@@ -224,6 +224,27 @@ func TestPreservedManifestKeepsDRMCompatibility(t *testing.T) {
 	}
 }
 
+func TestPreservedDASHScanFailsClosedForQuotedGreaterThanAndCDATA(t *testing.T) {
+	for _, payload := range []string{
+		`<MPD><SegmentURL title="a >skd://x" media="http://127.0.0.1/secret"/></MPD>`,
+		`<MPD><![CDATA[skd://x" media="http://127.0.0.1/secret]]></MPD>`,
+		`<!DOCTYPE MPD [<!ENTITY x "safe">]><MPD><BaseURL>https://cdn.example.test/media/</BaseURL></MPD>`,
+	} {
+		t.Run(payload, func(t *testing.T) {
+			if preservedStructuredBodyIsSafe(dynamicDiscoverySourceDASH, []byte(payload)) {
+				t.Fatal("DASH preserve scanner accepted an unsafe, directive-bearing, or malformed XML body")
+			}
+		})
+	}
+}
+
+func TestPreservedDASHScanKeepsSingleDRMURI(t *testing.T) {
+	payload := `<MPD><ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cenc"><Laurl>skd://asset-1</Laurl></ContentProtection></MPD>`
+	if !preservedStructuredBodyIsSafe(dynamicDiscoverySourceDASH, []byte(payload)) {
+		t.Fatal("single DRM scheme URI should remain safe for compatibility preserve")
+	}
+}
+
 type preservedLongIPv4Fixture struct {
 	name      string
 	host      string

@@ -9,6 +9,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -137,6 +138,57 @@ func TestAuditRollbackRefusesToDeleteLiveTLSWithoutSnapshot(t *testing.T) {
 	}
 	if data, err := os.ReadFile(dbPath); err != nil || !bytes.Equal(data, []byte("original database")) {
 		t.Fatalf("database was not rolled back to the pre-restore copy: %q, %v", data, err)
+	}
+}
+
+func TestApplyPendingRestoreDoesNotRollbackBeforeTLSBaselineIsReady(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "meridian.db")
+	liveDB := []byte("live database must remain untouched")
+	if err := os.WriteFile(dbPath, liveDB, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pending := dbPath + backupPendingSuffix
+	if err := os.MkdirAll(pending, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pending, backupDatabaseEntry), []byte("incoming database"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	marker, err := json.Marshal(restoreMarker{
+		Files:      []string{backupDatabaseEntry, backupTLSCertificate, backupTLSPrivateKey, backupTLSEnabled, backupACMEAccount},
+		IncludeTLS: boolPointer(true),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pending, "restore.json"), marker, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A file cannot serve as the managed TLS root. This makes snapshotting fail
+	// after the DB snapshot but before any applied marker or destructive change.
+	tlsStateFile := filepath.Join(dir, "tls-state-file")
+	if err := os.WriteFile(tlsStateFile, []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TLS_STATE_DIR", tlsStateFile)
+	t.Setenv("PANEL_TLS_CERT_FILE", "")
+	t.Setenv("PANEL_TLS_KEY_FILE", "")
+	t.Setenv("EDGE_TLS_CERT_FILE", "")
+	t.Setenv("EDGE_TLS_KEY_FILE", "")
+
+	if _, err := applyPendingRestore(dbPath); err == nil {
+		t.Fatal("applyPendingRestore succeeded despite an incomplete TLS baseline")
+	}
+	got, err := os.ReadFile(dbPath)
+	if err != nil || !bytes.Equal(got, liveDB) {
+		t.Fatalf("live DB changed before rollback was ready: got=%q err=%v", got, err)
+	}
+	if _, err := os.Stat(dbPath + backupAppliedSuffix); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("applied marker exists before a complete baseline: err=%v", err)
+	}
+	if _, err := os.Stat(dbPath + backupRollbackSuffix); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("partial rollback snapshot was not discarded: err=%v", err)
 	}
 }
 

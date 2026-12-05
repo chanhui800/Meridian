@@ -38,8 +38,8 @@ html[data-theme="dark"] .settings-console { --settings-success: #6acbae; }
 .settings-console .settings-field em { position: absolute; right: 13px; top: 12px; color: var(--console-muted); font-size: 12px; font-style: normal; font-weight: 400; pointer-events: none; }
 .settings-console .settings-field small, .settings-console .settings-panel-help, .settings-console .form-help { color: var(--console-muted); font-size: 12px; font-weight: 400; line-height: 1.65; margin: 0; overflow-wrap: anywhere; }
 .settings-console .settings-panel-help { margin-bottom: 18px; }
-.settings-console .form-input, .settings-console .form-select { width: 100%; max-width: 100%; min-width: 0; min-height: 42px; border: 1px solid var(--console-line); border-radius: 7px; padding: 10px 12px; box-shadow: none; background: var(--console-surface); color: var(--console-ink); font-size: 14px; line-height: 1.5; font-family: inherit; }
-.settings-console .form-select { padding-block: 0; padding-right: 36px; line-height: normal; }
+.settings-console .form-input, .settings-console .form-select { width: 100%; max-width: 100%; min-width: 0; min-height: 42px; border: 1px solid var(--console-line); border-radius: 7px; padding: 10px 12px; box-shadow: none; background-color: var(--console-surface); color: var(--console-ink); font-size: 14px; line-height: 1.5; font-family: inherit; }
+.settings-console .form-select, .settings-console select.form-input { height: 42px; padding-block: 0; padding-inline: 12px 36px; line-height: normal; }
 .settings-console .settings-field:has(em) .form-input { padding-right: 48px; }
 .settings-console .form-input:focus, .settings-console .form-select:focus { border-color: var(--console-accent); outline: 2px solid var(--console-accent-soft); }
 .settings-console .settings-choice { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0; }
@@ -223,7 +223,7 @@ html[data-theme="dark"] .settings-console .telegram-btn.console-button.is-primar
 }
 .settings-console .update-status-box { min-height: 44px; margin-bottom: 18px; }
 .settings-console .update-command {
-  background: var(--console-raised);
+  background: var(--console-bg);
   border: 1px solid var(--console-line);
   border-radius: 8px;
   padding: 12px 14px;
@@ -251,7 +251,7 @@ html[data-theme="dark"] .settings-console .telegram-btn.console-button.is-primar
 .settings-console .update-release-notes p { margin: 0 0 12px; white-space: pre-wrap; }
 .settings-console .update-release-notes ul { margin: 0 0 16px; padding-left: 22px; }
 .settings-console .update-release-notes li + li { margin-top: 6px; }
-.settings-console .update-release-notes code { font-size: 0.95em; background: var(--console-raised); border-radius: 4px; padding: 1px 4px; }
+.settings-console .update-release-notes code { font-size: 0.95em; background: var(--console-bg); border-radius: 4px; padding: 1px 4px; }
 @media (max-width: 640px) {
   #page-global-settings .settings-console .update-release-notes,
   #page-global-settings .settings-console .update-release-notes h3 { font-size: 16px; }

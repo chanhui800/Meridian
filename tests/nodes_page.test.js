@@ -129,12 +129,12 @@ test('node row address follows the configured DNS publication family', () => {
   vm.createContext(sandbox);
   vm.runInContext(page, sandbox);
   const node = {
-    address_v4: '140.245.35.86',
-    address_v6: '2603:c02b:301:ac39:0:b302:2cf:f545',
+    address_v4: '203.0.113.86',
+    address_v6: '2001:db8::1',
   };
-  assert.equal(sandbox.nodeAddressLabel({ ...node, dns_publish: 'v4' }), '140.245.35.86');
-  assert.equal(sandbox.nodeAddressLabel({ ...node, dns_publish: 'v6' }), '2603:c02b:301:ac39:0:b302:2cf:f545');
-  assert.equal(sandbox.nodeAddressLabel({ ...node, dns_publish: 'auto' }), '140.245.35.86');
+  assert.equal(sandbox.nodeAddressLabel({ ...node, dns_publish: 'v4' }), '203.0.113.86');
+  assert.equal(sandbox.nodeAddressLabel({ ...node, dns_publish: 'v6' }), '2001:db8::1');
+  assert.equal(sandbox.nodeAddressLabel({ ...node, dns_publish: 'auto' }), '203.0.113.86');
   assert.equal(sandbox.nodeAddressLabel({ address_v4: node.address_v4, address_v6: '', dns_publish: 'v6' }), '等待地址上报');
   assert.equal(sandbox.nodeAddressLabel({ address_v4: '', address_v6: node.address_v6, dns_publish: 'auto' }), '等待地址上报');
 });
@@ -273,9 +273,9 @@ test('node DNS address fallback ignores private and carrier-grade NAT values', (
   assert.equal(h.sandbox.reportedNodeAddress({
     net_addresses: [
       { family: 'v4', address: '100.64.0.1' },
-      { family: 'v4', address: '140.245.35.86' },
+      { family: 'v4', address: '203.0.113.86' },
     ],
-  }, 'v4'), '140.245.35.86');
+  }, 'v4'), '203.0.113.86');
 });
 
 test('node can save a DNS family before the Agent reports its address', async () => {

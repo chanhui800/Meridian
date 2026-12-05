@@ -247,3 +247,37 @@ func TestAppendDashboardRealtimePointBoundsAndReplacement(t *testing.T) {
 		t.Fatalf("duplicate timestamp was not replaced: len=%d latest=%+v", len(points), points[len(points)-1])
 	}
 }
+
+func TestDashboardRealtimePartialAgentStaleKeepsHealthyAggregateSpeed(t *testing.T) {
+	first := &TrafficSnapshot{
+		BillingMode: "outbound",
+		LiveSites: []SiteTraffic{
+			{ID: 1, CumulativeBytesIn: 0, CumulativeBytesOut: 1000, Requests: 1},
+			{ID: 2, CumulativeBytesIn: 0, CumulativeBytesOut: 500, Requests: 1, AgentRuntime: true, AgentSampledAtMS: 1_000, AgentReceivedAtMS: 1_000, AgentDownloadBPS: 25, AgentRateValid: true},
+		},
+	}
+	_, previous := dashboardRealtimePointFromSnapshot(first, nil, 1_000)
+
+	// Site 1 continues locally with 400 bytes over 2s (= 200 B/s), while Site 2's Agent goes stale
+	staleAt := 1_000 + agentRealtimeRateHoldWindow.Milliseconds() + 2_000
+	second := &TrafficSnapshot{
+		BillingMode: "outbound",
+		LiveSites: []SiteTraffic{
+			{ID: 1, CumulativeBytesIn: 0, CumulativeBytesOut: 1000 + (staleAt-1_000)/1000*200, Requests: 2},
+			{ID: 2, CumulativeBytesIn: 0, CumulativeBytesOut: 500, Requests: 1, AgentRuntime: true, AgentSampledAtMS: 1_000, AgentReceivedAtMS: 1_000, AgentDownloadBPS: 25, AgentRateValid: true},
+		},
+	}
+	point, _ := dashboardRealtimePointFromSnapshot(second, previous, staleAt)
+	if point.SpeedUnavailable {
+		t.Fatalf("healthy site speed must not be marked aggregate unavailable when only one Agent is stale: %+v", point)
+	}
+	if point.DownloadBPS != 200 {
+		t.Fatalf("aggregate DownloadBPS=%v, want healthy site speed 200", point.DownloadBPS)
+	}
+	if point.UnavailableSites != 1 || point.TotalAgentSites != 1 {
+		t.Fatalf("unavailable/agent counts=%d/%d, want 1/1", point.UnavailableSites, point.TotalAgentSites)
+	}
+	if !point.SiteContributions[2].SpeedUnavailable {
+		t.Fatalf("stale site contribution must still be marked SpeedUnavailable: %+v", point.SiteContributions[2])
+	}
+}

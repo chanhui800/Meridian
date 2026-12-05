@@ -12,6 +12,7 @@ if [ "${MERIDIAN_INSTALL_TEST_FOCUS:-}" = purge-guard ]; then
     exit 0
 fi
 bash "${REPO_ROOT}/tests/install_online_update_test.sh"
+bash "${REPO_ROOT}/tests/install_http2_test.sh"
 TEST_ROOT=$(mktemp -d)
 
 cleanup() {
@@ -330,6 +331,7 @@ done
 
 mkdir -p "$(dirname -- "$NGINX_CONFIG")"
 generated_nginx="${TEST_ROOT}/generated-nginx.conf"
+nginx_http2_syntax() { printf 'listen\n'; }
 write_panel_nginx_config panel.example.com 19090 "$generated_nginx"
 assert_contains "$generated_nginx" "$NGINX_MARKER"
 assert_contains "$generated_nginx" 'proxy_pass http://127.0.0.1:19090;'

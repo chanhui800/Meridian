@@ -970,9 +970,16 @@ async function showSiteLiveDetails(site, button) {
 	const siteID = Number(site && site.id);
 	if (!Number.isSafeInteger(siteID) || siteID <= 0) return;
 	const modalIntent = beginModalIntent('sites');
+	const hasPulseMarkup = Boolean(button && typeof button.innerHTML === 'string' && button.innerHTML.includes('site-live-pulse'));
+	const previousHTML = button && (button.dataset.siteLiveIntent ? button.dataset.siteLivePreviousHtml : (hasPulseMarkup ? button.innerHTML : ''));
 	const previousText = button && (button.dataset.siteLiveIntent ? button.dataset.siteLivePreviousText : button.textContent);
 	if (button) {
 		button.dataset.siteLivePreviousText = previousText || '正在播放';
+		if (previousHTML) {
+			button.dataset.siteLivePreviousHtml = previousHTML;
+		} else {
+			delete button.dataset.siteLivePreviousHtml;
+		}
 		button.dataset.siteLiveIntent = String(modalIntent.generation);
 		button.disabled = true;
 		button.textContent = '…';
@@ -1000,9 +1007,14 @@ async function showSiteLiveDetails(site, button) {
 	} finally {
 		if (button && button.isConnected && button.dataset.siteLiveIntent === String(modalIntent.generation)) {
 			delete button.dataset.siteLiveIntent;
+			delete button.dataset.siteLivePreviousHtml;
 			delete button.dataset.siteLivePreviousText;
 			button.disabled = false;
-			button.textContent = previousText || 'live';
+			if (previousHTML) {
+				button.innerHTML = previousHTML;
+			} else {
+				button.textContent = previousText || '正在播放';
+			}
 		}
 	}
 }
@@ -1133,6 +1145,7 @@ async function showPanelCertificateModal() {
 		Toast.error(`无法读取证书状态：${error.message}`);
 		return;
 	}
+	if (!status) return;
 	document.getElementById('modal-title').textContent = 'TLS 证书';
 	document.getElementById('modal-body').innerHTML = `
 	  <div id="m-panel-certificate-status">${renderPanelCertificateStatus(status)}</div>
@@ -1568,6 +1581,7 @@ async function showSiteIconManager(site) {
         setBusy(true);
         try {
           const updated = await API.updateSiteIcon(site.id, button.dataset.iconName || '', button.dataset.iconUrl || '');
+          if (!updated) return;
           site.icon_name = updated.icon_name || '';
           site.icon_url = updated.icon_url || '';
           if (!isCurrentModal()) return;
@@ -1655,6 +1669,7 @@ async function showSiteIconManager(site) {
     setBusy(true);
     try {
       const updated = await API.updateSiteIcon(site.id, '', '');
+      if (!updated) return;
       site.icon_name = updated.icon_name || '';
       site.icon_url = updated.icon_url || '';
       if (!isCurrentModal()) return;
@@ -2262,6 +2277,7 @@ async function showSiteModal(site) {
 window.toggleSiteAction = async function(id) {
   try {
     const res = await API.toggleSite(id);
+    if (!res) return;
     Toast.success(res.enabled ? '站点已启用' : '站点已停用');
     loadSites();
   } catch (e) {

@@ -125,6 +125,66 @@ func TestEdgeTrafficCounterSurvivesHotApply(t *testing.T) {
 	}
 }
 
+func TestEdgeSiteRequestAdmissionIsSharedAcrossHotApplyGenerations(t *testing.T) {
+	runtime := &edgeAgentRuntime{}
+	firstCounter := runtime.trafficCounterFor(42)
+	secondCounter := runtime.trafficCounterFor(42)
+	if firstCounter == nil || firstCounter != secondCounter {
+		t.Fatal("hot apply did not retain the site's traffic counter")
+	}
+	// Use one slot to make a simulated draining generation deterministic.
+	firstCounter.requestSlots = make(chan struct{}, 1)
+	oldGeneration := &ProxyInstance{trafficCounter: firstCounter, requestSlots: firstCounter.requestSlots}
+	newGeneration := &ProxyInstance{trafficCounter: secondCounter, requestSlots: secondCounter.requestSlots}
+	if !oldGeneration.acquireRequestSlot() {
+		t.Fatal("old generation could not acquire the available site slot")
+	}
+	if newGeneration.acquireRequestSlot() {
+		newGeneration.releaseRequestSlot()
+		t.Fatal("new generation exceeded the shared site capacity while old request was draining")
+	}
+	oldGeneration.releaseRequestSlot()
+	if !newGeneration.acquireRequestSlot() {
+		t.Fatal("new generation did not acquire the site slot after old request drained")
+	}
+	newGeneration.releaseRequestSlot()
+}
+
+func TestEdgeRetiredTrafficCounterGCWaitsForRequestSlotRelease(t *testing.T) {
+	runtime := &edgeAgentRuntime{}
+	counter := runtime.trafficCounterFor(42)
+	if counter == nil {
+		t.Fatal("missing stable traffic counter")
+	}
+	runtime.siteReported = map[int64]ProxyRuntimeStat{
+		42: {SiteID: 42},
+	}
+	counter.admissionMu.Lock()
+	counter.requestSlots <- struct{}{}
+	gcDone := make(chan struct{})
+	go func() {
+		runtime.gcRetiredTrafficCounters(map[int64]bool{42: true})
+		close(gcDone)
+	}()
+	counter.admissionMu.Unlock()
+	<-gcDone
+	if got := runtime.trafficCounters[42]; got != counter {
+		t.Fatal("GC retired a site counter while its old-generation request slot was still occupied")
+	}
+	<-counter.requestSlots
+	runtime.gcRetiredTrafficCounters(map[int64]bool{42: true})
+	if _, exists := runtime.trafficCounters[42]; exists {
+		t.Fatal("GC did not retire an acknowledged, idle counter after the final slot was released")
+	}
+	if next := runtime.trafficCounterFor(42); next == counter || next.requestSlots == counter.requestSlots {
+		t.Fatal("rejoining site reused the retired generation's counter or request gate")
+	}
+	oldGeneration := &ProxyInstance{trafficCounter: counter, requestSlots: counter.requestSlots}
+	if _, accepted := oldGeneration.beginHTTPRequest(httptest.NewRecorder()); accepted {
+		t.Fatal("a retired generation reopened its request gate after a new generation was created")
+	}
+}
+
 func TestEdgeTrafficCounterEpochAdvancesAfterRetirement(t *testing.T) {
 	runtime := &edgeAgentRuntime{}
 	first := runtime.trafficCounterFor(42, "epoch.example.test")

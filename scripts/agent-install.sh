@@ -31,6 +31,20 @@ if [ -z "$controller_url" ] || [ -z "$enrollment_token" ]; then
   exit 2
 fi
 controller_url=${controller_url%/}
+case "$controller_url" in
+  https://?*) ;;
+  *)
+    echo 'controller URL must start with https://' >&2
+    exit 2
+    ;;
+esac
+case "$controller_url" in
+  *[[:space:]]*|*'
+'*|*\"*|*\'*|*'$'*|*'`'*|*';'*|*'|'*|*'&'*|*'<'*|*'>'*|*\\*)
+    echo 'controller URL contains disallowed characters' >&2
+    exit 2
+    ;;
+esac
 install_dir=/opt/meridian-agent
 state_dir=/var/lib/meridian-agent
 token_dir=/etc/meridian-agent
@@ -359,7 +373,11 @@ rollback() {
     rm -f "$state_file"
   fi
   if [ "$had_service" -eq 1 ]; then
-    install -m 0755 "$service_backup" "$managed_service_file.rollback"
+    rollback_service_mode=0644
+    if [ "$init_system" = "openrc" ]; then
+      rollback_service_mode=0755
+    fi
+    install -m "$rollback_service_mode" "$service_backup" "$managed_service_file.rollback"
     mv -f "$managed_service_file.rollback" "$managed_service_file"
   else
     rm -f "$managed_service_file"
@@ -397,7 +415,7 @@ agent_enrolled_with_controller() {
   [ -n "$token" ] || return 1
   # The capture is required: under set -e a failing outer command would abort
   # the installer, and an unreachable Controller must not read as "not enrolled".
-  code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
+  code="$(curl --proto '=https' --proto-redir '=https' --tlsv1.2 -s -o /dev/null -w '%{http_code}' --max-time 10 \
     -H "Authorization: Bearer $token" \
     "$controller_url/api/agent/config" 2>/dev/null)" || code=000
   case "$code" in

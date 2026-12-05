@@ -10,6 +10,9 @@
   --glass-border: rgba(255,255,255,.08);
   --white: #ffffff;
   --white-87: rgba(255,255,255,.87);
+  --white-80: rgba(255,255,255,.80);
+  --white-72: rgba(255,255,255,.72);
+  --white-70: rgba(255,255,255,.70);
   --white-60: rgba(255,255,255,.60);
   --white-38: rgba(255,255,255,.38);
   --white-12: rgba(255,255,255,.12);
@@ -44,6 +47,9 @@ html[data-theme="light"] {
   --glass-border: rgba(15,23,42,.12);
   --white: #111827;
   --white-87: rgba(15,23,42,.87);
+  --white-80: rgba(15,23,42,.80);
+  --white-72: rgba(15,23,42,.74);
+  --white-70: rgba(15,23,42,.72);
   --white-60: rgba(15,23,42,.64);
   --white-38: rgba(15,23,42,.48);
   --white-12: rgba(15,23,42,.12);

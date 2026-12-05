@@ -17,6 +17,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -32,7 +34,22 @@ const (
 	tmdbCastJSONMaxBytes          = 16 << 10
 	tmdbGenresJSONMaxBytes        = 4 << 10
 	tmdbStillsJSONMaxBytes        = 16 << 10
+	tmdbImageCacheMaxEntries      = 256
+	tmdbImageCacheMaxBytes        = 32 << 20
+	tmdbImageCacheTTL             = 6 * time.Hour
 )
+
+type tmdbCachedImage struct {
+	data        []byte
+	contentType string
+	storedAt    time.Time
+	lastUsed    time.Time
+}
+
+type tmdbImageResult struct {
+	data        []byte
+	contentType string
+}
 
 func marshalTMDBCast(value []tmdbCastMember) string {
 	data, err := json.Marshal(normalizeTMDBCast(value))
@@ -97,13 +114,108 @@ type tmdbService struct {
 	detailsRefreshCursor   int64
 	detailsRefreshComplete bool
 	credentialCheckClock   atomic.Int64
+
+	imageCacheMu    sync.Mutex
+	imageCache      map[string]*tmdbCachedImage
+	imageCacheBytes int64
+	imageCacheGen   uint64
+	imageFetchGroup singleflight.Group
 }
 
 func newTMDBService(db *DB, client *tmdbClient) *tmdbService {
 	if client == nil {
 		client = newTMDBClient(nil)
 	}
-	return &tmdbService{db: db, client: client, wake: make(chan struct{}, 1)}
+	return &tmdbService{
+		db:         db,
+		client:     client,
+		wake:       make(chan struct{}, 1),
+		imageCache: make(map[string]*tmdbCachedImage),
+	}
+}
+
+func (s *tmdbService) clearImageCache() {
+	if s == nil {
+		return
+	}
+	s.imageCacheMu.Lock()
+	s.imageCache = make(map[string]*tmdbCachedImage)
+	s.imageCacheBytes = 0
+	s.imageCacheGen++
+	s.imageCacheMu.Unlock()
+}
+
+func (s *tmdbService) currentImageCacheGen() uint64 {
+	if s == nil {
+		return 0
+	}
+	s.imageCacheMu.Lock()
+	gen := s.imageCacheGen
+	s.imageCacheMu.Unlock()
+	return gen
+}
+
+func (s *tmdbService) getCachedImage(key string, now time.Time) ([]byte, string, bool) {
+	if s == nil || key == "" {
+		return nil, "", false
+	}
+	s.imageCacheMu.Lock()
+	defer s.imageCacheMu.Unlock()
+	entry, ok := s.imageCache[key]
+	if !ok {
+		return nil, "", false
+	}
+	if now.Sub(entry.storedAt) > tmdbImageCacheTTL {
+		s.imageCacheBytes -= int64(len(entry.data))
+		delete(s.imageCache, key)
+		return nil, "", false
+	}
+	entry.lastUsed = now
+	return entry.data, entry.contentType, true
+}
+
+func (s *tmdbService) putCachedImage(key string, data []byte, contentType string, now time.Time) {
+	s.putCachedImageForGen(key, data, contentType, now, s.currentImageCacheGen())
+}
+
+func (s *tmdbService) putCachedImageForGen(key string, data []byte, contentType string, now time.Time, expectedGen uint64) {
+	if s == nil || key == "" || len(data) == 0 || int64(len(data)) > tmdbImageCacheMaxBytes/2 {
+		return
+	}
+	s.imageCacheMu.Lock()
+	defer s.imageCacheMu.Unlock()
+	if s.imageCacheGen != expectedGen {
+		return
+	}
+	if s.imageCache == nil {
+		s.imageCache = make(map[string]*tmdbCachedImage)
+	}
+	if existing, ok := s.imageCache[key]; ok {
+		s.imageCacheBytes -= int64(len(existing.data))
+		delete(s.imageCache, key)
+	}
+	for k, entry := range s.imageCache {
+		if now.Sub(entry.storedAt) > tmdbImageCacheTTL {
+			s.imageCacheBytes -= int64(len(entry.data))
+			delete(s.imageCache, k)
+		}
+	}
+	for len(s.imageCache) >= tmdbImageCacheMaxEntries || s.imageCacheBytes+int64(len(data)) > tmdbImageCacheMaxBytes {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, entry := range s.imageCache {
+			if oldestKey == "" || entry.lastUsed.Before(oldestTime) {
+				oldestKey, oldestTime = k, entry.lastUsed
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		s.imageCacheBytes -= int64(len(s.imageCache[oldestKey].data))
+		delete(s.imageCache, oldestKey)
+	}
+	s.imageCache[key] = &tmdbCachedImage{data: data, contentType: contentType, storedAt: now, lastUsed: now}
+	s.imageCacheBytes += int64(len(data))
 }
 
 func (s *tmdbService) Wake() {
@@ -301,12 +413,12 @@ func (s *tmdbService) runOne(ctx context.Context, now time.Time) (bool, error) {
 	var apiErr *tmdbAPIError
 	if !errors.As(lookupErr, &apiErr) {
 		attempts := jobAttempts(job.ID, s.db)
-		return true, s.db.retryTMDBJob(job.ID, job.JobRevision, attempts, "network", now.Add(tmdbRetryDelay(attempts)).UnixMilli())
+		return true, s.db.retryTMDBJob(job.ID, job.JobRevision, "network", now.Add(tmdbRetryDelay(attempts)).UnixMilli())
 	}
 	switch apiErr.Code {
 	case "auth":
 		_ = s.db.markTMDBCredentialResultForToken(stored.TokenCiphertext, tmdbCredentialInvalid, "auth", testedAtMS)
-		return true, s.db.retryTMDBJob(job.ID, job.JobRevision, 1, "auth", now.Add(6*time.Hour).UnixMilli())
+		return true, s.db.retryTMDBJob(job.ID, job.JobRevision, "auth", now.Add(6*time.Hour).UnixMilli())
 	case "no_confident_match", "insufficient_metadata", "unsupported_media_type", "client_error", "redirect":
 		return true, s.db.finishTMDBJobWithoutMatch(job.ID, job.JobRevision, apiErr.Code, now.UnixMilli())
 	default:
@@ -315,7 +427,7 @@ func (s *tmdbService) runOne(ctx context.Context, now time.Time) (bool, error) {
 		if wait <= 0 {
 			wait = tmdbRetryDelay(attempts)
 		}
-		return true, s.db.retryTMDBJob(job.ID, job.JobRevision, attempts, apiErr.Code, now.Add(wait).UnixMilli())
+		return true, s.db.retryTMDBJob(job.ID, job.JobRevision, apiErr.Code, now.Add(wait).UnixMilli())
 	}
 }
 
@@ -324,21 +436,53 @@ func (d *DB) cachedTMDBMetadata(item tmdbLookupMedia, language string, nowMS int
 	if item.TMDBType == "movie" || item.TMDBType == "tv" {
 		tmdbType = item.TMDBType
 	}
-	// New episode provider IDs can refer to the episode itself. Only a
-	// completed lookup has resolved the shared series ID used by this cache.
-	unresolvedEpisode := strings.EqualFold(strings.TrimSpace(item.MediaType), "episode") && item.DetailsVersion == 0
-	if item.TMDBID <= 0 || tmdbType == "" || unresolvedEpisode {
+	isEpisode := strings.EqualFold(strings.TrimSpace(item.MediaType), "episode")
+	resolvedTMDBID := item.TMDBID
+	// An episode row with tmdb_type='tv' and tmdb_id>0 carries a verified
+	// series ID (resolved via parent SeriesId or a prior lookup). Legacy
+	// episode rows without tmdb_type='tv' must not trust a raw episode ID.
+	if isEpisode && item.TMDBType != "tv" {
+		resolvedTMDBID = 0
+	}
+	// Reuse an already-resolved series TMDB ID across sibling episodes of the
+	// same show (scoped to the same site and generic source) so binge-watching
+	// episodes 2..N hits tmdb_cache immediately with zero redundant API calls.
+	if isEpisode && resolvedTMDBID <= 0 && item.SiteID > 0 && strings.TrimSpace(item.SeriesName) != "" {
+		sourceKey, _ := splitWatchHistoryStoredItemID(item.UpstreamItemID)
+		var siblingTMDBID int64
+		var err error
+		if sourceKey != "" {
+			prefix := watchHistorySourceItemPrefix + sourceKey + ":"
+			upper := watchHistorySourceItemPrefix + sourceKey + ";"
+			err = d.db.QueryRow(`SELECT tmdb_id FROM media_items
+				WHERE site_id=? AND upstream_item_id>=? AND upstream_item_id<? AND media_type='episode'
+				AND lower(trim(series_name))=lower(trim(?)) AND tmdb_type='tv' AND tmdb_id>0 AND details_version>=?
+				ORDER BY metadata_updated_at_ms DESC LIMIT 1`,
+				item.SiteID, prefix, upper, item.SeriesName, tmdbDetailsVersion).Scan(&siblingTMDBID)
+		} else {
+			err = d.db.QueryRow(`SELECT tmdb_id FROM media_items
+				WHERE site_id=? AND substr(upstream_item_id,1,6)<>char(31)||'whs1:' AND media_type='episode'
+				AND lower(trim(series_name))=lower(trim(?)) AND tmdb_type='tv' AND tmdb_id>0 AND details_version>=?
+				ORDER BY metadata_updated_at_ms DESC LIMIT 1`,
+				item.SiteID, item.SeriesName, tmdbDetailsVersion).Scan(&siblingTMDBID)
+		}
+		if err == nil && siblingTMDBID > 0 {
+			resolvedTMDBID = siblingTMDBID
+			tmdbType = "tv"
+		}
+	}
+	if resolvedTMDBID <= 0 || tmdbType == "" {
 		return tmdbMetadata{}, false, nil
 	}
 	var metadata tmdbMetadata
 	metadata.TMDBType = tmdbType
-	metadata.TMDBID = item.TMDBID
+	metadata.TMDBID = resolvedTMDBID
 	var castJSON, genresJSON, stillsJSON string
 	var detailsVersion int
 	err := d.db.QueryRow(`SELECT title, original_title, overview, release_year, release_date, poster_path, backdrop_path,
 		vote_average, genres_json, status, last_air_date, next_air_date, next_season_number, next_episode_number,
 		next_episode_name, season_count, episode_count, stills_json, cast_json, details_version
-		FROM tmdb_cache WHERE tmdb_type=? AND tmdb_id=? AND language=? AND expires_at_ms>?`, tmdbType, item.TMDBID, language, nowMS).Scan(
+		FROM tmdb_cache WHERE tmdb_type=? AND tmdb_id=? AND language=? AND expires_at_ms>?`, tmdbType, resolvedTMDBID, language, nowMS).Scan(
 		&metadata.Title, &metadata.OriginalTitle, &metadata.Overview, &metadata.ReleaseYear, &metadata.ReleaseDate,
 		&metadata.PosterPath, &metadata.BackdropPath, &metadata.VoteAverage, &genresJSON, &metadata.Status,
 		&metadata.LastAirDate, &metadata.NextAirDate, &metadata.NextSeasonNumber, &metadata.NextEpisodeNumber,
@@ -395,12 +539,12 @@ func (d *DB) claimTMDBJob(nowMS int64) (tmdbLookupMedia, bool, error) {
 	}
 	defer tx.Rollback()
 	var item tmdbLookupMedia
-	err = tx.QueryRow(`SELECT m.id, j.revision, m.details_version, m.media_type, m.title, m.original_title, m.production_year,
+	err = tx.QueryRow(`SELECT m.id, m.site_id, m.upstream_item_id, j.revision, m.details_version, m.media_type, m.title, m.original_title, m.production_year,
 		m.series_name, m.season_number, m.episode_number, m.tmdb_type, m.tmdb_id, m.imdb_id, m.tvdb_id
 		FROM tmdb_jobs j JOIN media_items m ON m.id=j.media_item_id
 		WHERE j.state IN ('pending','retry','running') AND j.next_attempt_at_ms<=? AND j.lease_until_ms<=?
 		ORDER BY j.next_attempt_at_ms, j.media_item_id LIMIT 1`, nowMS, nowMS).Scan(
-		&item.ID, &item.JobRevision, &item.DetailsVersion, &item.MediaType, &item.Title, &item.OriginalTitle, &item.ProductionYear,
+		&item.ID, &item.SiteID, &item.UpstreamItemID, &item.JobRevision, &item.DetailsVersion, &item.MediaType, &item.Title, &item.OriginalTitle, &item.ProductionYear,
 		&item.SeriesName, &item.SeasonNumber, &item.EpisodeNumber, &item.TMDBType, &item.TMDBID, &item.IMDBID, &item.TVDBID,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -513,10 +657,7 @@ func (d *DB) completeTMDBJob(mediaItemID, expectedRevision int64, metadata tmdbM
 	return tx.Commit()
 }
 
-func (d *DB) retryTMDBJob(mediaItemID, expectedRevision int64, attempts int, errorCode string, nextAttemptMS int64) error {
-	if attempts < 1 {
-		attempts = 1
-	}
+func (d *DB) retryTMDBJob(mediaItemID, expectedRevision int64, errorCode string, nextAttemptMS int64) error {
 	if len(errorCode) > 64 {
 		errorCode = errorCode[:64]
 	}
@@ -642,41 +783,60 @@ func (s *tmdbService) fetchWatchHistoryImage(ctx context.Context, mediaItemID in
 		imageBase = tmdbImageBaseWithSize(base, "w185")
 	}
 	imageURL := strings.TrimRight(imageBase.String(), "/") + imagePath
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, imageURL, nil)
-	if err != nil {
-		return nil, "", err
+	if cachedData, cachedType, ok := s.getCachedImage(imageURL, time.Now()); ok {
+		return cachedData, cachedType, nil
 	}
-	req.Header.Set("Accept", "image/avif,image/webp,image/png,image/jpeg")
-	req.Header.Set("User-Agent", "Meridian/"+strings.TrimPrefix(appVersion, "v"))
-	resp, err := s.client.httpClient.Do(req)
-	if err != nil {
-		return nil, "", err
+	resultCh := s.imageFetchGroup.DoChan(imageURL, func() (any, error) {
+		fetchGen := s.currentImageCacheGen()
+		fetchCtx, cancel := context.WithTimeout(context.Background(), tmdbHTTPTimeout)
+		defer cancel()
+		req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, imageURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Accept", "image/webp,image/png,image/jpeg")
+		req.Header.Set("User-Agent", "Meridian/"+strings.TrimPrefix(appVersion, "v"))
+		resp, err := s.client.httpClient.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 32<<10))
+			return nil, fmt.Errorf("image upstream status %d", resp.StatusCode)
+		}
+		if resp.ContentLength > tmdbPosterMaxBytes {
+			return nil, fmt.Errorf("image too large")
+		}
+		contentType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+		if err != nil {
+			return nil, fmt.Errorf("invalid image content type")
+		}
+		switch contentType {
+		case "image/jpeg", "image/png", "image/webp":
+		default:
+			return nil, fmt.Errorf("unsupported image content type")
+		}
+		data, err := io.ReadAll(io.LimitReader(resp.Body, tmdbPosterMaxBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if len(data) > tmdbPosterMaxBytes {
+			return nil, fmt.Errorf("image too large")
+		}
+		s.putCachedImageForGen(imageURL, data, contentType, time.Now(), fetchGen)
+		return tmdbImageResult{data: data, contentType: contentType}, nil
+	})
+	select {
+	case <-ctx.Done():
+		return nil, "", ctx.Err()
+	case res := <-resultCh:
+		if res.Err != nil {
+			return nil, "", res.Err
+		}
+		loaded := res.Val.(tmdbImageResult)
+		return loaded.data, loaded.contentType, nil
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 32<<10))
-		return nil, "", fmt.Errorf("image upstream status %d", resp.StatusCode)
-	}
-	if resp.ContentLength > tmdbPosterMaxBytes {
-		return nil, "", fmt.Errorf("image too large")
-	}
-	contentType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	if err != nil {
-		return nil, "", fmt.Errorf("invalid image content type")
-	}
-	switch contentType {
-	case "image/jpeg", "image/png", "image/webp":
-	default:
-		return nil, "", fmt.Errorf("unsupported image content type")
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, tmdbPosterMaxBytes+1))
-	if err != nil {
-		return nil, "", err
-	}
-	if len(data) > tmdbPosterMaxBytes {
-		return nil, "", fmt.Errorf("image too large")
-	}
-	return data, contentType, nil
 }
 
 func tmdbImageBaseWithSize(base *url.URL, size string) *url.URL {

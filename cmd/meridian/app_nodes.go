@@ -608,7 +608,10 @@ func proxyAgentReleaseBinaryWithManifest(w http.ResponseWriter, r *http.Request,
 	if err != nil {
 		return false, err
 	}
-	client := &http.Client{Timeout: 2 * time.Minute, CheckRedirect: func(req *http.Request, _ []*http.Request) error {
+	client := &http.Client{Timeout: 2 * time.Minute, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("too many GitHub redirects")
+		}
 		if req.URL.Scheme != "https" {
 			return errors.New("refusing non-HTTPS GitHub redirect")
 		}
@@ -750,6 +753,7 @@ func (a *App) handleAgentEnroll(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleAgentReport(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set(agentRequestProtocolHeader, strconv.Itoa(agentRequestProtocolVersion))
 	if r.Method != http.MethodPost {
 		a.jsonErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
@@ -801,6 +805,7 @@ func (a *App) handleAgentReport(w http.ResponseWriter, r *http.Request) {
 		"accepted_media_site_ids": result.AcceptedMediaSiteIDs, "discarded_media_site_ids": result.DiscardedMediaSiteIDs,
 		"accepted_retention_site_ids": result.AcceptedRetentionSiteIDs, "discarded_retention_site_ids": result.DiscardedRetentionSiteIDs,
 		"accepted_observation_site_ids": result.AcceptedObservationSiteIDs, "discarded_observation_site_ids": result.DiscardedObservationSiteIDs,
+		"accepted_user_identity_site_ids": result.AcceptedUserIdentitySiteIDs, "discarded_user_identity_site_ids": result.DiscardedUserIdentitySiteIDs,
 		"accepted_event_ids": result.AcceptedEventIDs, "accepted_event_uids": result.AcceptedEventUIDs,
 		"discarded_event_ids": result.DiscardedEventIDs, "discarded_event_uids": result.DiscardedEventUIDs,
 		"config_hash":    result.Node.DesiredConfigHash,
@@ -1056,6 +1061,7 @@ func (a *App) handleAgentWebSocket(ws *websocket.Conn) {
 			"accepted_media_site_ids": result.AcceptedMediaSiteIDs, "discarded_media_site_ids": result.DiscardedMediaSiteIDs,
 			"accepted_retention_site_ids": result.AcceptedRetentionSiteIDs, "discarded_retention_site_ids": result.DiscardedRetentionSiteIDs,
 			"accepted_observation_site_ids": result.AcceptedObservationSiteIDs, "discarded_observation_site_ids": result.DiscardedObservationSiteIDs,
+		"accepted_user_identity_site_ids": result.AcceptedUserIdentitySiteIDs, "discarded_user_identity_site_ids": result.DiscardedUserIdentitySiteIDs,
 			"accepted_event_ids": result.AcceptedEventIDs, "accepted_event_uids": result.AcceptedEventUIDs,
 			"discarded_event_ids": result.DiscardedEventIDs, "discarded_event_uids": result.DiscardedEventUIDs,
 			"config_hash":    result.Node.DesiredConfigHash,

@@ -43,6 +43,9 @@ const Router = {
     if (previous === 'watch-history' && hash !== 'watch-history' && typeof stopWatchHistoryRefresh === 'function') {
       stopWatchHistoryRefresh();
     }
+    if (previous === 'settings-tmdb' && hash !== 'settings-tmdb' && typeof stopTMDBCacheRefresh === 'function') {
+      stopTMDBCacheRefresh();
+    }
     if (previous === 'sites' && hash !== 'sites' && typeof stopSitesRefresh === 'function') {
       stopSitesRefresh();
     }
@@ -77,13 +80,14 @@ const Router = {
       }
     }
     document.querySelectorAll('.mobile-tab').forEach(tab => {
-      const active = tab.dataset.page === hash;
+      const active = tab.dataset.page === hash || (tab.dataset.page === 'global-settings' && this.parentRoutes.has(hash));
       tab.classList.toggle('active', active);
       if (typeof tab.setAttribute === 'function' && typeof tab.removeAttribute === 'function') {
         if (active) tab.setAttribute('aria-current', 'page');
         else tab.removeAttribute('aria-current');
       }
     });
+    this.syncCapsuleSlider();
 
     const meta = this.parentRoutes.has(hash) ? this.pageMeta['global-settings'] : (this.pageMeta[hash] || [hash, '']);
     const title = document.getElementById('app-page-title');
@@ -110,9 +114,53 @@ const Router = {
     if (handler) handler();
   },
 
+  syncCapsuleSlider(instant) {
+    if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+    const track = document.getElementById('capsule-track');
+    const slider = document.getElementById('capsule-slider');
+    if (!track || !slider || typeof track.querySelector !== 'function') return;
+    const activeTab = track.querySelector('.capsule-tab.active');
+    if (!activeTab) {
+      track.classList.remove('has-slider');
+      slider.classList.remove('is-ready');
+      return;
+    }
+    const trackRect = typeof track.getBoundingClientRect === 'function' ? track.getBoundingClientRect() : null;
+    const tabRect = typeof activeTab.getBoundingClientRect === 'function' ? activeTab.getBoundingClientRect() : null;
+    if (!trackRect || !tabRect || tabRect.width <= 0) {
+      track.classList.remove('has-slider');
+      slider.classList.remove('is-ready');
+      if (!instant && typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => this.syncCapsuleSlider(true));
+      }
+      return;
+    }
+    const borderLeft = track.clientLeft || 0;
+    const rawLeft = typeof activeTab.offsetLeft === 'number' && activeTab.offsetParent === track
+      ? activeTab.offsetLeft
+      : (tabRect.left - trackRect.left - borderLeft);
+    const left = Math.round(rawLeft);
+    const width = Math.round(activeTab.offsetWidth || tabRect.width);
+    if (instant) slider.classList.add('no-transition');
+    track.classList.add('has-slider');
+    slider.style.width = `${width}px`;
+    slider.style.transform = `translate3d(${Math.max(0, left)}px, 0, 0)`;
+    slider.classList.add('is-ready');
+    if (instant && typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => slider.classList.remove('no-transition'));
+    }
+  },
+
   init() {
     if (this.initialized) return;
     window.addEventListener('hashchange', () => this.resolve());
+    if (typeof window.addEventListener === 'function') {
+      window.addEventListener('resize', () => this.syncCapsuleSlider(true));
+      window.addEventListener('load', () => this.syncCapsuleSlider(true));
+    }
+    if (typeof document !== 'undefined' && document.fonts && document.fonts.ready && typeof document.fonts.ready.then === 'function') {
+      document.fonts.ready.then(() => this.syncCapsuleSlider(true));
+    }
     this.initialized = true;
   }
 };

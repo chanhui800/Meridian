@@ -10,9 +10,11 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
@@ -166,6 +168,8 @@ func (c *tmdbClient) testCredentials(ctx context.Context, token string) error {
 
 type tmdbLookupMedia struct {
 	ID             int64
+	SiteID         int64
+	UpstreamItemID string
 	JobRevision    int64
 	DetailsVersion int
 	MediaType      string
@@ -249,6 +253,8 @@ type tmdbSearchItem struct {
 	FirstAirDate     string           `json:"first_air_date"`
 	LastAirDate      string           `json:"last_air_date"`
 	VoteAverage      float64          `json:"vote_average"`
+	VoteCount        int              `json:"vote_count"`
+	Popularity       float64          `json:"popularity"`
 	Genres           []tmdbGenre      `json:"genres"`
 	Status           string           `json:"status"`
 	NumberOfSeasons  int              `json:"number_of_seasons"`
@@ -463,8 +469,124 @@ func tmdbTypeForMedia(mediaType string) string {
 	}
 }
 
+var (
+	tmdbTrailingYearPattern   = regexp.MustCompile(`[\s]*[\(\[（【]\s*(19|20)\d{2}\s*[\)\]）】]\s*$`)
+	tmdbTrailingSeasonPattern = regexp.MustCompile(`(?i)[\s\-:：·]*((?:第\s*[0-9一二三四五六七八九十百]+\s*[季部])|(?:season\s*\d+)|(?:s\d{1,2}))\s*$`)
+)
+
 func normalizeTMDBTitle(value string) string {
 	return strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(value)), " "))
+}
+
+func stripTMDBTitleDecorators(value string) string {
+	cleaned := strings.TrimSpace(value)
+	for range 2 {
+		next := strings.TrimSpace(tmdbTrailingYearPattern.ReplaceAllString(cleaned, ""))
+		next = strings.TrimSpace(tmdbTrailingSeasonPattern.ReplaceAllString(next, ""))
+		if next == cleaned || next == "" {
+			break
+		}
+		cleaned = next
+	}
+	return cleaned
+}
+
+func normalizeTMDBLooseTitle(value string) string {
+	cleaned := stripTMDBTitleDecorators(value)
+	var b strings.Builder
+	b.Grow(len(cleaned))
+	for _, r := range cleaned {
+		// Convert full-width ASCII variants (e.g. '：', '！', 'Ａ'-'Ｚ', '０'-'９') to half-width.
+		if r >= 0xFF01 && r <= 0xFF5E {
+			r -= 0xFEE0
+		} else if r == 0x3000 {
+			r = ' '
+		}
+		if unicode.IsLetter(r) || unicode.IsNumber(r) {
+			b.WriteRune(unicode.ToLower(r))
+		} else if unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r) {
+			b.WriteByte(' ')
+		}
+	}
+	return strings.Join(strings.Fields(b.String()), " ")
+}
+
+func tmdbAPIErrorCodeIs(err error, code string) bool {
+	if err == nil {
+		return false
+	}
+	if apiErr, ok := err.(*tmdbAPIError); ok && apiErr != nil {
+		return apiErr.Code == code
+	}
+	return false
+}
+
+func selectConfidentTMDBCandidate(candidates []tmdbSearchItem, tmdbType string, media tmdbLookupMedia) (tmdbSearchItem, bool) {
+	if len(candidates) == 0 {
+		return tmdbSearchItem{}, false
+	}
+	if len(candidates) == 1 {
+		return candidates[0], true
+	}
+	isEpisode := strings.EqualFold(strings.TrimSpace(media.MediaType), "episode")
+	if !isEpisode && strings.TrimSpace(media.OriginalTitle) != "" {
+		wantedOrig := normalizeTMDBLooseTitle(media.OriginalTitle)
+		if wantedOrig != "" {
+			narrowed := make([]tmdbSearchItem, 0, len(candidates))
+			for _, candidate := range candidates {
+				meta := candidate.metadata(tmdbType, "title")
+				if normalizeTMDBLooseTitle(meta.OriginalTitle) == wantedOrig || normalizeTMDBLooseTitle(meta.Title) == wantedOrig {
+					narrowed = append(narrowed, candidate)
+				}
+			}
+			if len(narrowed) == 1 {
+				return narrowed[0], true
+			}
+			if len(narrowed) > 1 {
+				candidates = narrowed
+			}
+		}
+	}
+	if !isEpisode && media.ProductionYear > 0 {
+		narrowed := make([]tmdbSearchItem, 0, len(candidates))
+		for _, candidate := range candidates {
+			meta := candidate.metadata(tmdbType, "title")
+			if meta.ReleaseYear == media.ProductionYear {
+				narrowed = append(narrowed, candidate)
+			}
+		}
+		if len(narrowed) == 1 {
+			return narrowed[0], true
+		}
+		if len(narrowed) > 1 {
+			candidates = narrowed
+		}
+	}
+	// When multiple TMDB entries share an identical title (very common for TV
+	// series where Episode air years cannot filter the series first-air year),
+	// pick the clearly dominant entry by vote count / poster presence rather
+	// than permanently failing with no_confident_match.
+	bestIdx, secondIdx := -1, -1
+	for i, candidate := range candidates {
+		if bestIdx == -1 || candidate.VoteCount > candidates[bestIdx].VoteCount ||
+			(candidate.VoteCount == candidates[bestIdx].VoteCount && candidate.Popularity > candidates[bestIdx].Popularity) {
+			secondIdx = bestIdx
+			bestIdx = i
+		} else if secondIdx == -1 || candidate.VoteCount > candidates[secondIdx].VoteCount ||
+			(candidate.VoteCount == candidates[secondIdx].VoteCount && candidate.Popularity > candidates[secondIdx].Popularity) {
+			secondIdx = i
+		}
+	}
+	if bestIdx >= 0 && secondIdx >= 0 {
+		best, second := candidates[bestIdx], candidates[secondIdx]
+		if best.VoteCount >= 20 && best.VoteCount >= second.VoteCount*5 {
+			return best, true
+		}
+		if best.VoteCount >= 10 && second.VoteCount == 0 && strings.TrimSpace(best.PosterPath) != "" {
+			return best, true
+		}
+	}
+	return tmdbSearchItem{}, false
 }
 
 func safeExternalID(value string) bool {
@@ -488,22 +610,29 @@ func (c *tmdbClient) lookupMedia(ctx context.Context, token, language string, me
 	if media.TMDBType == "movie" || media.TMDBType == "tv" {
 		tmdbType = media.TMDBType
 	}
-	// Emby/Jellyfin commonly put the TMDB episode ID in an Episode item. The
-	// TMDB v3 detail route for episodes needs series/season/episode coordinates,
-	// so never misroute that ID to /tv/{series_id}; fall back to the series title.
-	// A previously completed episode lookup already stores the resolved series
-	// ID. Reuse it for refreshes rather than searching the episode title again.
-	resolvedEpisodeSeries := strings.EqualFold(strings.TrimSpace(media.MediaType), "episode") && media.DetailsVersion > 0 && media.TMDBType == "tv"
-	if media.TMDBID > 0 && (strings.ToLower(strings.TrimSpace(media.MediaType)) != "episode" || resolvedEpisodeSeries) {
+	// Emby/Jellyfin commonly put the TMDB episode ID in an Episode item, which
+	// watch_history never persists. An episode row with tmdb_type='tv' and
+	// tmdb_id>0 carries a resolved series ID (either from parent SeriesId
+	// metadata or a prior lookup, even after cache clear resets details_version).
+	isEpisode := strings.EqualFold(strings.TrimSpace(media.MediaType), "episode")
+	resolvedEpisodeSeries := isEpisode && media.TMDBType == "tv" && media.TMDBID > 0
+	var lastClientErr error
+	if media.TMDBID > 0 && (!isEpisode || resolvedEpisodeSeries) {
 		var item tmdbSearchItem
-		if err := c.doJSON(ctx, token, fmt.Sprintf("/%s/%d", tmdbType, media.TMDBID), tmdbDetailQuery(language), &item); err != nil {
+		err := c.doJSON(ctx, token, fmt.Sprintf("/%s/%d", tmdbType, media.TMDBID), tmdbDetailQuery(language), &item)
+		if err == nil {
+			// This response is already the detail document, including the requested
+			// credits/images expansion; do not issue the same detail request twice.
+			metadata := item.metadata(tmdbType, "tmdb_id")
+			metadata.Stills = normalizeTMDBImagesForLanguage(item.Images, language)
+			return metadata, nil
+		}
+		if !tmdbAPIErrorCodeIs(err, "client_error") {
 			return tmdbMetadata{}, err
 		}
-		// This response is already the detail document, including the requested
-		// credits/images expansion; do not issue the same detail request twice.
-		metadata := item.metadata(tmdbType, "tmdb_id")
-		metadata.Stills = normalizeTMDBImagesForLanguage(item.Images, language)
-		return metadata, nil
+		// Direct TMDB ID returned 4xx (e.g. deleted/stale ID in Emby): fall
+		// back to external IDs and title search instead of failing permanently.
+		lastClientErr = err
 	}
 	for _, external := range []struct {
 		id     string
@@ -521,7 +650,11 @@ func (c *tmdbClient) lookupMedia(ctx context.Context, token, language string, me
 		}
 		query := url.Values{"external_source": {external.source}, "language": {language}}
 		if err := c.doJSON(ctx, token, "/find/"+url.PathEscape(external.id), query, &result); err != nil {
-			return tmdbMetadata{}, err
+			if !tmdbAPIErrorCodeIs(err, "client_error") {
+				return tmdbMetadata{}, err
+			}
+			lastClientErr = err
+			continue
 		}
 		matches := result.MovieResults
 		if tmdbType == "tv" {
@@ -531,49 +664,105 @@ func (c *tmdbClient) lookupMedia(ctx context.Context, token, language string, me
 			return c.enrichTMDBMetadata(ctx, token, language, matches[0].metadata(tmdbType, external.source))
 		}
 	}
-	queryTitle := strings.TrimSpace(media.Title)
+	primaryTitle := strings.TrimSpace(media.Title)
 	if tmdbType == "tv" && strings.TrimSpace(media.SeriesName) != "" {
-		queryTitle = strings.TrimSpace(media.SeriesName)
+		primaryTitle = strings.TrimSpace(media.SeriesName)
 	}
-	if queryTitle == "" || len(queryTitle) > 256 {
+	searchTitles := make([]string, 0, 3)
+	seenQueries := make(map[string]struct{}, 3)
+	addSearchTitle := func(candidate string) {
+		candidate = strings.TrimSpace(candidate)
+		if candidate == "" || len(candidate) > 256 {
+			return
+		}
+		key := normalizeTMDBTitle(candidate)
+		if _, exists := seenQueries[key]; exists {
+			return
+		}
+		seenQueries[key] = struct{}{}
+		searchTitles = append(searchTitles, candidate)
+	}
+	addSearchTitle(primaryTitle)
+	if stripped := stripTMDBTitleDecorators(primaryTitle); stripped != "" {
+		addSearchTitle(stripped)
+	}
+	if !isEpisode {
+		addSearchTitle(media.OriginalTitle)
+		if strippedOrig := stripTMDBTitleDecorators(media.OriginalTitle); strippedOrig != "" {
+			addSearchTitle(strippedOrig)
+		}
+	}
+	if len(searchTitles) == 0 {
+		if lastClientErr != nil {
+			return tmdbMetadata{}, lastClientErr
+		}
 		return tmdbMetadata{}, &tmdbAPIError{Code: "insufficient_metadata"}
 	}
-	query := url.Values{"query": {queryTitle}, "language": {language}, "include_adult": {"false"}, "page": {"1"}}
-	// An Episode's ProductionYear is its air year, not necessarily the series'
-	// first-air year. Applying it to /search/tv would reject long-running shows.
-	if media.ProductionYear > 0 && strings.ToLower(strings.TrimSpace(media.MediaType)) != "episode" {
-		if tmdbType == "movie" {
-			query.Set("year", strconv.Itoa(media.ProductionYear))
-		} else {
-			query.Set("first_air_date_year", strconv.Itoa(media.ProductionYear))
+	wantedExact := make(map[string]struct{}, len(searchTitles))
+	wantedLoose := make(map[string]struct{}, len(searchTitles))
+	for _, title := range searchTitles {
+		if norm := normalizeTMDBTitle(title); norm != "" {
+			wantedExact[norm] = struct{}{}
+		}
+		if loose := normalizeTMDBLooseTitle(title); loose != "" {
+			wantedLoose[loose] = struct{}{}
 		}
 	}
-	var result struct {
-		Results []tmdbSearchItem `json:"results"`
-	}
-	if err := c.doJSON(ctx, token, "/search/"+tmdbType, query, &result); err != nil {
-		return tmdbMetadata{}, err
-	}
-	wanted := normalizeTMDBTitle(queryTitle)
-	exact := make([]tmdbSearchItem, 0, 2)
-	for _, candidate := range result.Results {
-		meta := candidate.metadata(tmdbType, "title")
-		if normalizeTMDBTitle(meta.Title) != wanted && normalizeTMDBTitle(meta.OriginalTitle) != wanted {
+	searchSucceeded := false
+	for _, queryTitle := range searchTitles {
+		query := url.Values{"query": {queryTitle}, "language": {language}, "include_adult": {"false"}, "page": {"1"}}
+		// An Episode's ProductionYear is its air year, not necessarily the series'
+		// first-air year. Applying it to /search/tv would reject long-running shows.
+		if media.ProductionYear > 0 && !isEpisode {
+			if tmdbType == "movie" {
+				query.Set("year", strconv.Itoa(media.ProductionYear))
+			} else {
+				query.Set("first_air_date_year", strconv.Itoa(media.ProductionYear))
+			}
+		}
+		var result struct {
+			Results []tmdbSearchItem `json:"results"`
+		}
+		if err := c.doJSON(ctx, token, "/search/"+tmdbType, query, &result); err != nil {
+			if !tmdbAPIErrorCodeIs(err, "client_error") {
+				return tmdbMetadata{}, err
+			}
+			lastClientErr = err
 			continue
 		}
-		if media.ProductionYear > 0 && meta.ReleaseYear > 0 && strings.ToLower(strings.TrimSpace(media.MediaType)) != "episode" && media.ProductionYear != meta.ReleaseYear {
-			continue
+		searchSucceeded = true
+		exact := make([]tmdbSearchItem, 0, 2)
+		loose := make([]tmdbSearchItem, 0, 2)
+		for _, candidate := range result.Results {
+			meta := candidate.metadata(tmdbType, "title")
+			if media.ProductionYear > 0 && meta.ReleaseYear > 0 && !isEpisode && media.ProductionYear != meta.ReleaseYear {
+				continue
+			}
+			_, titleExact := wantedExact[normalizeTMDBTitle(meta.Title)]
+			_, origExact := wantedExact[normalizeTMDBTitle(meta.OriginalTitle)]
+			if titleExact || origExact {
+				exact = append(exact, candidate)
+				continue
+			}
+			_, titleLoose := wantedLoose[normalizeTMDBLooseTitle(meta.Title)]
+			_, origLoose := wantedLoose[normalizeTMDBLooseTitle(meta.OriginalTitle)]
+			if titleLoose || origLoose {
+				loose = append(loose, candidate)
+			}
 		}
-		exact = append(exact, candidate)
+		pool := exact
+		if len(pool) == 0 {
+			pool = loose
+		}
+		if chosen, ok := selectConfidentTMDBCandidate(pool, tmdbType, media); ok {
+			metadata := chosen.metadata(tmdbType, "title")
+			return c.enrichTMDBMetadata(ctx, token, language, metadata)
+		}
 	}
-	if len(exact) != 1 {
-		return tmdbMetadata{}, &tmdbAPIError{Code: "no_confident_match"}
+	if !searchSucceeded && lastClientErr != nil {
+		return tmdbMetadata{}, lastClientErr
 	}
-	metadata := exact[0].metadata(tmdbType, "title")
-	// Search results do not include credits. Fetch the selected title's detail
-	// document once. A failed detail request must follow the worker's normal
-	// backoff instead of marking incomplete search data as a full shared cache.
-	return c.enrichTMDBMetadata(ctx, token, language, metadata)
+	return tmdbMetadata{}, &tmdbAPIError{Code: "no_confident_match"}
 }
 
 // enrichTMDBMetadata follows a successful search/find match with the detail

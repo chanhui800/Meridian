@@ -187,6 +187,7 @@ type NodeReport struct {
 	MediaCounts                   []NodeMediaCount         `json:"media_counts,omitempty"`
 	Retention                     []NodeRetentionStatus    `json:"retention,omitempty"`
 	Observations                  []NodeDynamicObservation `json:"observations,omitempty"`
+	UserIdentities                []NodeUserIdentity       `json:"user_identities,omitempty"`
 	Events                        []NodeRequestEvent       `json:"events,omitempty"`
 }
 
@@ -247,9 +248,11 @@ type NodeReportResult struct {
 	DiscardedMediaSiteIDs       []int64
 	AcceptedRetentionSiteIDs    []int64
 	DiscardedRetentionSiteIDs   []int64
-	AcceptedObservationSiteIDs  []int64
-	DiscardedObservationSiteIDs []int64
-	AcceptedEventIDs            []int64
+	AcceptedObservationSiteIDs   []int64
+	DiscardedObservationSiteIDs  []int64
+	AcceptedUserIdentitySiteIDs  []int64
+	DiscardedUserIdentitySiteIDs []int64
+	AcceptedEventIDs             []int64
 	AcceptedEventUIDs           []string
 	DiscardedEventIDs           []int64
 	DiscardedEventUIDs          []string
@@ -305,6 +308,14 @@ type NodeDynamicObservation struct {
 	ObservedAtMS       int64  `json:"observed_at_ms"`
 }
 
+type NodeUserIdentity struct {
+	SiteID       int64  `json:"site_id"`
+	SourceKey    string `json:"source_key,omitempty"`
+	UserID       string `json:"user_id"`
+	UserName     string `json:"user_name"`
+	ObservedAtMS int64  `json:"observed_at_ms"`
+}
+
 type NodeRequestEvent struct {
 	RequestDiagnostics
 	EventUID                string `json:"event_uid,omitempty"`
@@ -317,6 +328,10 @@ type NodeRequestEvent struct {
 	StatusCode              int    `json:"status_code"`
 	ClientIP                string `json:"client_ip,omitempty"`
 	UserAgent               string `json:"user_agent,omitempty"`
+	UserName                string `json:"user_name,omitempty"`
+	UserID                  string `json:"user_id,omitempty"`
+	SourceKey               string `json:"source_key,omitempty"`
+	SourceName              string `json:"source_name,omitempty"`
 	Authorization           string `json:"authorization,omitempty"`
 	Body                    string `json:"body,omitempty"`
 	ContentType             string `json:"content_type,omitempty"`
@@ -1302,6 +1317,15 @@ func (d *DB) DeleteControlNode(id int64) error {
 	if _, err := tx.Exec("DELETE FROM site_node_dns_graces WHERE node_id=?", id); err != nil {
 		return err
 	}
+	if _, err := tx.Exec("DELETE FROM site_node_host_aliases WHERE node_id=?", id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM node_request_events WHERE node_id=?", id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM client_access_agent_state WHERE node_id=?", id); err != nil {
+		return err
+	}
 	if _, err := tx.Exec("DELETE FROM agent_route_revocations WHERE node_id=?", id); err != nil {
 		return err
 	}
@@ -1659,7 +1683,7 @@ func validateNodeReport(report NodeReport) error {
 	if len(report.SiteStats) > 512 {
 		return errors.New("too many site stats")
 	}
-	if len(report.MediaCounts) > maxNodeTelemetryItemsPerReport || len(report.Retention) > maxNodeTelemetryItemsPerReport || len(report.Observations) > maxNodeTelemetryItemsPerReport {
+	if len(report.MediaCounts) > maxNodeTelemetryItemsPerReport || len(report.Retention) > maxNodeTelemetryItemsPerReport || len(report.Observations) > maxNodeTelemetryItemsPerReport || len(report.UserIdentities) > maxNodeTelemetryItemsPerReport {
 		return errors.New("too many telemetry items")
 	}
 	if len(report.Events) > maxNodeRequestEventsPerReport {
@@ -1690,11 +1714,22 @@ func validateNodeReport(report NodeReport) error {
 			return errors.New("invalid dynamic observation")
 		}
 	}
+	for _, identity := range report.UserIdentities {
+		if !validSiteUserIdentityEvent(siteUserIdentityEvent{
+			SiteID:       identity.SiteID,
+			SourceKey:    identity.SourceKey,
+			UserID:       identity.UserID,
+			UserName:     identity.UserName,
+			ObservedAtMS: identity.ObservedAtMS,
+		}) {
+			return errors.New("invalid user identity")
+		}
+	}
 	return nil
 }
 
 func validateNodeRequestEvent(event NodeRequestEvent) error {
-	if event.EventID <= 0 || (event.EventUID != "" && (len(event.EventUID) != 32 || !isHexString(event.EventUID))) || event.SiteID <= 0 || len(event.Host) > 255 || len(event.Method) > 16 || len(event.Path) > 2048 || len(event.Query) > 4096 || event.StatusCode < 0 || event.StatusCode > 999 || len(event.ClientIP) > 64 || len(event.UserAgent) > 512 || len(event.Authorization) > 8192 || len(event.Body) > maxNodeRequestEventBodyBytes || len(event.ContentType) > 128 || len(event.ContentEncoding) > 64 || len(event.ResponseBody) > maxNodeRequestEventResponseBodyBytes || len(event.ResponseContentType) > 128 || len(event.ResponseContentEncoding) > 64 || len(event.ResourceCategory) > 32 || len(event.UpstreamUserAgent) > 512 || len(event.BackendAddress) > 2048 || len(event.InboundColo) > 64 || len(event.OutboundColo) > 64 || event.RecordedAtMS <= 0 || (event.Priority != "" && event.Priority != nodeEventPriorityCritical && event.Priority != nodeEventPriorityBestEffort) {
+	if event.EventID <= 0 || (event.EventUID != "" && (len(event.EventUID) != 32 || !isHexString(event.EventUID))) || event.SiteID <= 0 || len(event.Host) > 255 || len(event.Method) > 16 || len(event.Path) > 2048 || len(event.Query) > 4096 || event.StatusCode < 0 || event.StatusCode > 999 || len(event.ClientIP) > 64 || len(event.UserAgent) > 512 || len(event.UserName) > userIdentityMaxUserNameBytes || len(event.UserID) > userIdentityMaxUserIDBytes || (event.SourceKey != "" && (len(event.SourceKey) != 64 || !isHexString(event.SourceKey))) || len(event.SourceName) > requestLogMaxSiteNameBytes || len(event.Authorization) > 8192 || len(event.Body) > maxNodeRequestEventBodyBytes || len(event.ContentType) > 128 || len(event.ContentEncoding) > 64 || len(event.ResponseBody) > maxNodeRequestEventResponseBodyBytes || len(event.ResponseContentType) > 128 || len(event.ResponseContentEncoding) > 64 || len(event.ResourceCategory) > 32 || len(event.UpstreamUserAgent) > 512 || len(event.BackendAddress) > 2048 || len(event.InboundColo) > 64 || len(event.OutboundColo) > 64 || event.RecordedAtMS <= 0 || (event.Priority != "" && event.Priority != nodeEventPriorityCritical && event.Priority != nodeEventPriorityBestEffort) {
 		return errors.New("invalid request event")
 	}
 	if !validRequestDiagnosticsWire(event.RequestDiagnostics) {
@@ -1985,7 +2020,14 @@ func isHexString(value string) bool {
 	return err == nil
 }
 
-func (d *DB) recordNodeRequestEventTx(tx *sql.Tx, nodeID int64, event NodeRequestEvent) error {
+type appliedNodeSourceName struct {
+	siteID     int64
+	sourceKey  string
+	authority  string
+	sourceName string
+}
+
+func (d *DB) recordNodeRequestEventTx(tx *sql.Tx, nodeID int64, event NodeRequestEvent, appliedSourceNames *[]appliedNodeSourceName) error {
 	var siteName string
 	if err := tx.QueryRow("SELECT name FROM sites WHERE id=?", event.SiteID).Scan(&siteName); err != nil {
 		return nil
@@ -2004,9 +2046,18 @@ func (d *DB) recordNodeRequestEventTx(tx *sql.Tx, nodeID int64, event NodeReques
 		backendAddress = fmt.Sprintf("node:%d", nodeID)
 	}
 	settings := d.currentSystemSettings()
+	userName := event.UserName
+	if settings.LogWriteUser && userName == "" && event.UserID != "" {
+		userName = d.lookupPersistedUserNameTx(tx, event.SiteID, event.SourceKey, event.UserID)
+	}
+	sourceName := requestLogSafeText(event.SourceName, requestLogMaxSiteNameBytes)
+	if settings.LogWriteNode && sourceName == "" && (event.SourceKey != "" || backendAddress != "") {
+		sourceName = d.resolvePathTargetSourceName(event.SiteID, event.SourceKey, backendAddress)
+	}
 	entry, accepted, filterErr := filterAndSanitizeRequestLogEvent(settings, requestLogEvent{
 		RequestDiagnostics: event.RequestDiagnostics,
-		SiteID:             event.SiteID, SiteName: siteName, FinalNode: finalNode, ResourceCategory: category,
+		SiteID:             event.SiteID, SiteName: siteName, SourceName: sourceName, FinalNode: finalNode,
+		UserName: userName, UserID: event.UserID, SourceKey: event.SourceKey, ResourceCategory: category,
 		StatusCode: event.StatusCode, ClientIP: event.ClientIP, UserAgent: event.UserAgent,
 		UpstreamUserAgent: event.UpstreamUserAgent, BackendAddress: backendAddress,
 		InboundColo: event.InboundColo, OutboundColo: event.OutboundColo, Method: event.Method, Path: event.Path,
@@ -2017,6 +2068,22 @@ func (d *DB) recordNodeRequestEventTx(tx *sql.Tx, nodeID int64, event NodeReques
 	if !accepted {
 		return nil
 	}
+	if settings.LogWriteNode && entry.SourceName != "" && len(entry.SourceKey) == 64 && isHexString(entry.SourceKey) {
+		if _, err := tx.Exec(`INSERT INTO watch_history_sources (site_id, source_key, source_address, source_name)
+			SELECT ?, ?, '', ? WHERE EXISTS (SELECT 1 FROM sites WHERE id=?)
+			ON CONFLICT(site_id, source_key) DO UPDATE SET source_name=excluded.source_name`,
+			entry.SiteID, entry.SourceKey, entry.SourceName, entry.SiteID); err != nil {
+			return err
+		}
+		if appliedSourceNames != nil {
+			*appliedSourceNames = append(*appliedSourceNames, appliedNodeSourceName{
+				siteID:     entry.SiteID,
+				sourceKey:  entry.SourceKey,
+				authority:  pathTargetCanonicalAuthorityString(backendAddress),
+				sourceName: entry.SourceName,
+			})
+		}
+	}
 	timelineAtMS := int64(0)
 	if settings.LogWriteTimeline {
 		timelineAtMS = event.RecordedAtMS
@@ -2024,8 +2091,8 @@ func (d *DB) recordNodeRequestEventTx(tx *sql.Tx, nodeID int64, event NodeReques
 			timelineAtMS = *event.TimelineAtMS
 		}
 	}
-	_, err := tx.Exec(`INSERT INTO request_logs(site_id,site_name,final_node,resource_category,status_code,client_ip,user_agent,upstream_user_agent,backend_address,inbound_colo,outbound_colo,method,path,recorded_at_ms,timeline_at_ms,diagnostics_json)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, entry.SiteID, entry.SiteName, entry.FinalNode, entry.ResourceCategory, entry.StatusCode, entry.ClientIP, entry.UserAgent, entry.UpstreamUserAgent, entry.BackendAddress, entry.InboundColo, entry.OutboundColo, entry.Method, entry.Path, event.RecordedAtMS, timelineAtMS, requestDiagnosticsJSON(entry.RequestDiagnostics))
+	_, err := tx.Exec(`INSERT INTO request_logs(site_id,site_name,source_name,final_node,user_name,user_id,source_key,resource_category,status_code,client_ip,user_agent,upstream_user_agent,backend_address,inbound_colo,outbound_colo,method,path,recorded_at_ms,timeline_at_ms,diagnostics_json)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, entry.SiteID, entry.SiteName, entry.SourceName, entry.FinalNode, entry.UserName, entry.UserID, entry.SourceKey, entry.ResourceCategory, entry.StatusCode, entry.ClientIP, entry.UserAgent, entry.UpstreamUserAgent, entry.BackendAddress, entry.InboundColo, entry.OutboundColo, entry.Method, entry.Path, event.RecordedAtMS, timelineAtMS, requestDiagnosticsJSON(entry.RequestDiagnostics))
 	return err
 }
 
@@ -2043,9 +2110,13 @@ type nodeReportCommitResult struct {
 	discardedMediaSiteIDs       []int64
 	acceptedRetentionSiteIDs    []int64
 	discardedRetentionSiteIDs   []int64
-	acceptedObservationSiteIDs  []int64
-	discardedObservationSiteIDs []int64
-	acceptedNew                 []NodeRequestEvent
+	acceptedObservationSiteIDs   []int64
+	discardedObservationSiteIDs  []int64
+	acceptedUserIdentitySiteIDs  []int64
+	discardedUserIdentitySiteIDs []int64
+	appliedUserIdentities        []NodeUserIdentity
+	appliedSourceNames           []appliedNodeSourceName
+	acceptedNew                  []NodeRequestEvent
 	acceptedDuplicate           []NodeRequestEvent
 	pendingEffects              []NodeRequestEvent
 	discardedIDs                []int64
@@ -2628,6 +2699,24 @@ func (d *DB) recordNodeReportCommit(agentToken string, report NodeReport, now ti
 		}
 		appendUniqueNodeSiteID(&result.acceptedObservationSiteIDs, observation.SiteID)
 	}
+	for _, identity := range report.UserIdentities {
+		if _, allowed := allowedSites[identity.SiteID]; !allowed {
+			d.recordAgentSecurityRejection(id, identity.SiteID, "user-identity")
+			appendUniqueNodeSiteID(&result.discardedUserIdentitySiteIDs, identity.SiteID)
+			continue
+		}
+		if err := upsertSiteUserIdentityTx(tx, siteUserIdentityEvent{
+			SiteID:       identity.SiteID,
+			SourceKey:    identity.SourceKey,
+			UserID:       identity.UserID,
+			UserName:     identity.UserName,
+			ObservedAtMS: identity.ObservedAtMS,
+		}); err != nil {
+			return nodeReportCommitResult{}, err
+		}
+		result.appliedUserIdentities = append(result.appliedUserIdentities, identity)
+		appendUniqueNodeSiteID(&result.acceptedUserIdentitySiteIDs, identity.SiteID)
+	}
 
 	for _, event := range report.Events {
 		if !authorizedNodeSiteHost(allowedSites, event.SiteID, event.Host) {
@@ -2668,7 +2757,7 @@ func (d *DB) recordNodeReportCommit(agentToken string, report NodeReport, now ti
 			continue
 		}
 		if !event.SkipRequestLog {
-			if err := d.recordNodeRequestEventTx(tx, id, event); err != nil {
+			if err := d.recordNodeRequestEventTx(tx, id, event, &result.appliedSourceNames); err != nil {
 				return nodeReportCommitResult{}, err
 			}
 		}
@@ -2684,6 +2773,14 @@ func (d *DB) recordNodeReportCommit(agentToken string, report NodeReport, now ti
 	telemetryReport := report
 	telemetryReport.SiteStats = result.appliedTelemetryStats
 	d.recordNodeFullTelemetry(id, telemetryReport, result.appliedTelemetrySiteIDs, now)
+	for _, identity := range result.appliedUserIdentities {
+		d.rememberUserIdentity(identity.SiteID, identity.SourceKey, identity.UserID, identity.UserName, "", "", identity.ObservedAtMS, false)
+	}
+	if d.sourceNames != nil {
+		for _, item := range result.appliedSourceNames {
+			d.sourceNames.set(item.siteID, item.sourceKey, item.authority, item.sourceName)
+		}
+	}
 	result.node, err = d.controlNodeByID(id, now)
 	if err != nil {
 		return nodeReportCommitResult{}, err
@@ -2739,6 +2836,8 @@ func (d *DB) RecordNodeReportResultFromSource(agentToken string, report NodeRepo
 	result.DiscardedRetentionSiteIDs = committed.discardedRetentionSiteIDs
 	result.AcceptedObservationSiteIDs = committed.acceptedObservationSiteIDs
 	result.DiscardedObservationSiteIDs = committed.discardedObservationSiteIDs
+	result.AcceptedUserIdentitySiteIDs = committed.acceptedUserIdentitySiteIDs
+	result.DiscardedUserIdentitySiteIDs = committed.discardedUserIdentitySiteIDs
 	for _, event := range committed.acceptedNew {
 		appendNodeEventIdentity(&result.AcceptedEventIDs, &result.AcceptedEventUIDs, event)
 	}
@@ -2973,6 +3072,21 @@ func (d *DB) processNodeEvent(event NodeRequestEvent) error {
 }
 
 func (d *DB) processNodeEventFromSource(event NodeRequestEvent, sourceNodeID int64) error {
+	if sourceName := requestLogSafeText(event.SourceName, requestLogMaxSiteNameBytes); sourceName != "" && len(event.SourceKey) == 64 && isHexString(event.SourceKey) {
+		allowSourceName := d.currentSystemSettings().LogWriteNode
+		if !allowSourceName && event.WatchHistory != nil {
+			if site, err := d.GetSite(event.SiteID); err == nil && site.Enabled && site.WatchHistoryEnabled {
+				allowSourceName = true
+			}
+		}
+		if allowSourceName {
+			sourceAddress := ""
+			if event.WatchHistory != nil && validWatchHistorySourceAddress(event.SourceKey, event.WatchHistory.SourceAddress) {
+				sourceAddress = event.WatchHistory.SourceAddress
+			}
+			d.recordPathTargetSourceName(event.SiteID, event.SourceKey, sourceAddress, pathTargetCanonicalAuthorityString(event.BackendAddress), sourceName)
+		}
+	}
 	if event.ResponseBody != "" {
 		if err := d.recordNodeMetadataEvent(event); err != nil {
 			return err
@@ -2992,6 +3106,17 @@ func (d *DB) processNodeEventFromSource(event NodeRequestEvent, sourceNodeID int
 		history := *event.WatchHistory
 		history.TokenCiphertext = ""
 		history.sourceNodeID = sourceNodeID
+		// Canonicalize PlaySessionId-bound hashes with the Controller's stable
+		// key and SiteID so Agent restarts, upgrades, hot applies, or node
+		// failovers never split one active Emby session into duplicate rows.
+		if strings.TrimSpace(history.PlaySessionID) != "" {
+			history.SessionHash = watchHistorySessionDigest(history.SiteID, history.PlaySessionID, "", history.UpstreamItemID, time.UnixMilli(history.ObservedAtMS), history.SourceKey)
+		}
+		if history.UserName == "" && history.UserID != "" {
+			if resolved := d.resolveUserNameByID(history.SiteID, history.SourceKey, history.UserID); resolved != "" {
+				history.UserName = resolved
+			}
+		}
 		if history.ClientStopOutcome == "" {
 			// Legacy successful progress remains compatible, but an unbound
 			// structured Stopped event cannot hide another viewer's session.

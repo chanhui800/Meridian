@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -214,20 +215,10 @@ func (a *App) handlePanelCertificateIssue(w http.ResponseWriter, r *http.Request
 		a.jsonErr(w, http.StatusInternalServerError, "无法加密 DNS API Token")
 		return
 	}
-	if err := a.db.SavePanelACMECredentials(email, provider, ciphertext, req.UseStaging); err != nil {
-		a.jsonErr(w, http.StatusInternalServerError, "无法保存自动续签凭据")
-		return
-	}
-	settings, err = a.db.PanelSettings()
-	if err != nil {
-		a.jsonErr(w, http.StatusInternalServerError, "failed to read panel settings")
-		return
-	}
 	if req.UseStaging {
 		// Let operators validate the ACME account and DNS-01 challenge without
-		// ever replacing the live certificate or changing the TLS enablement.
-		// Staging CAs are intentionally not trusted by normal clients, so the
-		// resulting certificate must remain out of the active certificate pair.
+		// ever replacing the live certificate, changing TLS enablement, or
+		// overwriting saved production ACME credentials / flipping acme_staging.
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
 		defer cancel()
 		if _, issueErr := a.panelCertificates.issueCloudflare(ctx, email, token, settings.PanelDomain, settings.RouteDomain, true); issueErr != nil {
@@ -241,28 +232,68 @@ func (a *App) handlePanelCertificateIssue(w http.ResponseWriter, r *http.Request
 		}
 		currentStatus := a.panelCertificateStatus(settings)
 		currentStatus.StagingTested = true
-		log.Printf("panel ACME staging certificate issued for %s; active TLS certificate was left unchanged", settings.PanelDomain)
+		log.Printf("panel ACME staging certificate issued for %s; active TLS certificate and saved ACME credentials were left unchanged", settings.PanelDomain)
 		a.jsonOK(w, currentStatus)
 		return
 	}
 	currentStatus := a.panelCertificateStatus(settings)
 	if certificateCanBeReused(currentStatus) {
+		if err := a.db.SavePanelACMECredentials(email, provider, ciphertext, false); err != nil {
+			a.jsonErr(w, http.StatusInternalServerError, "无法保存自动续签凭据")
+			return
+		}
+		settings, err = a.db.PanelSettings()
+		if err != nil {
+			a.jsonErr(w, http.StatusInternalServerError, "failed to read panel settings")
+			return
+		}
 		if !settings.TLSEnabled {
 			settings, _, err = a.db.SaveManagedPanelSettings(settings.PanelDomain, settings.RouteDomain, settings.ListenPort, true)
 			if err != nil {
 				a.jsonErr(w, http.StatusInternalServerError, err.Error())
 				return
 			}
-			currentStatus = a.panelCertificateStatus(settings)
 		}
+		currentStatus = a.panelCertificateStatus(settings)
 		currentStatus.CertificateReused = true
 		a.jsonOK(w, currentStatus)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
 	defer cancel()
-	issued, err := a.panelCertificates.issueCloudflare(ctx, email, token, settings.PanelDomain, settings.RouteDomain, req.UseStaging)
+	var migrated int
+	var commitErr error
+	issued, err := a.panelCertificates.issueCloudflareWithCommit(ctx, email, token, settings.PanelDomain, settings.RouteDomain, false, func(issued *issuedPanelCertificate) error {
+		backup, backupErr := a.panelCertificates.backupInstalledFiles()
+		if backupErr != nil {
+			commitErr = backupErr
+			return backupErr
+		}
+		if installErr := a.panelCertificates.install(issued, false); installErr != nil {
+			_ = a.panelCertificates.restoreInstalledFiles(backup)
+			commitErr = installErr
+			return installErr
+		}
+		if saveCredErr := a.db.SavePanelACMECredentials(email, provider, ciphertext, false); saveCredErr != nil {
+			_ = a.panelCertificates.restoreInstalledFiles(backup)
+			commitErr = fmt.Errorf("无法保存自动续签凭据: %w", saveCredErr)
+			return commitErr
+		}
+		updatedSettings, migratedCount, saveErr := a.db.SaveManagedPanelSettings(settings.PanelDomain, settings.RouteDomain, settings.ListenPort, true)
+		if saveErr != nil {
+			_ = a.panelCertificates.restoreInstalledFiles(backup)
+			commitErr = saveErr
+			return saveErr
+		}
+		settings = updatedSettings
+		migrated = migratedCount
+		return nil
+	})
 	if err != nil {
+		if commitErr != nil {
+			a.jsonErr(w, http.StatusInternalServerError, commitErr.Error())
+			return
+		}
 		status := http.StatusBadGateway
 		if errors.Is(err, errCertificateIssuanceBusy) {
 			status = http.StatusConflict
@@ -271,22 +302,6 @@ func (a *App) handlePanelCertificateIssue(w http.ResponseWriter, r *http.Request
 		}
 		log.Printf("panel certificate request failed for %s: %v", settings.PanelDomain, err)
 		a.jsonErr(w, status, err.Error())
-		return
-	}
-	backup, err := a.panelCertificates.backupInstalledFiles()
-	if err != nil {
-		a.jsonErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if err := a.panelCertificates.install(issued, false); err != nil {
-		_ = a.panelCertificates.restoreInstalledFiles(backup)
-		a.jsonErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	settings, migrated, err := a.db.SaveManagedPanelSettings(settings.PanelDomain, settings.RouteDomain, settings.ListenPort, true)
-	if err != nil {
-		_ = a.panelCertificates.restoreInstalledFiles(backup)
-		a.jsonErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	status := a.panelCertificateStatus(settings)
@@ -316,13 +331,15 @@ func (a *App) handleSystemRestart(w http.ResponseWriter, r *http.Request) {
 		a.jsonErr(w, http.StatusConflict, "面板证书与当前配置的面板域名不匹配，请先申请匹配的 TLS 证书")
 		return
 	}
-	host := settings.PanelDomain
-	if settings.ListenPort != 443 {
-		host = net.JoinHostPort(host, strconv.Itoa(settings.ListenPort))
-	}
 	scheme := "http"
+	defaultPort := 80
 	if settings.TLSEnabled {
 		scheme = "https"
+		defaultPort = 443
+	}
+	host := settings.PanelDomain
+	if settings.ListenPort != defaultPort {
+		host = net.JoinHostPort(host, strconv.Itoa(settings.ListenPort))
 	}
 	a.jsonOK(w, map[string]interface{}{
 		"restarting":   true,

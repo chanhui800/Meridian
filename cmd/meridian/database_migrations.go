@@ -173,6 +173,10 @@ func (d *DB) migrateOnce() error {
 		backend_address TEXT NOT NULL DEFAULT '',
 		inbound_colo TEXT NOT NULL DEFAULT '',
 		outbound_colo TEXT NOT NULL DEFAULT '',
+		user_name TEXT NOT NULL DEFAULT '',
+		user_id TEXT NOT NULL DEFAULT '',
+		source_key TEXT NOT NULL DEFAULT '',
+		source_name TEXT NOT NULL DEFAULT '',
 		method TEXT NOT NULL,
 		path TEXT NOT NULL,
 		diagnostics_json TEXT NOT NULL DEFAULT '',
@@ -226,8 +230,18 @@ func (d *DB) migrateOnce() error {
 		site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
 		source_key TEXT NOT NULL,
 		source_address TEXT NOT NULL,
+		source_name TEXT NOT NULL DEFAULT '',
 		PRIMARY KEY(site_id, source_key)
 	);
+	CREATE TABLE IF NOT EXISTS site_user_identities (
+		site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+		source_key TEXT NOT NULL DEFAULT '',
+		user_id TEXT NOT NULL,
+		user_name TEXT NOT NULL,
+		updated_at_ms INTEGER NOT NULL,
+		PRIMARY KEY(site_id, source_key, user_id)
+	);
+	CREATE INDEX IF NOT EXISTS idx_site_user_identities_site_updated ON site_user_identities(site_id, updated_at_ms DESC);
 	CREATE TABLE IF NOT EXISTS watch_sessions (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
@@ -372,11 +386,11 @@ func (d *DB) migrateOnce() error {
 		log_write_video INTEGER NOT NULL DEFAULT 1, log_write_api INTEGER NOT NULL DEFAULT 1, log_write_auth INTEGER NOT NULL DEFAULT 1,
 		log_write_subtitle INTEGER NOT NULL DEFAULT 1, log_write_asset INTEGER NOT NULL DEFAULT 1, log_write_websocket INTEGER NOT NULL DEFAULT 1,
 		log_resource_taxonomy_version INTEGER NOT NULL DEFAULT 1,
-		log_write_node INTEGER NOT NULL DEFAULT 1, log_write_category INTEGER NOT NULL DEFAULT 1, log_write_status INTEGER NOT NULL DEFAULT 1,
+		log_write_node INTEGER NOT NULL DEFAULT 1, log_write_user INTEGER NOT NULL DEFAULT 1, log_write_category INTEGER NOT NULL DEFAULT 1, log_write_status INTEGER NOT NULL DEFAULT 1,
 		log_write_client_ip INTEGER NOT NULL DEFAULT 1, log_write_colo INTEGER NOT NULL DEFAULT 0,
 		log_write_ua INTEGER NOT NULL DEFAULT 1, log_write_upstream_ua INTEGER NOT NULL DEFAULT 1, log_write_backend_address INTEGER NOT NULL DEFAULT 1, log_write_timeline INTEGER NOT NULL DEFAULT 1, log_display_client_ip INTEGER NOT NULL DEFAULT 1,
 		log_display_colo INTEGER NOT NULL DEFAULT 0, log_display_ua INTEGER NOT NULL DEFAULT 1, log_display_upstream_ua INTEGER NOT NULL DEFAULT 1, log_display_backend_address INTEGER NOT NULL DEFAULT 1,
-		log_display_node INTEGER NOT NULL DEFAULT 1, log_display_category INTEGER NOT NULL DEFAULT 1,
+		log_display_node INTEGER NOT NULL DEFAULT 1, log_display_user INTEGER NOT NULL DEFAULT 1, log_display_category INTEGER NOT NULL DEFAULT 1,
 		log_display_status INTEGER NOT NULL DEFAULT 1, log_display_timeline INTEGER NOT NULL DEFAULT 1,
 		log_search_mode TEXT NOT NULL DEFAULT 'like', updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 	);
@@ -810,12 +824,14 @@ func (d *DB) migrateOnce() error {
 		{"log_write_websocket", "ALTER TABLE system_settings ADD COLUMN log_write_websocket INTEGER NOT NULL DEFAULT 1"},
 		{"log_resource_taxonomy_version", "ALTER TABLE system_settings ADD COLUMN log_resource_taxonomy_version INTEGER NOT NULL DEFAULT 0"},
 		{"log_write_node", "ALTER TABLE system_settings ADD COLUMN log_write_node INTEGER NOT NULL DEFAULT 1"},
+		{"log_write_user", "ALTER TABLE system_settings ADD COLUMN log_write_user INTEGER NOT NULL DEFAULT 1"},
 		{"log_write_category", "ALTER TABLE system_settings ADD COLUMN log_write_category INTEGER NOT NULL DEFAULT 1"},
 		{"log_write_status", "ALTER TABLE system_settings ADD COLUMN log_write_status INTEGER NOT NULL DEFAULT 1"},
 		{"log_write_timeline", "ALTER TABLE system_settings ADD COLUMN log_write_timeline INTEGER NOT NULL DEFAULT 1"},
 		{"log_write_upstream_ua", "ALTER TABLE system_settings ADD COLUMN log_write_upstream_ua INTEGER NOT NULL DEFAULT 1"},
 		{"log_write_backend_address", "ALTER TABLE system_settings ADD COLUMN log_write_backend_address INTEGER NOT NULL DEFAULT 1"},
 		{"log_display_node", "ALTER TABLE system_settings ADD COLUMN log_display_node INTEGER NOT NULL DEFAULT 1"},
+		{"log_display_user", "ALTER TABLE system_settings ADD COLUMN log_display_user INTEGER NOT NULL DEFAULT 1"},
 		{"log_display_category", "ALTER TABLE system_settings ADD COLUMN log_display_category INTEGER NOT NULL DEFAULT 1"},
 		{"log_display_status", "ALTER TABLE system_settings ADD COLUMN log_display_status INTEGER NOT NULL DEFAULT 1"},
 		{"log_display_timeline", "ALTER TABLE system_settings ADD COLUMN log_display_timeline INTEGER NOT NULL DEFAULT 1"},
@@ -1201,6 +1217,10 @@ func (d *DB) migrateOnce() error {
 		{"backend_address", "ALTER TABLE request_logs ADD COLUMN backend_address TEXT NOT NULL DEFAULT ''"},
 		{"final_node", "ALTER TABLE request_logs ADD COLUMN final_node TEXT NOT NULL DEFAULT ''"},
 		{"diagnostics_json", "ALTER TABLE request_logs ADD COLUMN diagnostics_json TEXT NOT NULL DEFAULT ''"},
+		{"user_name", "ALTER TABLE request_logs ADD COLUMN user_name TEXT NOT NULL DEFAULT ''"},
+		{"user_id", "ALTER TABLE request_logs ADD COLUMN user_id TEXT NOT NULL DEFAULT ''"},
+		{"source_key", "ALTER TABLE request_logs ADD COLUMN source_key TEXT NOT NULL DEFAULT ''"},
+		{"source_name", "ALTER TABLE request_logs ADD COLUMN source_name TEXT NOT NULL DEFAULT ''"},
 	} {
 		var exists int
 		if err := conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM pragma_table_info('request_logs') WHERE name=?", migration.column).Scan(&exists); err != nil {
@@ -1215,6 +1235,15 @@ func (d *DB) migrateOnce() error {
 	var hasTimelineColumn int
 	if err := conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM pragma_table_info('request_logs') WHERE name='timeline_at_ms'").Scan(&hasTimelineColumn); err != nil {
 		return err
+	}
+	var hasWatchHistorySourceName int
+	if err := conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM pragma_table_info('watch_history_sources') WHERE name='source_name'").Scan(&hasWatchHistorySourceName); err != nil {
+		return err
+	}
+	if hasWatchHistorySourceName == 0 {
+		if _, err := conn.ExecContext(ctx, "ALTER TABLE watch_history_sources ADD COLUMN source_name TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
 	}
 	if hasTimelineColumn == 0 {
 		if _, err := conn.ExecContext(ctx, "ALTER TABLE request_logs ADD COLUMN timeline_at_ms INTEGER NOT NULL DEFAULT 0"); err != nil {
@@ -1293,6 +1322,12 @@ func (d *DB) migrateOnce() error {
 		if _, err := conn.ExecContext(ctx, "ALTER TABLE traffic_logs ADD COLUMN recorded_at_ms INTEGER NOT NULL DEFAULT 0"); err != nil {
 			return err
 		}
+	}
+	var legacyTrafficCount int
+	if err := conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM traffic_logs WHERE recorded_at_ms=0").Scan(&legacyTrafficCount); err != nil {
+		return err
+	}
+	if legacyTrafficCount > 0 {
 		rows, err := conn.QueryContext(ctx, "SELECT id, recorded_at FROM traffic_logs WHERE recorded_at_ms=0")
 		if err != nil {
 			return err

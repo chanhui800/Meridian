@@ -11,6 +11,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -219,6 +220,13 @@ func (w *edgeStatusWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return hijacker.Hijack()
 }
 
+func (w *edgeStatusWriter) setHijackedResponseStatus(statusCode int) {
+	if statusCode < 100 || statusCode > 599 {
+		return
+	}
+	w.status = statusCode
+}
+
 func (w *edgeStatusWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
@@ -232,6 +240,55 @@ type edgeProxyBundle struct {
 	// intentionally keyed by the ephemeral in-memory SQLite ID and must never
 	// be used for lifecycle checks against Controller IDs.
 	centralSites map[int64]struct{}
+}
+
+func (b *edgeProxyBundle) localSiteIDForCentral(centralSiteID int64) (int64, bool) {
+	if b == nil || centralSiteID <= 0 {
+		return 0, false
+	}
+	for localID, identity := range b.localSites {
+		if identity.centralID == centralSiteID {
+			return localID, true
+		}
+	}
+	return 0, false
+}
+
+func copyWatchHistoryStopsBetweenBundles(fromBundle, toBundle *edgeProxyBundle) {
+	if fromBundle == nil || toBundle == nil || fromBundle == toBundle {
+		return
+	}
+	if fromBundle.database == nil || toBundle.database == nil ||
+		fromBundle.database.watchHistoryStops == nil || toBundle.database.watchHistoryStops == nil {
+		return
+	}
+	for toLocalID, toIdentity := range toBundle.localSites {
+		if toIdentity.centralID <= 0 {
+			continue
+		}
+		if fromLocalID, ok := fromBundle.localSiteIDForCentral(toIdentity.centralID); ok {
+			fromBundle.database.watchHistoryStops.copySiteSessions(fromLocalID, toLocalID, toBundle.database.watchHistoryStops)
+		}
+	}
+}
+
+func (r *edgeAgentRuntime) syncWatchHistoryStopProof(centralSiteID int64, sourceBundle *edgeProxyBundle, event watchHistoryEvent) {
+	if r == nil || centralSiteID <= 0 {
+		return
+	}
+	r.mu.Lock()
+	activeBundle := r.bundle
+	r.mu.Unlock()
+	if activeBundle == nil || activeBundle == sourceBundle || activeBundle.database == nil || activeBundle.database.watchHistoryStops == nil {
+		return
+	}
+	targetLocalID, ok := activeBundle.localSiteIDForCentral(centralSiteID)
+	if !ok {
+		return
+	}
+	remapped := event
+	remapped.SiteID = targetLocalID
+	activeBundle.database.watchHistoryStops.rememberPlayback(remapped)
 }
 
 func (b *edgeProxyBundle) close() {
@@ -299,6 +356,7 @@ type edgeAgentRuntime struct {
 	applyFailures                 int64
 	eventSpoolError               string
 	events                        edgeEventStore
+	watchHistorySecret            []byte
 	// structuredPlaybackEvents is enabled for the production Agent proxy. Its
 	// ephemeral database parses playback-sync requests and forwards the
 	// resulting WatchHistory event directly, so observe must not enqueue the
@@ -316,6 +374,7 @@ type edgeAgentRuntime struct {
 	mediaCounts       map[int64]NodeMediaCount
 	retention         map[int64]NodeRetentionStatus
 	observations      []NodeDynamicObservation
+	userIdentities    map[userIdentityLookupKey]NodeUserIdentity
 	siteReported      map[int64]ProxyRuntimeStat
 	trafficCounters   map[int64]*edgeSiteTrafficCounter
 	// trafficHosts keeps the Controller host alongside the process-stable
@@ -448,7 +507,10 @@ func (runtime *edgeAgentRuntime) trafficCounterFor(siteID int64, hosts ...string
 		epoch = 1
 	}
 	runtime.siteCounterEpochs[siteID] = epoch
-	counter := &edgeSiteTrafficCounter{epoch: epoch}
+	counter := &edgeSiteTrafficCounter{
+		epoch:        epoch,
+		requestSlots: make(chan struct{}, maxSiteProxyRequests),
+	}
 	runtime.trafficCounters[siteID] = counter
 	return counter
 }
@@ -481,10 +543,11 @@ func (runtime *edgeAgentRuntime) eventSpoolStatus() (string, int) {
 }
 
 type edgeTelemetryEvent struct {
-	Kind        string
-	Media       mediaLibraryCountEvent
-	Retention   accountRetentionCompletionEvent
-	Observation dynamicObservationEvent
+	Kind         string
+	Media        mediaLibraryCountEvent
+	Retention    accountRetentionCompletionEvent
+	Observation  dynamicObservationEvent
+	UserIdentity siteUserIdentityEvent
 }
 
 // edgeTelemetryEventSiteID converts the ephemeral site ID used by the
@@ -500,6 +563,8 @@ func edgeTelemetryEventSiteID(event edgeTelemetryEvent, localSites map[int64]edg
 		localID = event.Retention.SiteID
 	case "observation":
 		localID = event.Observation.SiteID
+	case "user_identity":
+		localID = event.UserIdentity.SiteID
 	default:
 		return event, false
 	}
@@ -514,6 +579,8 @@ func edgeTelemetryEventSiteID(event edgeTelemetryEvent, localSites map[int64]edg
 		event.Retention.SiteID = identity.centralID
 	case "observation":
 		event.Observation.SiteID = identity.centralID
+	case "user_identity":
+		event.UserIdentity.SiteID = identity.centralID
 	}
 	return event, true
 }
@@ -547,6 +614,45 @@ func (runtime *edgeAgentRuntime) recordTelemetry(event edgeTelemetryEvent) {
 		if len(runtime.observations) > maxNodeTelemetryItemsPerReport*4 {
 			runtime.observations = append([]NodeDynamicObservation(nil), runtime.observations[len(runtime.observations)-maxNodeTelemetryItemsPerReport*4:]...)
 		}
+	case "user_identity":
+		if !validSiteUserIdentityEvent(event.UserIdentity) {
+			return
+		}
+		if runtime.userIdentities == nil {
+			runtime.userIdentities = make(map[userIdentityLookupKey]NodeUserIdentity)
+		}
+		key := userIdentityLookupKey{
+			siteID:    event.UserIdentity.SiteID,
+			sourceKey: event.UserIdentity.SourceKey,
+			id:        normalizeEmbyUserID(event.UserIdentity.UserID),
+		}
+		value := NodeUserIdentity{
+			SiteID:       event.UserIdentity.SiteID,
+			SourceKey:    event.UserIdentity.SourceKey,
+			UserID:       key.id,
+			UserName:     sanitizeEmbyUserName(event.UserIdentity.UserName),
+			ObservedAtMS: event.UserIdentity.ObservedAtMS,
+		}
+		if existing, ok := runtime.userIdentities[key]; ok {
+			if value.ObservedAtMS >= existing.ObservedAtMS {
+				runtime.userIdentities[key] = value
+			}
+			return
+		}
+		if len(runtime.userIdentities) >= maxNodeTelemetryItemsPerReport*4 {
+			var oldestKey userIdentityLookupKey
+			var oldestMS int64
+			found := false
+			for candidateKey, candidate := range runtime.userIdentities {
+				if !found || candidate.ObservedAtMS < oldestMS {
+					oldestKey, oldestMS, found = candidateKey, candidate.ObservedAtMS, true
+				}
+			}
+			if found {
+				delete(runtime.userIdentities, oldestKey)
+			}
+		}
+		runtime.userIdentities[key] = value
 	}
 }
 
@@ -554,6 +660,7 @@ type edgeTelemetryPending struct {
 	media          []NodeMediaCount
 	retention      []NodeRetentionStatus
 	observations   []NodeDynamicObservation
+	userIdentities []NodeUserIdentity
 	mediaOrder     []int64
 	retentionOrder []int64
 }
@@ -594,6 +701,28 @@ func (runtime *edgeAgentRuntime) prepareTelemetry() edgeTelemetryPending {
 		end = maxNodeTelemetryItemsPerReport
 	}
 	pending.observations = append([]NodeDynamicObservation(nil), runtime.observations[:end]...)
+	if len(runtime.userIdentities) > 0 {
+		identities := make([]NodeUserIdentity, 0, len(runtime.userIdentities))
+		for _, value := range runtime.userIdentities {
+			identities = append(identities, value)
+		}
+		sort.Slice(identities, func(i, j int) bool {
+			if identities[i].ObservedAtMS != identities[j].ObservedAtMS {
+				return identities[i].ObservedAtMS < identities[j].ObservedAtMS
+			}
+			if identities[i].SiteID != identities[j].SiteID {
+				return identities[i].SiteID < identities[j].SiteID
+			}
+			if identities[i].SourceKey != identities[j].SourceKey {
+				return identities[i].SourceKey < identities[j].SourceKey
+			}
+			return identities[i].UserID < identities[j].UserID
+		})
+		if len(identities) > maxNodeTelemetryItemsPerReport {
+			identities = identities[:maxNodeTelemetryItemsPerReport]
+		}
+		pending.userIdentities = identities
+	}
 	return pending
 }
 
@@ -626,7 +755,7 @@ func acknowledgedSiteIDs(accepted, discarded []int64) map[int64]bool {
 	return result
 }
 
-func (runtime *edgeAgentRuntime) commitTelemetryWithACK(pending edgeTelemetryPending, mediaACK, retentionACK, observationACK map[int64]bool) {
+func (runtime *edgeAgentRuntime) commitTelemetryWithACK(pending edgeTelemetryPending, mediaACK, retentionACK, observationACK map[int64]bool, userIdentityACK ...map[int64]bool) {
 	if runtime == nil {
 		return
 	}
@@ -671,6 +800,18 @@ func (runtime *edgeAgentRuntime) commitTelemetryWithACK(pending edgeTelemetryPen
 		}
 		runtime.observations = append([]NodeDynamicObservation(nil), remaining...)
 	}
+	if len(pending.userIdentities) > 0 && len(userIdentityACK) > 0 && userIdentityACK[0] != nil {
+		ackMap := userIdentityACK[0]
+		for _, sent := range pending.userIdentities {
+			if !ackMap[sent.SiteID] {
+				continue
+			}
+			key := userIdentityLookupKey{siteID: sent.SiteID, sourceKey: sent.SourceKey, id: sent.UserID}
+			if current, ok := runtime.userIdentities[key]; ok && current == sent {
+				delete(runtime.userIdentities, key)
+			}
+		}
+	}
 }
 
 // commitTelemetry is retained for local diagnostic snapshots and tests. A
@@ -680,6 +821,7 @@ func (runtime *edgeAgentRuntime) commitTelemetry(pending edgeTelemetryPending) {
 	media := make(map[int64]bool, len(pending.media))
 	retention := make(map[int64]bool, len(pending.retention))
 	observations := make(map[int64]bool, len(pending.observations))
+	userIdentities := make(map[int64]bool, len(pending.userIdentities))
 	for _, value := range pending.media {
 		media[value.SiteID] = true
 	}
@@ -689,7 +831,10 @@ func (runtime *edgeAgentRuntime) commitTelemetry(pending edgeTelemetryPending) {
 	for _, value := range pending.observations {
 		observations[value.SiteID] = true
 	}
-	runtime.commitTelemetryWithACK(pending, media, retention, observations)
+	for _, value := range pending.userIdentities {
+		userIdentities[value.SiteID] = true
+	}
+	runtime.commitTelemetryWithACK(pending, media, retention, observations, userIdentities)
 }
 
 func (runtime *edgeAgentRuntime) telemetrySnapshot() (media []NodeMediaCount, retention []NodeRetentionStatus, observations []NodeDynamicObservation) {
@@ -920,6 +1065,7 @@ func (runtime *edgeAgentRuntime) captureFullTelemetry(bootID string, sequence in
 	report.MediaCounts = pendingTelemetry.media
 	report.Retention = pendingTelemetry.retention
 	report.Observations = pendingTelemetry.observations
+	report.UserIdentities = pendingTelemetry.userIdentities
 	return report, pendingStats, pendingTelemetry, nil
 }
 
@@ -1009,27 +1155,41 @@ func (runtime *edgeAgentRuntime) gcRetiredTrafficCounters(finalAcked map[int64]b
 	if runtime == nil {
 		return
 	}
+	// apply holds the same lifecycle lock while building and installing a new
+	// bundle. This keeps trafficCounterFor from handing a retiring counter to a
+	// generation after GC has decided to remove it.
+	runtime.lifecycleMu.Lock()
+	defer runtime.lifecycleMu.Unlock()
 	runtime.mu.Lock()
 	defer runtime.mu.Unlock()
 	for siteID, counter := range runtime.trafficCounters {
 		if !finalAcked[siteID] {
 			continue
 		}
-		if counter == nil || counter.activeRequests.Load() != 0 {
+		if counter == nil {
+			continue
+		}
+		counter.admissionMu.Lock()
+		if counter.retired || counter.activeRequests.Load() != 0 || len(counter.requestSlots) != 0 {
+			counter.admissionMu.Unlock()
 			continue
 		}
 		if runtime.bundle != nil {
 			if _, ok := runtime.bundle.centralSites[siteID]; ok {
+				counter.admissionMu.Unlock()
 				continue
 			}
 		}
 		reported, ok := runtime.siteReported[siteID]
 		if !ok || reported.CumulativeBytesIn != counter.cumulativeIn.Load() || reported.CumulativeBytesOut != counter.cumulativeOut.Load() || reported.Requests != counter.requests.Load() {
+			counter.admissionMu.Unlock()
 			continue
 		}
+		counter.retired = true
 		delete(runtime.trafficCounters, siteID)
 		delete(runtime.trafficHosts, siteID)
 		delete(runtime.siteReported, siteID)
+		counter.admissionMu.Unlock()
 	}
 }
 
@@ -1266,6 +1426,60 @@ func edgeAssetCacheGeneration(site Site, route AgentSiteRoute) string {
 	return hex.EncodeToString(digest[:8])
 }
 
+func (s *edgeEventStore) rawKeyCopy() []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.key) == 0 {
+		return nil
+	}
+	return append([]byte(nil), s.key...)
+}
+
+func deriveEdgeWatchHistorySecret(seed []byte) []byte {
+	mac := hmac.New(sha256.New, seed)
+	_, _ = mac.Write([]byte("meridian-edge-watch-history-key-v1"))
+	return mac.Sum(nil)
+}
+
+// resolveWatchHistorySecret returns a process-stable (and across-restart
+// persistent whenever the Agent has a spool key or stateDir) 32-byte HMAC
+// secret dedicated to Agent watch-history digests. It is deliberately derived
+// separately from the Controller's JWT_SECRET so Agent client-identity proofs
+// stay isolated even in single-process tests.
+func (runtime *edgeAgentRuntime) resolveWatchHistorySecret() []byte {
+	if runtime == nil {
+		return nil
+	}
+	runtime.mu.Lock()
+	if len(runtime.watchHistorySecret) > 0 {
+		secret := append([]byte(nil), runtime.watchHistorySecret...)
+		runtime.mu.Unlock()
+		return secret
+	}
+	runtime.mu.Unlock()
+
+	var seed []byte
+	if key := runtime.events.rawKeyCopy(); len(key) > 0 {
+		seed = key
+	} else if runtime.stateDir != "" {
+		if key, err := loadOrCreateSpoolKey(filepath.Join(runtime.stateDir, "spool.key")); err == nil && len(key) > 0 {
+			seed = key
+		}
+	}
+	if len(seed) == 0 {
+		seed = make([]byte, 32)
+		_, _ = rand.Read(seed)
+	}
+	derived := deriveEdgeWatchHistorySecret(seed)
+	runtime.mu.Lock()
+	if len(runtime.watchHistorySecret) == 0 {
+		runtime.watchHistorySecret = derived
+	}
+	secret := append([]byte(nil), runtime.watchHistorySecret...)
+	runtime.mu.Unlock()
+	return secret
+}
+
 func buildEdgeProxy(config AgentRuntimeConfig, runtime *edgeAgentRuntime) (*edgeProxyBundle, error) {
 	dynamicKey, err := edgeDecodeKey(config.DynamicKey)
 	if err != nil {
@@ -1301,11 +1515,21 @@ func buildEdgeProxy(config AgentRuntimeConfig, runtime *edgeAgentRuntime) (*edge
 	localSites := make(map[int64]edgeSiteIdentity, len(config.Routes))
 	runtimeSites := make(map[string]Site, len(config.Routes))
 	runtime.mu.RLock()
+	previousBundle := runtime.bundle
 	ackedReports := make(map[int64]ProxyRuntimeStat, len(runtime.siteReported))
 	for siteID, stat := range runtime.siteReported {
 		ackedReports[siteID] = stat
 	}
 	runtime.mu.RUnlock()
+	previousLocalByCentral := make(map[int64]int64)
+	if previousBundle != nil && previousBundle.database != nil {
+		for localID, identity := range previousBundle.localSites {
+			if identity.centralID > 0 {
+				previousLocalByCentral[identity.centralID] = localID
+			}
+		}
+	}
+	watchHistorySecret := runtime.resolveWatchHistorySecret()
 	for _, route := range config.Routes {
 		site := route.Site
 		// UpstreamMode is carried by Site instead of a second route flag. Keep
@@ -1363,11 +1587,28 @@ func buildEdgeProxy(config AgentRuntimeConfig, runtime *edgeAgentRuntime) (*edge
 		created.runtimeTrafficAckedCumulativeIn = site.runtimeTrafficAckedCumulativeIn
 		created.runtimeTrafficAckedCumulativeOut = site.runtimeTrafficAckedCumulativeOut
 		created.runtimeTrafficCounter = site.runtimeTrafficCounter
+		if route.SiteID > 0 {
+			created.runtimeWatchHistorySiteID = route.SiteID
+		}
+		if len(watchHistorySecret) > 0 {
+			created.runtimeWatchHistorySecret = append([]byte(nil), watchHistorySecret...)
+		}
 		siteIDs[site.PublicHost] = route.SiteID
 		localSites[created.ID] = edgeSiteIdentity{centralID: route.SiteID, host: site.PublicHost}
 		bundle.localSites[created.ID] = localSites[created.ID]
 		if route.SiteID > 0 {
 			bundle.centralSites[route.SiteID] = struct{}{}
+			if prevLocalID, ok := previousLocalByCentral[route.SiteID]; ok && previousBundle != nil && previousBundle.database != nil {
+				if previousBundle.database.sourceNames != nil {
+					if database.sourceNames == nil {
+						database.sourceNames = newPathTargetSourceNameCache()
+					}
+					previousBundle.database.sourceNames.copyEntriesForSite(prevLocalID, created.ID, database.sourceNames)
+				}
+				if previousBundle.database.watchHistoryStops != nil && database.watchHistoryStops != nil {
+					previousBundle.database.watchHistoryStops.copySiteSessions(prevLocalID, created.ID, database.watchHistoryStops)
+				}
+			}
 		}
 		runtimeSites[site.PublicHost] = *created
 	}
@@ -1376,11 +1617,16 @@ func buildEdgeProxy(config AgentRuntimeConfig, runtime *edgeAgentRuntime) (*edge
 		if !ok {
 			return
 		}
+		recordedAtMS := event.startedAtMS
+		if recordedAtMS <= 0 {
+			recordedAtMS = time.Now().UnixMilli()
+		}
 		runtime.queueEvent(NodeRequestEvent{
 			RequestDiagnostics: event.RequestDiagnostics,
 			SiteID:             identity.centralID, Host: identity.host, Method: event.Method, Path: event.Path,
 			StatusCode: event.StatusCode, ClientIP: event.ClientIP, UserAgent: event.UserAgent,
-			RecordedAtMS: time.Now().UnixMilli(), TimelineAtMS: event.timelineAtMS, ResourceCategory: event.ResourceCategory,
+			UserName: event.UserName, UserID: event.UserID, SourceKey: event.SourceKey, SourceName: event.SourceName,
+			RecordedAtMS: recordedAtMS, TimelineAtMS: event.timelineAtMS, ResourceCategory: event.ResourceCategory,
 			UpstreamUserAgent: event.UpstreamUserAgent, BackendAddress: event.BackendAddress,
 			InboundColo: event.InboundColo, OutboundColo: event.OutboundColo,
 		})
@@ -1389,6 +1635,10 @@ func buildEdgeProxy(config AgentRuntimeConfig, runtime *edgeAgentRuntime) (*edge
 		identity, ok := localSites[event.SiteID]
 		if !ok || identity.centralID <= 0 {
 			return false
+		}
+		sourceName := ""
+		if event.SourceKey != "" || event.SourceAddress != "" {
+			sourceName = database.resolvePathTargetSourceName(event.SiteID, event.SourceKey, event.SourceAddress)
 		}
 		// The Agent's JWT secret is intentionally process-local and is not the
 		// Controller secret. Do not forward an unusable token ciphertext; the
@@ -1406,9 +1656,13 @@ func buildEdgeProxy(config AgentRuntimeConfig, runtime *edgeAgentRuntime) (*edge
 		if statusCode == 0 && mapped.ClientStopOutcome == "" {
 			statusCode = http.StatusNoContent
 		}
+		if event.ClientStopOutcome == "" {
+			runtime.syncWatchHistoryStopProof(identity.centralID, bundle, event)
+		}
 		return runtime.queueEvent(NodeRequestEvent{
 			SiteID: identity.centralID, Host: identity.host, Method: http.MethodPost,
 			Path: path, StatusCode: statusCode,
+			SourceKey: mapped.SourceKey, SourceName: sourceName,
 			RecordedAtMS: mapped.ObservedAtMS, ResourceCategory: requestLogCategoryPlaybackSync,
 			Priority: nodeEventPriorityCritical, SkipRequestLog: true, WatchHistory: &mapped,
 		})
@@ -1511,6 +1765,17 @@ func (runtime *edgeAgentRuntime) stopServer(force ...bool) {
 	}
 }
 
+type agentServeStartListener struct {
+	net.Listener
+	started chan struct{}
+	once    sync.Once
+}
+
+func (listener *agentServeStartListener) Accept() (net.Conn, error) {
+	listener.once.Do(func() { close(listener.started) })
+	return listener.Listener.Accept()
+}
+
 type agentListenerSpec struct {
 	network string
 	address string
@@ -1563,19 +1828,35 @@ func (runtime *edgeAgentRuntime) startServer(port int, family string) error {
 		}
 		listeners = append(listeners, listener)
 	}
+	listeners = limitListeners(listeners, maxIngressConnections)
 	server := &http.Server{
 		Handler: runtime, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second, MaxHeaderBytes: 64 << 10,
-		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: runtime.getCertificate},
+		HTTP2: http2ServerConfig(),
+		TLSConfig: &tls.Config{
+			MinVersion:     tls.VersionTLS12,
+			NextProtos:     []string{"h2", "http/1.1"},
+			GetCertificate: runtime.getCertificate,
+		},
 	}
 	runtime.mu.Lock()
 	runtime.server = server
 	runtime.port = port
 	runtime.listenFamily = family
 	runtime.mu.Unlock()
-	for _, listener := range listeners {
+	ready := make([]chan struct{}, len(listeners))
+	serveResults := make([]chan error, len(listeners))
+	for index, listener := range listeners {
 		listener := listener
+		ready[index] = make(chan struct{})
+		serveResults[index] = make(chan error, 1)
+		serveListener := &agentServeStartListener{
+			Listener: tls.NewListener(listener, server.TLSConfig),
+			started:  ready[index],
+		}
+		result := serveResults[index]
 		go func() {
-			if err := server.Serve(tls.NewListener(listener, server.TLSConfig)); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			err := server.Serve(serveListener)
+			if err != nil && !errors.Is(err, http.ErrServerClosed) {
 				reportFailure := false
 				runtime.mu.Lock()
 				if runtime.server == server {
@@ -1591,7 +1872,46 @@ func (runtime *edgeAgentRuntime) startServer(port int, family string) error {
 					fmt.Fprintf(os.Stderr, "Meridian Agent listener failed: %v\n", err)
 				}
 			}
+			result <- err
 		}()
+	}
+	var startupErr error
+	for index := range ready {
+		select {
+		case <-ready[index]:
+		case serveErr := <-serveResults[index]:
+			if serveErr == nil && startupErr == nil {
+				serveErr = errors.New("listener stopped before accepting connections")
+			}
+			if startupErr == nil {
+				startupErr = serveErr
+			}
+		}
+	}
+	runtime.mu.RLock()
+	serverStarted := runtime.server == server
+	listenerError := runtime.listenerError
+	runtime.mu.RUnlock()
+	if startupErr != nil || !serverStarted {
+		_ = server.Close()
+		for _, listener := range listeners {
+			_ = listener.Close()
+		}
+		runtime.mu.Lock()
+		if runtime.server == server {
+			runtime.server = nil
+			if runtime.listenerError == "" {
+				runtime.listenerError = agentStatusError(startupErr)
+			}
+		}
+		runtime.mu.Unlock()
+		if startupErr != nil {
+			return fmt.Errorf("start Agent HTTPS listener: %w", startupErr)
+		}
+		if listenerError == "" {
+			listenerError = "Agent HTTPS listeners stopped during startup"
+		}
+		return errors.New(listenerError)
 	}
 	return nil
 }
@@ -1720,6 +2040,7 @@ func (runtime *edgeAgentRuntime) apply(config AgentRuntimeConfig) (retErr error)
 	// routing-only hot apply.
 	runtime.siteReported = oldState.siteReported
 	runtime.mu.Unlock()
+	copyWatchHistoryStopsBetweenBundles(oldState.bundle, bundle)
 	newServerStarted := false
 	if listenerChanged && needsListener {
 		if err := runtime.startServer(config.HTTPSPort, listenFamily); err != nil {
@@ -2005,9 +2326,10 @@ func edgeSaveState(path string, state edgeAgentState) error {
 }
 
 type edgeAPIError struct {
-	StatusCode int
-	AgentState string
-	Message    string
+	StatusCode             int
+	AgentState             string
+	Message                string
+	RequestProtocolVersion int
 }
 
 func (e *edgeAPIError) Error() string {
@@ -2142,7 +2464,8 @@ func edgeAPIRequestWithHeaders(ctx context.Context, client *http.Client, method,
 		if state == "" {
 			state = failure.AgentState
 		}
-		return &edgeAPIError{StatusCode: response.StatusCode, AgentState: state, Message: failure.Error}
+		protocolVersion, _ := strconv.Atoi(response.Header.Get(agentRequestProtocolHeader))
+		return &edgeAPIError{StatusCode: response.StatusCode, AgentState: state, Message: failure.Error, RequestProtocolVersion: protocolVersion}
 	}
 	if output == nil {
 		_, err = io.Copy(io.Discard, io.LimitReader(response.Body, 1<<20))
@@ -2152,29 +2475,32 @@ func edgeAPIRequestWithHeaders(ctx context.Context, client *http.Client, method,
 }
 
 type edgeReportAck struct {
-	Accepted                    bool     `json:"accepted"`
-	AgentState                  string   `json:"agent_state,omitempty"`
-	Error                       string   `json:"error,omitempty"`
-	AcceptedSiteIDs             []int64  `json:"accepted_site_ids"`
-	DiscardedSiteIDs            []int64  `json:"discarded_site_ids"`
-	AcceptedMediaSiteIDs        []int64  `json:"accepted_media_site_ids"`
-	DiscardedMediaSiteIDs       []int64  `json:"discarded_media_site_ids"`
-	AcceptedRetentionSiteIDs    []int64  `json:"accepted_retention_site_ids"`
-	DiscardedRetentionSiteIDs   []int64  `json:"discarded_retention_site_ids"`
-	AcceptedObservationSiteIDs  []int64  `json:"accepted_observation_site_ids"`
-	DiscardedObservationSiteIDs []int64  `json:"discarded_observation_site_ids"`
-	AcceptedEventIDs            []int64  `json:"accepted_event_ids"`
-	AcceptedEventUIDs           []string `json:"accepted_event_uids"`
-	DiscardedEventIDs           []int64  `json:"discarded_event_ids"`
-	DiscardedEventUIDs          []string `json:"discarded_event_uids"`
-	ConfigHash                  string   `json:"config_hash"`
-	ConfigChanged               bool     `json:"config_changed"`
+	Accepted                     bool     `json:"accepted"`
+	AgentState                   string   `json:"agent_state,omitempty"`
+	Error                        string   `json:"error,omitempty"`
+	AcceptedSiteIDs              []int64  `json:"accepted_site_ids"`
+	DiscardedSiteIDs             []int64  `json:"discarded_site_ids"`
+	AcceptedMediaSiteIDs         []int64  `json:"accepted_media_site_ids"`
+	DiscardedMediaSiteIDs        []int64  `json:"discarded_media_site_ids"`
+	AcceptedRetentionSiteIDs     []int64  `json:"accepted_retention_site_ids"`
+	DiscardedRetentionSiteIDs    []int64  `json:"discarded_retention_site_ids"`
+	AcceptedObservationSiteIDs   []int64  `json:"accepted_observation_site_ids"`
+	DiscardedObservationSiteIDs  []int64  `json:"discarded_observation_site_ids"`
+	AcceptedUserIdentitySiteIDs  []int64  `json:"accepted_user_identity_site_ids"`
+	DiscardedUserIdentitySiteIDs []int64  `json:"discarded_user_identity_site_ids"`
+	AcceptedEventIDs             []int64  `json:"accepted_event_ids"`
+	AcceptedEventUIDs            []string `json:"accepted_event_uids"`
+	DiscardedEventIDs            []int64  `json:"discarded_event_ids"`
+	DiscardedEventUIDs           []string `json:"discarded_event_uids"`
+	ConfigHash                   string   `json:"config_hash"`
+	ConfigChanged                bool     `json:"config_changed"`
 }
 
 type edgeWSReportClient struct {
 	mu         sync.Mutex
 	controller string
 	token      string
+	rootCAs    *x509.CertPool
 	conn       *websocket.Conn
 	nextTry    time.Time
 }
@@ -2224,7 +2550,11 @@ func (c *edgeWSReportClient) connectLocked(ctx context.Context) error {
 		return err
 	}
 	config.Header.Set("Authorization", "Bearer "+c.token)
-	config.TlsConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	config.TlsConfig = &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		NextProtos: []string{"http/1.1"},
+		RootCAs:    c.rootCAs,
+	}
 	conn, err := config.DialContext(ctx)
 	if err != nil {
 		c.nextTry = time.Now().Add(30 * time.Second)
@@ -2263,9 +2593,21 @@ func (c *edgeWSReportClient) report(ctx context.Context, payload NodeReport) (ed
 		c.nextTry = time.Now().Add(30 * time.Second)
 		return edgeReportAck{}, err
 	}
-	if !ack.Accepted && strings.EqualFold(strings.TrimSpace(ack.AgentState), "stale") {
+	if !ack.Accepted {
 		c.closeLocked()
-		return edgeReportAck{}, &edgeAPIError{StatusCode: http.StatusConflict, AgentState: "stale", Message: ack.Error}
+		c.nextTry = time.Now().Add(30 * time.Second)
+		if strings.EqualFold(strings.TrimSpace(ack.AgentState), "stale") {
+			return edgeReportAck{}, &edgeAPIError{StatusCode: http.StatusConflict, AgentState: "stale", Message: ack.Error}
+		}
+		statusCode := http.StatusBadRequest
+		if strings.Contains(strings.ToLower(ack.Error), "rate") || strings.Contains(strings.ToLower(ack.Error), "limit") {
+			statusCode = http.StatusTooManyRequests
+		}
+		message := strings.TrimSpace(ack.Error)
+		if message == "" {
+			message = "agent websocket report rejected"
+		}
+		return edgeReportAck{}, &edgeAPIError{StatusCode: statusCode, AgentState: strings.TrimSpace(ack.AgentState), Message: message}
 	}
 	return ack, nil
 }
@@ -2936,9 +3278,6 @@ func runEdgeAgent() (runErr error) {
 		return err
 	}
 	state.SessionEpoch = sessionEpoch
-	if err := edgeSaveState(*statePath, state); err != nil {
-		return fmt.Errorf("persist Agent session epoch: %w", err)
-	}
 	// A lease is issued for this process session by the first successful config
 	// request. Never reuse the lease persisted by a previous process: doing so
 	// lets the live reporter race that claim with a new session/epoch pair.
@@ -3026,6 +3365,7 @@ func runEdgeAgent() (runErr error) {
 	})
 	defer updates.close()
 	sequence := int64(0)
+	reportProtocolVersion := 0
 	const configRefreshInterval = 60 * time.Second
 	const agentApplyRetryBase = 5 * time.Second
 	const agentApplyRetryMax = 60 * time.Second
@@ -3220,6 +3560,7 @@ func runEdgeAgent() (runErr error) {
 				updates.invalidate()
 				fmt.Fprintf(os.Stderr, "Meridian Agent rejected config: %v\n", configErr)
 			} else {
+				reportProtocolVersion = edgeReportProtocolVersion(config)
 				approvedUpdateTarget = agentUpdateTarget(config, sessionEpoch)
 				updateConfigValid = true
 				if !updates.matches(config, sessionEpoch) {
@@ -3331,10 +3672,8 @@ func runEdgeAgent() (runErr error) {
 			report.EventSpoolError, report.EventQueueDepth = runtime.eventSpoolStatus()
 			report.EventDropped = runtime.events.droppedCount()
 			report.Events = edgeReportEventsByBudget(report, runtime.events.snapshot())
-			ack, wsErr := wsReporter.report(ctx, report)
-			if wsErr != nil {
-				wsErr = edgeAPIRequest(ctx, client, http.MethodPost, controller+"/api/agent/report", state.Token, report, &ack)
-			}
+			ack, reportVersion, wsErr := edgeReportToController(ctx, client, wsReporter, controller, state.Token, report, reportProtocolVersion)
+			reportProtocolVersion = reportVersion
 			if wsErr != nil {
 				if isEdgeAgentRevoked(wsErr) {
 					updates.invalidate()
@@ -3347,11 +3686,23 @@ func runEdgeAgent() (runErr error) {
 				fmt.Fprintf(os.Stderr, "Meridian Agent report failed: %v\n", wsErr)
 			} else {
 				runtime.commitSiteStatsWithACK(pendingStats, acknowledgedSiteIDs(ack.AcceptedSiteIDs, ack.DiscardedSiteIDs))
+				userIdentityACK := acknowledgedSiteIDs(ack.AcceptedUserIdentitySiteIDs, ack.DiscardedUserIdentitySiteIDs)
+				if reportVersion < agentRequestProtocolVersion && len(pendingTelemetry.userIdentities) > 0 {
+					// Legacy v0 Controllers strip UserIdentities before sending and never
+					// return accepted_user_identity_site_ids; drain them so the Agent map
+					// does not stay wedged until restart.
+					for _, identity := range pendingTelemetry.userIdentities {
+						if identity.SiteID > 0 {
+							userIdentityACK[identity.SiteID] = true
+						}
+					}
+				}
 				runtime.commitTelemetryWithACK(
 					pendingTelemetry,
 					acknowledgedSiteIDs(ack.AcceptedMediaSiteIDs, ack.DiscardedMediaSiteIDs),
 					acknowledgedSiteIDs(ack.AcceptedRetentionSiteIDs, ack.DiscardedRetentionSiteIDs),
 					acknowledgedSiteIDs(ack.AcceptedObservationSiteIDs, ack.DiscardedObservationSiteIDs),
+					userIdentityACK,
 				)
 				accepted := make(map[int64]bool, len(ack.AcceptedEventIDs))
 				for _, id := range ack.AcceptedEventIDs {

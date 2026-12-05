@@ -196,3 +196,148 @@ func TestDashboardTrendCustomWindowValidation(t *testing.T) {
 		t.Fatal("invalid custom time format accepted")
 	}
 }
+
+func TestDashboardTrendMonthMatchesTrafficSnapshotWithAgentLiveAndLegacyRows(t *testing.T) {
+	previousSecret, previousEphemeral := jwtSecret, jwtSecretEphemeral
+	jwtSecret = []byte("dashboard-trend-test-jwt-secret-0123456789")
+	jwtSecretEphemeral = false
+	t.Cleanup(func() { jwtSecret, jwtSecretEphemeral = previousSecret, previousEphemeral })
+
+	app := newTestApp(t)
+	now := time.Now().In(time.Local)
+	// Ensure month start is at least 2 minutes in the past for test stability
+	localSite, err := app.db.CreateSite("local-sync", freePort(t), "http://127.0.0.1:8096", "", "direct", "[]", "infuse", 0, 0)
+	if err != nil {
+		t.Fatalf("CreateSite local: %v", err)
+	}
+	// Insert a legacy row with recorded_at_ms = 0 inside the current month
+	legacyMinute := trafficMinuteBucket(now)
+	if _, err := app.db.db.Exec(
+		`INSERT INTO traffic_logs (site_id, bytes_in, bytes_out, requests, recorded_at, recorded_at_ms) VALUES (?,?,?,?,?,0)`,
+		localSite.ID, 120, 280, 4, legacyMinute,
+	); err != nil {
+		t.Fatalf("insert legacy traffic_logs row: %v", err)
+	}
+	if _, err := app.db.db.Exec(
+		`UPDATE sites SET traffic_used=traffic_used+400, traffic_used_in=traffic_used_in+120, traffic_used_out=traffic_used_out+280 WHERE id=?`,
+		localSite.ID,
+	); err != nil {
+		t.Fatalf("update site lifetime totals: %v", err)
+	}
+
+	// Local pending counters
+	inst := &ProxyInstance{Site: *localSite}
+	inst.bytesIn.Store(25)
+	inst.bytesOut.Store(75)
+	inst.pendingRequests.Store(2)
+	app.pm.proxies[localSite.ID] = inst
+
+	// Agent site with persisted full report + newer unpersisted live report requests
+	node, enrollment, err := app.db.CreateControlNode(NodeCreateInput{Name: "trend-sync-agent", Address: "203.0.113.91", Port: 9091}, now)
+	if err != nil {
+		t.Fatalf("CreateControlNode: %v", err)
+	}
+	_, token, err := app.db.EnrollControlNode(enrollment, now)
+	if err != nil {
+		t.Fatalf("EnrollControlNode: %v", err)
+	}
+	agentSite, err := app.db.CreateSiteRecord(Site{Name: "agent-sync", PublicHost: "agent-sync.example.test", IngressMode: ingressModeHost, TargetURL: "http://127.0.0.1:18081"})
+	if err != nil {
+		t.Fatalf("CreateSiteRecord: %v", err)
+	}
+	if _, err := app.db.SaveSiteNodeSchedule(agentSite.ID, true, "fixed", node.ID, now); err != nil {
+		t.Fatalf("SaveSiteNodeSchedule: %v", err)
+	}
+	if _, err := app.db.db.Exec(`UPDATE site_node_schedules SET desired_node_id=?,applied_node_id=?,dns_status='active' WHERE site_id=?`, node.ID, node.ID, agentSite.ID); err != nil {
+		t.Fatalf("apply schedule: %v", err)
+	}
+	if _, err := app.db.RecordNodeReport(token, NodeReport{
+		BootID:          "sync-boot",
+		ReportSessionID: "sync-session",
+		CounterEpoch:    "sync-counter",
+		Sequence:        1,
+		InterfaceName:   "eth0",
+		SiteStats:       []NodeSiteStat{{Host: agentSite.PublicHost, RequestCount: 10, LastRequestAtMS: now.UnixMilli(), LastStatus: 200, BytesIn: 100, BytesOut: 300, CumulativeBytesIn: 100, CumulativeBytesOut: 300, CounterEpoch: 1}},
+	}, now); err != nil {
+		t.Fatalf("RecordNodeReport: %v", err)
+	}
+	if _, _, err := app.db.recordNodeLiveReport(node.ID, NodeLiveReport{
+		ReportSessionID: "sync-session", CounterEpoch: "sync-counter", Sequence: 2,
+		SampledAtMS: now.UnixMilli(),
+		SiteStats:   []NodeLiveSiteTraffic{{SiteID: agentSite.ID, Host: agentSite.PublicHost, CumulativeBytesIn: 100, CumulativeBytesOut: 300, Requests: 15, CounterEpoch: 1}},
+	}, now); err != nil {
+		t.Fatalf("recordNodeLiveReport: %v", err)
+	}
+
+	// Prime cache first, then add more persisted traffic to verify version-based invalidation
+	if _, err := app.pm.dashboardTrends(nil, "month"); err != nil {
+		t.Fatalf("initial month trends: %v", err)
+	}
+	if err := app.db.addTrafficWithRequestsAt(localSite.ID, 50, 50, 3, now); err != nil {
+		t.Fatalf("add extra persisted traffic: %v", err)
+	}
+
+	trend, err := app.pm.dashboardTrends(nil, "month")
+	if err != nil {
+		t.Fatalf("month trends: %v", err)
+	}
+	snapshot, err := app.pm.TrafficSnapshot()
+	if err != nil {
+		t.Fatalf("TrafficSnapshot: %v", err)
+	}
+	pointTraffic, pointRequests := sumDashboardTrend(trend.Points)
+	if pointTraffic != snapshot.MonthlyTraffic || trend.Summary.TotalTraffic != snapshot.MonthlyTraffic {
+		t.Fatalf("month trend traffic=%d summary=%d, want snapshot.MonthlyTraffic=%d", pointTraffic, trend.Summary.TotalTraffic, snapshot.MonthlyTraffic)
+	}
+	if pointRequests != snapshot.MonthlyRequests || trend.Summary.TotalRequests != snapshot.MonthlyRequests {
+		t.Fatalf("month trend requests=%d summary=%d, want snapshot.MonthlyRequests=%d", pointRequests, trend.Summary.TotalRequests, snapshot.MonthlyRequests)
+	}
+	if trend.Mode != "history" {
+		t.Fatalf("month trend mode=%q, want history", trend.Mode)
+	}
+}
+
+func TestDashboardTrendPartialBucketSpeedFloorPreventsBoundarySpike(t *testing.T) {
+	loc := time.FixedZone("UTC+08:00", 8*3600)
+	start := time.Date(2026, 9, 12, 13, 0, 0, 0, loc)
+	end := time.Date(2026, 9, 12, 15, 0, 0, 0, loc)
+	// 1 second into the 14:00-15:00 bucket
+	now := time.Date(2026, 9, 12, 14, 0, 1, 0, loc)
+	logs := []TrafficLog{{
+		SiteID:       1,
+		BytesIn:      60 * 1024,
+		BytesOut:     60 * 1024 * 1024, // 60 MiB
+		Requests:     5,
+		RecordedAtMS: time.Date(2026, 9, 12, 14, 0, 0, 0, loc).UnixMilli(),
+	}}
+	points := dashboardTrendPoints(start, end, time.Hour, "day", "outbound", logs, dashboardPendingTraffic{}, now)
+	if len(points) != 2 {
+		t.Fatalf("points=%d, want 2", len(points))
+	}
+	if points[1].BucketEndMS != end.UnixMilli() {
+		t.Fatalf("BucketEndMS=%d, want %d", points[1].BucketEndMS, end.UnixMilli())
+	}
+	// With 60s floor, 60 MiB / 60s = 1 MiB/s (not 60 MiB/s spike!)
+	wantDown := float64(60*1024*1024) / 60.0
+	if points[1].DownloadBPS != wantDown {
+		t.Fatalf("partial bucket DownloadBPS=%v, want %v (60s floor)", points[1].DownloadBPS, wantDown)
+	}
+}
+
+func TestDashboardTrendLocalTimezoneAlignmentNonWholeHourOffset(t *testing.T) {
+	ist := time.FixedZone("UTC+05:30", 5*3600+30*60)
+	now := time.Date(2026, 9, 12, 14, 23, 45, 0, ist)
+	_, start, end, bucket, err := dashboardTrendWindowWithLocation("day", now, time.Time{}, time.Time{}, ist)
+	if err != nil {
+		t.Fatalf("dashboardTrendWindowWithLocation: %v", err)
+	}
+	if bucket != time.Hour {
+		t.Fatalf("bucket=%v, want 1h", bucket)
+	}
+	if start.In(ist).Minute() != 0 || end.In(ist).Minute() != 0 {
+		t.Fatalf("UTC+05:30 day window must align to local :00 hours, got start=%s end=%s", start.In(ist), end.In(ist))
+	}
+	if end.In(ist).Hour() != 15 || start.In(ist).Hour() != 15 {
+		t.Fatalf("UTC+05:30 day window hours = %s .. %s, want 15:00 .. 15:00", start.In(ist), end.In(ist))
+	}
+}

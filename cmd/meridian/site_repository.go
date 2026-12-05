@@ -66,6 +66,12 @@ type Site struct {
 	// SQLite rows whenever a configuration is applied, so cache identity must
 	// come from the controller rather than the local row ID.
 	AssetCacheNamespace string `json:"-"`
+	// Agent runtime-only watch-history identity overrides. Local SQLite row IDs
+	// and process-local jwtSecret change across hot applies and Agent restarts,
+	// so watch-history digests use the Controller SiteID and a persistent
+	// Agent-scoped HMAC secret instead.
+	runtimeWatchHistorySiteID int64
+	runtimeWatchHistorySecret []byte
 	// Agent runtime-only quota state. These values are populated from the
 	// Controller's route snapshot and never persisted in the site row.
 	runtimeTrafficCycleUsage         int64
@@ -844,9 +850,6 @@ func (d *DB) DeleteSite(id int64) error {
 	if _, err := tx.Exec("DELETE FROM node_site_counter_epochs WHERE site_id=?", id); err != nil {
 		return err
 	}
-	if _, err := tx.Exec("DELETE FROM agent_route_revocations WHERE site_id=?", id); err != nil {
-		return err
-	}
 	if _, err := tx.Exec("DELETE FROM tmdb_jobs WHERE media_item_id IN (SELECT id FROM media_items WHERE site_id=?)", id); err != nil {
 		return err
 	}
@@ -857,6 +860,12 @@ func (d *DB) DeleteSite(id int64) error {
 		return err
 	}
 	if _, err := tx.Exec("DELETE FROM watch_history_sources WHERE site_id=?", id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM watch_history_inbox WHERE site_id=?", id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM site_user_identities WHERE site_id=?", id); err != nil {
 		return err
 	}
 	if _, err := tx.Exec("DELETE FROM site_node_schedules WHERE site_id=?", id); err != nil {
@@ -873,7 +882,16 @@ func (d *DB) DeleteSite(id int64) error {
 	if _, err := tx.Exec("DELETE FROM sites WHERE id=?", id); err != nil {
 		return err
 	}
-	return d.commitControllerNodeAdmission(tx)
+	if err := d.commitControllerNodeAdmission(tx); err != nil {
+		return err
+	}
+	if d.userIdentities != nil {
+		d.userIdentities.deleteSite(id)
+	}
+	if d.sourceNames != nil {
+		d.sourceNames.deleteSite(id)
+	}
+	return nil
 }
 
 func (d *DB) ToggleSite(id int64) (bool, error) {

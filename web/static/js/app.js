@@ -251,7 +251,9 @@ function invalidateModalIntent(owner) {
     stopDashboardRefresh();
     if (typeof stopDashSSE === 'function') stopDashSSE();
     if (typeof stopSitesRefresh === 'function') stopSitesRefresh();
+    if (typeof stopRequestLogRefresh === 'function') stopRequestLogRefresh();
     if (typeof stopWatchHistoryRefresh === 'function') stopWatchHistoryRefresh();
+    if (typeof stopTMDBCacheRefresh === 'function') stopTMDBCacheRefresh();
     if (typeof stopNodesRefresh === 'function') stopNodesRefresh();
     // Keep cleanup compatible with cached clients that still have the retired
     // traffic page script loaded; the page is no longer registered or linked.
@@ -338,11 +340,15 @@ function invalidateModalIntent(owner) {
 
     const avatar = document.getElementById('avatar-initial');
     if (avatar) avatar.textContent = (API.username || 'A')[0].toUpperCase();
+    const sidebarAvatar = document.getElementById('sidebar-avatar-initial');
+    if (sidebarAvatar) sidebarAvatar.textContent = (API.username || 'A')[0].toUpperCase();
     const username = document.getElementById('sidebar-username');
     if (username) username.textContent = API.username || '管理员';
+    const topbarUsername = document.getElementById('topbar-username');
+    if (topbarUsername) topbarUsername.textContent = API.username || '管理员';
     API.ingressCapabilities().then(capabilities => {
       if (!capabilities || !capabilities.app_version) return;
-      ['sidebar-version', 'sidebar-footer-version'].forEach(id => {
+      ['sidebar-version', 'sidebar-footer-version', 'topbar-version'].forEach(id => {
         const version = document.getElementById(id);
         if (version) version.textContent = capabilities.app_version;
       });
@@ -377,6 +383,9 @@ function invalidateModalIntent(owner) {
     }
 
     Router.resolve();
+    if (typeof requestAnimationFrame === 'function' && typeof Router.syncCapsuleSlider === 'function') {
+      requestAnimationFrame(() => Router.syncCapsuleSlider(true));
+    }
     startDashboardRefresh();
     document.body.classList.remove('auth-checking');
   }
@@ -399,6 +408,211 @@ function invalidateModalIntent(owner) {
       setSidebarExpanded(false, true);
     }
   });
+
+  function initCursorSpotlight() {
+    if (
+      typeof window === 'undefined'
+      || typeof document === 'undefined'
+      || typeof document.createElement !== 'function'
+      || !document.body
+      || typeof document.body.appendChild !== 'function'
+      || typeof requestAnimationFrame !== 'function'
+    ) {
+      return;
+    }
+
+    const reducedMotion = typeof window.matchMedia === 'function'
+      ? window.matchMedia('(prefers-reduced-motion: reduce)')
+      : null;
+
+    const existing = typeof document.getElementById === 'function'
+      ? document.getElementById('cursor-spotlight')
+      : null;
+    const layer = existing && existing.parentNode ? existing : document.createElement('div');
+    if (!existing || !existing.parentNode) {
+      layer.id = 'cursor-spotlight';
+      layer.className = 'cursor-spotlight';
+      layer.setAttribute('aria-hidden', 'true');
+      const halo = document.createElement('div');
+      halo.className = 'cursor-spotlight-halo';
+      const core = document.createElement('div');
+      core.className = 'cursor-spotlight-core';
+      layer.appendChild(halo);
+      layer.appendChild(core);
+      if (document.body.firstChild && typeof document.body.insertBefore === 'function') {
+        document.body.insertBefore(layer, document.body.firstChild);
+      } else {
+        document.body.appendChild(layer);
+      }
+    }
+
+    const existingSheen = typeof document.getElementById === 'function'
+      ? document.getElementById('cursor-spotlight-sheen')
+      : null;
+    const sheenLayer = existingSheen && existingSheen.parentNode ? existingSheen : document.createElement('div');
+    if (!existingSheen || !existingSheen.parentNode) {
+      sheenLayer.id = 'cursor-spotlight-sheen';
+      sheenLayer.className = 'cursor-spotlight-sheen';
+      sheenLayer.setAttribute('aria-hidden', 'true');
+      const sheenOrb = document.createElement('div');
+      sheenOrb.className = 'cursor-spotlight-sheen-orb';
+      sheenLayer.appendChild(sheenOrb);
+      document.body.appendChild(sheenLayer);
+    }
+
+    const haloEl = typeof layer.querySelector === 'function'
+      ? layer.querySelector('.cursor-spotlight-halo')
+      : null;
+    const coreEl = typeof layer.querySelector === 'function'
+      ? layer.querySelector('.cursor-spotlight-core')
+      : null;
+    const sheenOrbEl = typeof sheenLayer.querySelector === 'function'
+      ? sheenLayer.querySelector('.cursor-spotlight-sheen-orb')
+      : null;
+    if (!haloEl || !coreEl || !sheenOrbEl) return;
+
+    let targetX = 0;
+    let targetY = 0;
+    let haloX = 0;
+    let haloY = 0;
+    let coreX = 0;
+    let coreY = 0;
+    let initialized = false;
+    let visible = false;
+    let rafId = 0;
+
+    function isDisabled() {
+      return !!(reducedMotion && reducedMotion.matches);
+    }
+
+    function applyTransforms() {
+      haloEl.style.transform = `translate3d(${haloX.toFixed(1)}px, ${haloY.toFixed(1)}px, 0) translate3d(-50%, -50%, 0)`;
+      const coreTransform = `translate3d(${coreX.toFixed(1)}px, ${coreY.toFixed(1)}px, 0) translate3d(-50%, -50%, 0)`;
+      coreEl.style.transform = coreTransform;
+      sheenOrbEl.style.transform = coreTransform;
+    }
+
+    function stopAnimation() {
+      if (rafId && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId);
+      }
+      rafId = 0;
+    }
+
+    function hideSpotlight() {
+      visible = false;
+      layer.classList.remove('is-visible', 'is-pressed');
+      sheenLayer.classList.remove('is-visible', 'is-pressed');
+    }
+
+    function step() {
+      rafId = 0;
+      if (isDisabled()) {
+        hideSpotlight();
+        return;
+      }
+
+      haloX += (targetX - haloX) * 0.14;
+      haloY += (targetY - haloY) * 0.14;
+      coreX += (targetX - coreX) * 0.24;
+      coreY += (targetY - coreY) * 0.24;
+
+      const haloDone = Math.abs(targetX - haloX) < 0.35 && Math.abs(targetY - haloY) < 0.35;
+      const coreDone = Math.abs(targetX - coreX) < 0.25 && Math.abs(targetY - coreY) < 0.25;
+      if (haloDone) {
+        haloX = targetX;
+        haloY = targetY;
+      }
+      if (coreDone) {
+        coreX = targetX;
+        coreY = targetY;
+      }
+
+      applyTransforms();
+
+      if (!haloDone || !coreDone) {
+        rafId = requestAnimationFrame(step);
+      }
+    }
+
+    function schedule() {
+      if (!rafId) rafId = requestAnimationFrame(step);
+    }
+
+    function handlePointerMove(event) {
+      if (isDisabled()) return;
+      if (event && event.pointerType === 'touch') return;
+      if (typeof event?.clientX !== 'number' || typeof event?.clientY !== 'number') return;
+
+      targetX = event.clientX;
+      targetY = event.clientY;
+
+      if (!initialized) {
+        initialized = true;
+        haloX = targetX;
+        haloY = targetY;
+        coreX = targetX;
+        coreY = targetY;
+        applyTransforms();
+      }
+
+      if (!visible) {
+        visible = true;
+        layer.classList.add('is-visible');
+        sheenLayer.classList.add('is-visible');
+      }
+      schedule();
+    }
+
+    function handlePointerDown(event) {
+      if (isDisabled() || (event && event.pointerType === 'touch')) return;
+      layer.classList.add('is-pressed');
+      sheenLayer.classList.add('is-pressed');
+    }
+
+    function handlePointerUp() {
+      layer.classList.remove('is-pressed');
+      sheenLayer.classList.remove('is-pressed');
+    }
+
+    function handlePointerOut(event) {
+      if (!event || !event.relatedTarget) {
+        hideSpotlight();
+      }
+    }
+
+    function handleVisibilityChange() {
+      if (document.hidden) {
+        stopAnimation();
+        hideSpotlight();
+      }
+    }
+
+    function handleMediaChange() {
+      if (isDisabled()) {
+        stopAnimation();
+        hideSpotlight();
+      }
+    }
+
+    if (typeof window.addEventListener === 'function') {
+      window.addEventListener('pointermove', handlePointerMove, { passive: true });
+      window.addEventListener('pointerdown', handlePointerDown, { passive: true });
+      window.addEventListener('pointerup', handlePointerUp, { passive: true });
+      window.addEventListener('pointercancel', handlePointerUp, { passive: true });
+      window.addEventListener('mouseout', handlePointerOut, { passive: true });
+      window.addEventListener('blur', hideSpotlight, { passive: true });
+    }
+    if (typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+    if (reducedMotion) {
+      if (typeof reducedMotion.addEventListener === 'function') reducedMotion.addEventListener('change', handleMediaChange);
+      else if (typeof reducedMotion.addListener === 'function') reducedMotion.addListener(handleMediaChange);
+    }
+  }
+
+  initCursorSpotlight();
 
   checkAuth();
 })();

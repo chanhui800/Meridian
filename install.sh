@@ -1857,8 +1857,22 @@ canonical_nginx_redacted_log_format() {
     printf '%s\n' "log_format meridian_redacted '\$remote_addr - \$remote_user [\$time_local] \"\$request_method \$meridian_log_path \$server_protocol\" \$status \$body_bytes_sent';"
 }
 
+managed_nginx_marker_present() {
+    local source="${1:-$NGINX_CONFIG}"
+    # AWK intentionally receives a literal program; Shell must not expand it.
+    # shellcheck disable=SC2016
+    LC_ALL=C as_root awk -v marker="$NGINX_MARKER" '
+        {
+            line=$0
+            sub(/\r$/, "", line)
+            if (line == marker) found=1
+        }
+        END { exit !found }
+    ' "$source"
+}
+
 validate_managed_nginx_redaction_components() {
-    local log_line
+    local source="${1:-$NGINX_CONFIG}" log_line
     log_line=$(canonical_nginx_redacted_log_format)
     # Nginx variables in the validator are literal, not Shell expressions.
     # shellcheck disable=SC2016
@@ -1879,6 +1893,7 @@ validate_managed_nginx_redaction_components() {
         }
         {
             raw=$0
+            sub(/\r$/, "", raw)
             line=trim(raw)
             normalized=normalize(raw)
             if (index(raw, "$meridian_log_path") \
@@ -1937,7 +1952,7 @@ validate_managed_nginx_redaction_components() {
                     || safe_logs != 1 || markers > 1 || invalid) exit 1
             exit 0
         }
-    ' "$NGINX_CONFIG" 2>/dev/null
+    ' "$source" 2>/dev/null
 }
 
 write_panel_nginx_upload_locations() {
@@ -2145,6 +2160,278 @@ migrate_managed_nginx_upload_limits() {
     fi
 }
 
+nginx_http2_syntax() {
+    local version_output major minor patch
+    version_output=$(as_root nginx -v 2>&1) || {
+        warn "无法读取 Nginx 版本，未修改托管 HTTPS 配置"
+        return 1
+    }
+    if [[ "$version_output" =~ nginx/([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+        major="${BASH_REMATCH[1]}"
+        minor="${BASH_REMATCH[2]}"
+        patch="${BASH_REMATCH[3]}"
+    else
+        warn "无法识别 Nginx 版本，未修改托管 HTTPS 配置"
+        return 1
+    fi
+    if (( major > 1 || (major == 1 && (minor > 25 || (minor == 25 && patch >= 1))) )); then
+        printf 'directive\n'
+    else
+        printf 'listen\n'
+    fi
+}
+
+nginx_tls_listener_count() {
+    local source="$1"
+    # AWK intentionally receives a literal program; Shell must not expand it.
+    # shellcheck disable=SC2016
+    LC_ALL=C as_root awk '
+        function flush_word() {
+            if (has_word) words[++word_count]=word
+            word=""
+            has_word=0
+        }
+        function inspect_statement(    field_index, statement_is_tls) {
+            flush_word()
+            if (word_count > 1 && words[1] == "ssl" && words[2] == "on") {
+                legacy_ssl_on=1
+            }
+            if (word_count > 0 && words[1] == "listen") {
+                for (field_index=2; field_index<=word_count; field_index++) {
+                    if (words[field_index] == "ssl") statement_is_tls=1
+                }
+                if (statement_is_tls || words[2] ~ /(^|:|\])443$/) tls_listener_count++
+            }
+            delete words
+            word_count=0
+        }
+        function finish_block() {
+            flush_word()
+            delete words
+            word_count=0
+        }
+        BEGIN { single_quote=sprintf("%c", 39) }
+        {
+            sub(/\r$/, "", $0)
+            for (position=1; position<=length($0); position++) {
+                character=substr($0, position, 1)
+                if (escaped) {
+                    word=word character
+                    has_word=1
+                    escaped=0
+                } else if (character == "\\") {
+                    escaped=1
+                    has_word=1
+                } else if (quote != "") {
+                    if (character == quote) quote=""
+                    else word=word character
+                    has_word=1
+                } else if (character == "\"" || character == single_quote) {
+                    quote=character
+                    has_word=1
+                } else if (character == "#" && !has_word) {
+                    break
+                } else if (character == "{" && variable_braces > 0) {
+                    word=word character
+                    variable_braces++
+                } else if (character == "{" && has_word && substr(word, length(word), 1) == "$") {
+                    word=word character
+                    variable_braces++
+                } else if (character == "}" && variable_braces > 0) {
+                    word=word character
+                    variable_braces--
+                } else if (character == ";") {
+                    inspect_statement()
+                } else if (character == "{" || character == "}") {
+                    finish_block()
+                } else if (character ~ /[[:space:]]/) {
+                    flush_word()
+                } else {
+                    word=word character
+                    has_word=1
+                }
+            }
+            if (escaped) escaped=0
+            else if (quote != "") word=word "\n"
+            else flush_word()
+        }
+        END {
+            inspect_statement()
+            if (legacy_ssl_on) {
+                print "unsupported-legacy-ssl"
+                exit 0
+            }
+            print tls_listener_count + 0
+        }
+    ' "$source"
+}
+
+prepare_managed_nginx_http2() {
+    local source="$1" destination="$2" syntax tls_listener_count
+    tls_listener_count=$(nginx_tls_listener_count "$source") || {
+        warn "无法安全检查 Nginx HTTPS 监听指令，未修改托管配置"
+        return 1
+    }
+    if ! [[ "$tls_listener_count" =~ ^[0-9]+$ ]]; then
+        warn "无法安全检查 Nginx HTTPS 监听指令，未修改托管配置"
+        return 1
+    fi
+    if [ "$tls_listener_count" = "0" ]; then
+        as_root cp -- "$source" "$destination"
+        return
+    fi
+    syntax=$(nginx_http2_syntax) || return 1
+    # shellcheck disable=SC2016
+    if ! LC_ALL=C as_root awk -v syntax="$syntax" -v expected_tls_listener_count="$tls_listener_count" '
+        function trim(value) {
+            sub(/^[[:space:]]*/, "", value)
+            sub(/[[:space:]]*$/, "", value)
+            return value
+        }
+        function command_name(value,    position, character, quote, name) {
+            for (position=1; position<=length(value); position++) {
+                character=substr(value, position, 1)
+                if (character == "\\") {
+                    name=name substr(value, ++position, 1)
+                } else if (quote != "") {
+                    if (character == quote) quote=""
+                    else name=name character
+                } else if (character == "\"" || character == single_quote) {
+                    quote=character
+                } else if (character ~ /[[:space:];{}#]/) {
+                    break
+                } else name=name character
+            }
+            return name
+        }
+        function active_line(value,    offset, character, quote, result, token, directive_start, token_active, variable_braces) {
+            sub(/\r$/, "", value)
+            braces=0
+            protocol_commands=0
+            listen_commands=0
+            directive_start=1
+            token_active=0
+            variable_braces=0
+            for (offset=1; offset<=length(value); offset++) {
+                character=substr(value, offset, 1)
+                if (directive_start && character !~ /[[:space:]]/ && character != "#") {
+                    token=command_name(substr(value, offset))
+                    if (token == "http2") protocol_commands++
+                    if (token == "listen") listen_commands++
+                    directive_start=0
+                    token_active=1
+                }
+                if (character == "\\") {
+                    result=result character substr(value, ++offset, 1)
+                    token_active=1
+                } else if (quote != "") {
+                    result=result character
+                    if (character == quote) quote=""
+                    token_active=1
+                } else if (character == "#" && !token_active) {
+                    break
+                } else if (character == "{" && variable_braces > 0) {
+                    result=result character
+                    variable_braces++
+                } else if (character == "{" && token_active && substr(result, length(result), 1) == "$") {
+                    result=result character
+                    variable_braces++
+                } else {
+                    result=result character
+                    if (character == "\"" || character == single_quote) quote=character
+                    else if (character == "}" && variable_braces > 0) variable_braces--
+                    else if (character == "{") { braces++; directive_start=1; token_active=0 }
+                    else if (character == "}") { braces--; directive_start=1; token_active=0 }
+                    else if (character == ";") { directive_start=1; token_active=0 }
+                    else if (character ~ /[[:space:]]/) token_active=0
+                    else token_active=1
+                }
+            }
+            if (quote != "" || variable_braces != 0) invalid=1
+            return trim(result)
+        }
+        BEGIN { single_quote=sprintf("%c", 39) }
+        {
+            sub(/\r$/, "", $0)
+            original[NR]=$0
+            line=active_line($0)
+            if (protocol_commands > 0 && !(depth == 1 && in_server && line == "http2 on;" && protocol_commands == 1)) invalid=1
+            if (listen_commands > 0 && !(depth == 1 && in_server && line ~ /^listen[[:space:]]/ && listen_commands == 1)) invalid=1
+            if (depth == 0 && line ~ /^server[[:space:]]/) {
+                if (line != "server {") invalid=1
+                server++
+                in_server=1
+                names=0
+                tls_listeners=0
+                http2_directives=0
+            } else if (in_server && depth == 1) {
+                if (line ~ /^server_name[[:space:]]/) {
+                    name=line
+                    sub(/^server_name[[:space:]]+/, "", name)
+                    sub(/;$/, "", name)
+                    if (name !~ /^[A-Za-z0-9.-]+$/ || line !~ /;$/) invalid=1
+                    name=tolower(name)
+                    if (domain != "" && domain != name) invalid=1
+                    domain=name
+                    names++
+                }
+                if (line ~ /^http2([[:space:];]|$)/) {
+                    if (line != "http2 on;") invalid=1
+                    omit[NR]=1
+                    http2_directives++
+                }
+                if (line ~ /^listen[[:space:]]/ && line !~ /^listen[[:space:]]+(80|\[::\]:80|0\.0\.0\.0:80|\*:80);$/) {
+                    if (line !~ /;$/) invalid=1
+                    directive=line
+                    sub(/;$/, "", directive)
+                    count=split(directive, fields, /[[:space:]]+/)
+                    if (fields[2] != "443" && fields[2] != "[::]:443" \
+                            && fields[2] != "0.0.0.0:443" && fields[2] != "*:443") invalid=1
+                    normalized=fields[1] " " fields[2]
+                    ssl_options=0
+                    h2_options=0
+                    for (option=3; option<=count; option++) {
+                        if (fields[option] == "http2") { h2_options++; continue }
+                        if (fields[option] == "ssl") ssl_options++
+                        else if (fields[option] != "default_server" && fields[option] != "ipv6only=on" \
+                                && fields[option] != "ipv6only=off") invalid=1
+                        normalized=normalized " " fields[option]
+                    }
+                    if (ssl_options != 1 || h2_options > 1) invalid=1
+                    if (syntax == "listen") normalized=normalized " http2"
+                    match($0, /^[[:space:]]*/)
+                    indent=substr($0, RSTART, RLENGTH)
+                    comment=substr($0, index($0, ";")+1)
+                    replacement[NR]=indent normalized ";" comment
+                    if (tls_listeners == 0 && syntax == "directive") insert[NR]=indent "http2 on;"
+                    tls_listeners++
+                    recognized_tls_listeners++
+                }
+            }
+            depth+=braces
+            if (depth < 0) invalid=1
+            if (in_server && depth == 0) {
+                if (names != 1 || http2_directives > 1 \
+                        || (http2_directives > 0 && tls_listeners == 0)) invalid=1
+                in_server=0
+            }
+        }
+        END {
+            if (invalid || in_server || depth != 0 || server == 0 || domain == "" \
+                    || recognized_tls_listeners != expected_tls_listener_count) exit 1
+            for (line_number=1; line_number<=NR; line_number++) {
+                if (omit[line_number]) continue
+                if (line_number in replacement) print replacement[line_number]
+                else print original[line_number]
+                if (line_number in insert) print insert[line_number]
+            }
+        }
+    ' "$source" > "$destination"; then
+        warn "Nginx HTTPS 监听或协议配置含自定义、不一致或无法识别的内容，已原样保留"
+        return 1
+    fi
+}
+
 write_panel_nginx_config() {
     local domain="$1" port="$2" output="$3" log_line
     log_line=$(canonical_nginx_redacted_log_format)
@@ -2212,12 +2499,12 @@ NGINXEOF
 }
 
 migrate_managed_nginx_redaction() {
-    local work_dir backup migrated redacted log_line redaction_state insert_definitions=0 preserve_backup=0
+    local work_dir backup migrated redacted uploads log_line redaction_state insert_definitions=0 preserve_backup=0
     log_line=$(canonical_nginx_redacted_log_format)
     validate_nginx_config_path
     as_root test -e "$NGINX_CONFIG" || return 0
     if as_root test -L "$NGINX_CONFIG" \
-        || ! as_root grep -Fqx "$NGINX_MARKER" "$NGINX_CONFIG"; then
+        || ! managed_nginx_marker_present "$NGINX_CONFIG"; then
         info "Nginx 配置不由 Meridian 安装器管理，已原样保留: $NGINX_CONFIG"
         return 0
     fi
@@ -2237,7 +2524,7 @@ migrate_managed_nginx_redaction() {
     # canonical ordered rules and its log_format is the exact safe definition.
     # Status 10 means that this recognizable v1.7 file has no redaction state
     # at all and is therefore eligible for a canonical one-time migration.
-    if validate_managed_nginx_redaction_components; then
+    if validate_managed_nginx_redaction_components "$NGINX_CONFIG"; then
         :
     else
         redaction_state=$?
@@ -2254,6 +2541,7 @@ migrate_managed_nginx_redaction() {
         /^[[:space:]]*access_log[[:space:]]/ {
             line=$0
             sub(/^[[:space:]]*/, "", line)
+            sub(/\r$/, "", line)
             sub(/[[:space:]]*$/, "", line)
             if (line != "access_log /var/log/nginx/meridian_access.log meridian_redacted;") found=1
         }
@@ -2268,6 +2556,7 @@ migrate_managed_nginx_redaction() {
         /^[[:space:]]*large_client_header_buffers[[:space:]]/ {
             line=$0
             sub(/^[[:space:]]*/, "", line)
+            sub(/\r$/, "", line)
             sub(/[[:space:]]*$/, "", line)
             if (line != "large_client_header_buffers 4 32k;") found=1
         }
@@ -2282,6 +2571,7 @@ migrate_managed_nginx_redaction() {
     backup="${work_dir}/nginx.before"
     migrated="${work_dir}/nginx.migrated"
     redacted="${work_dir}/nginx.redacted"
+    uploads="${work_dir}/nginx.uploads"
     # log_line was also used for exact validation above; migration and trust
     # therefore share a single canonical definition.
     # shellcheck disable=SC2016
@@ -2295,16 +2585,18 @@ migrate_managed_nginx_redaction() {
                 body_line="client_max_body_size 1m;"
             }
             {
-                trimmed=$0
+                line=$0
+                sub(/\r$/, "", line)
+                trimmed=line
                 sub(/^[[:space:]]*/, "", trimmed)
                 sub(/[[:space:]]*$/, "", trimmed)
                 if (trimmed == access_line) next
                 if (trimmed == capability_line) next
                 if (trimmed == body_line) next
-                if ($0 == redaction_marker) next
+                if (line == redaction_marker) next
 
-                print
-                if ($0 == marker) {
+                print line
+                if (line == marker) {
                     print redaction_marker
                     if (insert_definitions == 1) {
                         print "map $uri $meridian_log_path {"
@@ -2317,8 +2609,8 @@ migrate_managed_nginx_redaction() {
                     }
                     saw_marker=1
                 }
-                if ($0 ~ /^[[:space:]]*server[[:space:]]*\{[[:space:]]*(#.*)?$/) {
-                    match($0, /^[[:space:]]*/)
+                if (line ~ /^[[:space:]]*server[[:space:]]*\{[[:space:]]*(#.*)?$/) {
+                    match(line, /^[[:space:]]*/)
                     indent=substr($0, RSTART, RLENGTH) "    "
                     print indent access_line
                     print indent capability_line
@@ -2328,7 +2620,8 @@ migrate_managed_nginx_redaction() {
             }
             END { if (!saw_marker || servers == 0) exit 42 }
         ' "$NGINX_CONFIG" > "$redacted" \
-        || ! migrate_managed_nginx_upload_limits "$redacted" "$migrated" "$work_dir"; then
+        || ! migrate_managed_nginx_upload_limits "$redacted" "$uploads" "$work_dir" \
+        || ! prepare_managed_nginx_http2 "$uploads" "$migrated"; then
         as_root rm -rf -- "$work_dir"
         warn "Nginx 配置不是可识别的 Meridian v1.7 面板模板，已原样保留"
         return 1
@@ -2365,7 +2658,7 @@ migrate_managed_nginx_redaction() {
     fi
 
     as_root rm -rf -- "$work_dir"
-    ok "已更新安装器管理的 Nginx URI 脱敏日志与上传限额"
+    ok "已更新安装器管理的 Nginx HTTP/2、URI 脱敏日志与上传限额"
 }
 
 snapshot_panel_state() {
@@ -2470,7 +2763,7 @@ configure_panel_domain() {
         return 1
     fi
     if as_root test -e "$NGINX_CONFIG" \
-        && ! as_root grep -Fqx "$NGINX_MARKER" "$NGINX_CONFIG"; then
+        && ! managed_nginx_marker_present "$NGINX_CONFIG"; then
         warn "Nginx 目标文件不带 Meridian 管理标记，拒绝覆盖: $NGINX_CONFIG"
         return 1
     fi
@@ -2533,7 +2826,7 @@ disable_panel_domain() {
     snapshot_panel_state "$work_dir" || { rm -rf -- "$work_dir"; return 1; }
     begin_panel_transaction "$work_dir"
     if as_root test -f "$NGINX_CONFIG"; then
-        if ! as_root grep -Fqx "$NGINX_MARKER" "$NGINX_CONFIG"; then
+        if ! managed_nginx_marker_present "$NGINX_CONFIG"; then
             warn "Nginx 配置没有 Meridian 管理标记，拒绝删除: $NGINX_CONFIG"
             commit_panel_transaction
             return 1
@@ -3045,7 +3338,7 @@ remove_managed_nginx_config() {
     local tmp_dir backup
     validate_nginx_config_path
     as_root test -e "$NGINX_CONFIG" || return 0
-    if as_root test -L "$NGINX_CONFIG" || ! as_root grep -Fqx "$NGINX_MARKER" "$NGINX_CONFIG"; then
+    if as_root test -L "$NGINX_CONFIG" || ! managed_nginx_marker_present "$NGINX_CONFIG"; then
         warn "Nginx 文件不是安装器管理的普通配置，已保留: $NGINX_CONFIG"
         return 0
     fi

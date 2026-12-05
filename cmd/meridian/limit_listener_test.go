@@ -147,3 +147,37 @@ func TestLimitListenerCloseUnblocksWaitingAccept(t *testing.T) {
 		t.Fatal("listener close did not unblock Accept")
 	}
 }
+
+func TestLimitListenersShareBudgetAcrossAddressFamilies(t *testing.T) {
+	firstBase, secondBase := newQueuedListener(), newQueuedListener()
+	listeners := limitListeners([]net.Listener{firstBase, secondBase}, 1)
+	t.Cleanup(func() {
+		for _, listener := range listeners {
+			_ = listener.Close()
+		}
+	})
+	firstServer, firstClient := net.Pipe()
+	secondServer, secondClient := net.Pipe()
+	t.Cleanup(func() {
+		_ = firstClient.Close()
+		_ = secondClient.Close()
+	})
+	firstBase.connections <- firstServer
+	secondBase.connections <- secondServer
+	first := requireAccepted(t, asyncAccept(listeners[0]))
+	secondResult := asyncAccept(listeners[1])
+	requireAcceptBlocked(t, secondResult)
+	// Closing one listener must neither release its live connection's permit
+	// nor prevent the other address family from accepting once it is released.
+	if err := listeners[0].Close(); err != nil {
+		t.Fatal(err)
+	}
+	requireAcceptBlocked(t, secondResult)
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	second := requireAccepted(t, secondResult)
+	if err := second.Close(); err != nil {
+		t.Fatal(err)
+	}
+}

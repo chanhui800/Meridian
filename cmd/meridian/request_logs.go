@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -51,6 +52,10 @@ type requestLogEvent struct {
 	SiteID            int64
 	SiteName          string
 	FinalNode         string
+	UserName          string
+	UserID            string
+	SourceKey         string
+	SourceName        string
 	ResourceCategory  string
 	StatusCode        int
 	ClientIP          string
@@ -61,6 +66,7 @@ type requestLogEvent struct {
 	BackendAddress    string
 	Method            string
 	Path              string
+	startedAtMS       int64
 	timelineAtMS      *int64
 }
 
@@ -69,7 +75,9 @@ type RequestLog struct {
 	ID                int64  `json:"id"`
 	SiteID            int64  `json:"site_id"`
 	SiteName          string `json:"site_name"`
+	SourceName        string `json:"source_name,omitempty"`
 	FinalNode         string `json:"final_node"`
+	UserName          string `json:"user_name"`
 	ResourceCategory  string `json:"resource_category"`
 	StatusCode        int    `json:"status_code"`
 	ClientIP          string `json:"client_ip"`
@@ -101,6 +109,7 @@ type AgentRequestLogPolicy struct {
 	LogWriteAPI            bool   `json:"log_write_api"`
 	LogWriteAuth           bool   `json:"log_write_auth"`
 	LogWriteNode           bool   `json:"log_write_node"`
+	LogWriteUser           *bool  `json:"log_write_user,omitempty"`
 	LogWriteCategory       bool   `json:"log_write_category"`
 	LogWriteStatus         bool   `json:"log_write_status"`
 	LogWriteClientIP       bool   `json:"log_write_client_ip"`
@@ -112,13 +121,14 @@ type AgentRequestLogPolicy struct {
 }
 
 func newAgentRequestLogPolicy(settings SystemSettings) *AgentRequestLogPolicy {
+	logWriteUser := settings.LogWriteUser
 	return &AgentRequestLogPolicy{
 		Version: 1, LogEnabled: settings.LogEnabled, LogLevel: settings.LogLevel,
 		LogWriteImage: settings.LogWriteImage, LogWritePlayback: settings.LogWritePlayback,
 		LogWriteMetadata: settings.LogWriteMetadata, LogWriteVideo: settings.LogWriteVideo,
 		LogWriteSubtitle: settings.LogWriteSubtitle, LogWriteAsset: settings.LogWriteAsset,
 		LogWriteWebSocket: settings.LogWriteWebSocket, LogWriteAPI: settings.LogWriteAPI, LogWriteAuth: settings.LogWriteAuth,
-		LogWriteNode: settings.LogWriteNode, LogWriteCategory: settings.LogWriteCategory, LogWriteStatus: settings.LogWriteStatus,
+		LogWriteNode: settings.LogWriteNode, LogWriteUser: &logWriteUser, LogWriteCategory: settings.LogWriteCategory, LogWriteStatus: settings.LogWriteStatus,
 		LogWriteClientIP: settings.LogWriteClientIP, LogWriteColo: settings.LogWriteColo, LogWriteUA: settings.LogWriteUA,
 		LogWriteUpstreamUA: settings.LogWriteUpstreamUA, LogWriteBackendAddress: settings.LogWriteBackendAddress,
 		LogWriteTimeline: settings.LogWriteTimeline,
@@ -138,7 +148,7 @@ func applyAgentRequestLogPolicy(database *DB, policy *AgentRequestLogPolicy) {
 		settings.LogWriteImage, settings.LogWriteMetadata = true, true
 		settings.LogWritePlayback, settings.LogWriteVideo, settings.LogWriteSubtitle, settings.LogWriteAsset = true, true, true, true
 		settings.LogWriteWebSocket, settings.LogWriteAPI, settings.LogWriteAuth = true, true, true
-		settings.LogWriteNode, settings.LogWriteCategory, settings.LogWriteStatus = true, true, true
+		settings.LogWriteNode, settings.LogWriteUser, settings.LogWriteCategory, settings.LogWriteStatus = true, true, true, true
 		settings.LogWriteClientIP, settings.LogWriteColo, settings.LogWriteUA, settings.LogWriteUpstreamUA = true, true, true, true
 		settings.LogWriteBackendAddress, settings.LogWriteTimeline = true, true
 	} else {
@@ -147,10 +157,23 @@ func applyAgentRequestLogPolicy(database *DB, policy *AgentRequestLogPolicy) {
 		settings.LogWriteVideo, settings.LogWriteSubtitle, settings.LogWriteAsset = policy.LogWriteVideo, policy.LogWriteSubtitle, policy.LogWriteAsset
 		settings.LogWriteWebSocket, settings.LogWriteAPI, settings.LogWriteAuth = policy.LogWriteWebSocket, policy.LogWriteAPI, policy.LogWriteAuth
 		settings.LogWriteNode, settings.LogWriteCategory, settings.LogWriteStatus = policy.LogWriteNode, policy.LogWriteCategory, policy.LogWriteStatus
+		if policy.LogWriteUser != nil {
+			settings.LogWriteUser = *policy.LogWriteUser
+		} else {
+			settings.LogWriteUser = true
+		}
 		settings.LogWriteClientIP, settings.LogWriteColo, settings.LogWriteUA = policy.LogWriteClientIP, policy.LogWriteColo, policy.LogWriteUA
 		settings.LogWriteUpstreamUA, settings.LogWriteBackendAddress, settings.LogWriteTimeline = policy.LogWriteUpstreamUA, policy.LogWriteBackendAddress, policy.LogWriteTimeline
 	}
 	database.systemSettings.Store(&settings)
+}
+
+type requestLogValidationError struct {
+	message string
+}
+
+func (e requestLogValidationError) Error() string {
+	return e.message
 }
 
 type RequestLogFilter struct {
@@ -158,12 +181,14 @@ type RequestLogFilter struct {
 	ToMS        int64
 	AfterMS     int64
 	AfterID     int64
+	AfterMaxID  int64
 	BeforeMS    int64
 	BeforeID    int64
 	Category    string
 	StatusGroup string
 	Query       string
 	Limit       int
+	FetchExtra  bool
 }
 
 type RequestLogsResponse struct {
@@ -251,7 +276,15 @@ func filterAndSanitizeRequestLogEvent(settings SystemSettings, event requestLogE
 	}
 	if !settings.LogWriteNode {
 		event.SiteName = ""
+		event.SourceName = ""
 		event.FinalNode = ""
+	}
+	if !settings.LogWriteUser {
+		event.UserName = ""
+		event.UserID = ""
+	}
+	if !settings.LogWriteNode && !settings.LogWriteUser {
+		event.SourceKey = ""
 	}
 	if !settings.LogWriteCategory {
 		event.ResourceCategory = ""
@@ -264,7 +297,13 @@ func filterAndSanitizeRequestLogEvent(settings SystemSettings, event requestLogE
 	}
 	event.RequestDiagnostics = filterRequestDiagnosticsFields(event.RequestDiagnostics, settings.LogWriteStatus, settings.LogWriteTimeline, settings.LogWriteCategory, settings.LogWriteBackendAddress)
 	event.SiteName = requestLogSafeText(event.SiteName, requestLogMaxSiteNameBytes)
+	event.SourceName = requestLogSafeText(event.SourceName, requestLogMaxSiteNameBytes)
 	event.FinalNode = requestLogSafeText(event.FinalNode, requestLogMaxSiteNameBytes)
+	event.UserName = sanitizeEmbyUserName(event.UserName)
+	event.UserID = normalizeEmbyUserID(event.UserID)
+	if event.SourceKey != "" && (len(event.SourceKey) != 64 || !isHexString(event.SourceKey)) {
+		event.SourceKey = ""
+	}
 	event.UserAgent = requestLogSafeText(event.UserAgent, requestLogMaxUserAgentBytes)
 	event.UpstreamUserAgent = requestLogSafeText(event.UpstreamUserAgent, requestLogMaxUserAgentBytes)
 	event.BackendAddress = requestLogSafeBackendAddress(event.BackendAddress)
@@ -277,7 +316,9 @@ func filterAndSanitizeRequestLogEvent(settings SystemSettings, event requestLogE
 	event.Path = requestLogSafeText(event.Path, requestLogMaxPathBytes)
 	if event.SiteID <= 0 || event.ResourceCategory != "" && !validRequestLogCategory(event.ResourceCategory) ||
 		event.StatusCode != 0 && (event.StatusCode < 100 || event.StatusCode > 599) ||
-		len(event.SiteName) > requestLogMaxSiteNameBytes || len(event.FinalNode) > requestLogMaxSiteNameBytes || len(event.ClientIP) > requestLogMaxClientIPBytes ||
+		len(event.SiteName) > requestLogMaxSiteNameBytes || len(event.FinalNode) > requestLogMaxSiteNameBytes ||
+		len(event.UserName) > userIdentityMaxUserNameBytes || len(event.UserID) > userIdentityMaxUserIDBytes ||
+		len(event.ClientIP) > requestLogMaxClientIPBytes ||
 		len(event.UserAgent) > requestLogMaxUserAgentBytes || len(event.UpstreamUserAgent) > requestLogMaxUserAgentBytes || len(event.BackendAddress) > maxDynamicTargetURLBytes || event.Method == "" || len(event.Method) > 16 || event.Path == "" || len(event.Path) > requestLogMaxPathBytes {
 		return requestLogEvent{}, false, fmt.Errorf("invalid request log event")
 	}
@@ -301,11 +342,13 @@ func filterRequestDiagnosticsFields(value RequestDiagnostics, status, timeline, 
 		value.DNSDurationMS, value.TCPDurationMS, value.TLSDurationMS = nil, nil, nil
 	}
 	if !category {
+		value.ClientProtocol = ""
 		value.RangeMode = 0
 		value.CacheLookup, value.CacheWrite, value.CacheReason, value.ResponseType = "", "", "", ""
 		value.CacheLookupReason, value.CacheWriteReason = "", ""
 	}
 	if !backend {
+		value.UpstreamProtocol = ""
 		value.ConnectionState, value.FinalConnectionState = "", ""
 		value.RedirectCount, value.RetryCount = nil, nil
 		value.UpstreamAttemptsTruncated = false
@@ -328,6 +371,7 @@ func filterRequestDiagnosticsFields(value RequestDiagnostics, status, timeline, 
 			attempt.SourceRole = ""
 		}
 		if !backend {
+			attempt.Protocol = ""
 			attempt.Authority, attempt.ConnectionState = "", ""
 			attempt.DNSDurationMS, attempt.TCPDurationMS, attempt.TLSDurationMS = nil, nil, nil
 		}
@@ -381,11 +425,15 @@ func (d *DB) EnqueueRequestLog(event requestLogEvent) {
 	if !accepted {
 		return
 	}
-	nowMS := time.Now().UnixMilli()
+	recordedAtMS := event.startedAtMS
+	if recordedAtMS <= 0 {
+		recordedAtMS = time.Now().UnixMilli()
+	}
 	timelineAtMS := int64(0)
 	if settings.LogWriteTimeline {
-		timelineAtMS = nowMS
+		timelineAtMS = recordedAtMS
 	}
+	event.startedAtMS = recordedAtMS
 	event.timelineAtMS = &timelineAtMS
 	if d.edgeEphemeral {
 		if d.edgeRequestLogSink != nil {
@@ -397,7 +445,7 @@ func (d *DB) EnqueueRequestLog(event requestLogEvent) {
 		kind: dynamicObservationCommandRequestLogWrite,
 		requestLog: queuedRequestLog{
 			event:        event,
-			recordedAtMS: nowMS,
+			recordedAtMS: recordedAtMS,
 			timelineAtMS: timelineAtMS,
 		},
 	}
@@ -430,32 +478,33 @@ func (d *DB) ClearRequestLogs() error {
 
 func (d *DB) ListRequestLogs(filter RequestLogFilter) ([]RequestLog, error) {
 	if filter.FromMS < 0 || filter.ToMS < 0 || filter.FromMS > 0 && filter.ToMS > 0 && filter.FromMS > filter.ToMS {
-		return nil, fmt.Errorf("invalid request log time range")
+		return nil, requestLogValidationError{message: "invalid request log time range"}
 	}
 	if filter.Category != "" && filter.Category != "all" && !validRequestLogCategory(filter.Category) {
-		return nil, fmt.Errorf("invalid request log category")
+		return nil, requestLogValidationError{message: "invalid request log category"}
 	}
 	switch filter.StatusGroup {
 	case "", "all", "4xx", "5xx":
 	default:
-		return nil, fmt.Errorf("invalid request log status filter")
+		return nil, requestLogValidationError{message: "invalid request log status filter"}
 	}
 	filter.Query = strings.TrimSpace(filter.Query)
 	if len(filter.Query) > 200 {
-		return nil, fmt.Errorf("request log search must not exceed 200 bytes")
+		return nil, requestLogValidationError{message: "request log search must not exceed 200 bytes"}
 	}
 	if filter.Limit == 0 {
 		filter.Limit = 200
 	}
 	if filter.Limit < 1 || filter.Limit > 500 {
-		return nil, fmt.Errorf("request log limit must be between 1 and 500")
+		return nil, requestLogValidationError{message: "request log limit must be between 1 and 500"}
 	}
-	if filter.AfterMS < 0 || filter.AfterID < 0 || filter.BeforeMS < 0 || filter.BeforeID < 0 {
-		return nil, fmt.Errorf("invalid request log cursor")
+	if filter.AfterMS < 0 || filter.AfterID < 0 || filter.AfterMaxID < 0 || filter.BeforeMS < 0 || filter.BeforeID < 0 {
+		return nil, requestLogValidationError{message: "invalid request log cursor"}
 	}
 	if err := d.flushDynamicObservationsIfSmall(); err != nil {
 		return nil, err
 	}
+	settings := d.currentSystemSettings()
 	conditions := make([]string, 0, 6)
 	args := make([]interface{}, 0, 12)
 	if filter.FromMS > 0 {
@@ -466,12 +515,19 @@ func (d *DB) ListRequestLogs(filter RequestLogFilter) ([]RequestLog, error) {
 		conditions = append(conditions, "recorded_at_ms<=?")
 		args = append(args, filter.ToMS)
 	}
-	if filter.AfterMS > 0 {
+	if filter.AfterMS > 0 && filter.AfterMaxID > 0 {
+		conditions = append(conditions, "(request_logs.recorded_at_ms>? OR (request_logs.recorded_at_ms=? AND request_logs.id>?) OR request_logs.id>?)")
+		args = append(args, filter.AfterMS, filter.AfterMS, filter.AfterID, filter.AfterMaxID)
+	} else if filter.AfterMS > 0 {
 		conditions = append(conditions, "(request_logs.recorded_at_ms>? OR (request_logs.recorded_at_ms=? AND request_logs.id>?))")
 		args = append(args, filter.AfterMS, filter.AfterMS, filter.AfterID)
-	} else if filter.AfterID > 0 {
+	} else if filter.AfterID > 0 || filter.AfterMaxID > 0 {
+		afterID := filter.AfterID
+		if filter.AfterMaxID > afterID {
+			afterID = filter.AfterMaxID
+		}
 		conditions = append(conditions, "request_logs.id>?")
-		args = append(args, filter.AfterID)
+		args = append(args, afterID)
 	}
 	if filter.BeforeMS > 0 {
 		conditions = append(conditions, "(request_logs.recorded_at_ms<? OR (request_logs.recorded_at_ms=? AND request_logs.id<?))")
@@ -499,18 +555,53 @@ func (d *DB) ListRequestLogs(filter RequestLogFilter) ([]RequestLog, error) {
 	case "5xx":
 		conditions = append(conditions, "status_code BETWEEN 500 AND 599")
 	}
+	sourceNameExpr := "request_logs.source_name"
+	if settings.LogWriteNode {
+		sourceNameExpr = "COALESCE(NULLIF(request_logs.source_name, ''), whs.source_name, '')"
+	}
 	if filter.Query != "" {
-		conditions = append(conditions, `(instr(lower(request_logs.site_name), lower(?))>0 OR instr(lower(COALESCE(sites.name, '')), lower(?))>0 OR instr(lower(request_logs.client_ip), lower(?))>0 OR instr(lower(request_logs.user_agent), lower(?))>0 OR instr(lower(request_logs.upstream_user_agent), lower(?))>0 OR instr(lower(request_logs.backend_address), lower(?))>0 OR instr(lower(request_logs.path), lower(?))>0 OR CAST(request_logs.status_code AS TEXT)=?)`)
-		for range 8 {
+		searchClauses := make([]string, 0, 11)
+		addSearchClause := func(clause string) {
+			searchClauses = append(searchClauses, clause)
 			args = append(args, filter.Query)
 		}
+		addSearchClause("instr(lower(request_logs.site_name), lower(?))>0")
+		addSearchClause("instr(lower(COALESCE(sites.name, '')), lower(?))>0")
+		if settings.LogDisplayNode {
+			addSearchClause("instr(lower(" + sourceNameExpr + "), lower(?))>0")
+			addSearchClause("instr(lower(request_logs.final_node), lower(?))>0")
+		}
+		if settings.LogDisplayUser {
+			addSearchClause("instr(lower(COALESCE(NULLIF(request_logs.user_name, ''), su.user_name, '')), lower(?))>0")
+		}
+		if settings.LogDisplayClientIP {
+			addSearchClause("instr(lower(request_logs.client_ip), lower(?))>0")
+		}
+		if settings.LogDisplayUA {
+			addSearchClause("instr(lower(request_logs.user_agent), lower(?))>0")
+		}
+		if settings.LogDisplayUpstreamUA {
+			addSearchClause("instr(lower(request_logs.upstream_user_agent), lower(?))>0")
+		}
+		if settings.LogDisplayBackendAddress {
+			addSearchClause("instr(lower(request_logs.backend_address), lower(?))>0")
+		}
+		addSearchClause("instr(lower(request_logs.path), lower(?))>0")
+		if settings.LogDisplayStatus {
+			addSearchClause("CAST(request_logs.status_code AS TEXT)=?")
+		}
+		conditions = append(conditions, "("+strings.Join(searchClauses, " OR ")+")")
 	}
-	query := `SELECT request_logs.id, request_logs.site_id, request_logs.site_name, request_logs.final_node, request_logs.resource_category, request_logs.status_code, request_logs.client_ip, request_logs.user_agent, request_logs.upstream_user_agent, request_logs.backend_address, request_logs.method, request_logs.path, request_logs.recorded_at_ms, request_logs.timeline_at_ms, request_logs.inbound_colo, request_logs.outbound_colo, request_logs.diagnostics_json FROM request_logs LEFT JOIN sites ON sites.id=request_logs.site_id`
+	query := `SELECT request_logs.id, request_logs.site_id, request_logs.site_name, ` + sourceNameExpr + `, request_logs.final_node, COALESCE(NULLIF(request_logs.user_name, ''), su.user_name, ''), request_logs.resource_category, request_logs.status_code, request_logs.client_ip, request_logs.user_agent, request_logs.upstream_user_agent, request_logs.backend_address, request_logs.method, request_logs.path, request_logs.recorded_at_ms, request_logs.timeline_at_ms, request_logs.inbound_colo, request_logs.outbound_colo, request_logs.diagnostics_json FROM request_logs LEFT JOIN sites ON sites.id=request_logs.site_id LEFT JOIN watch_history_sources whs ON whs.site_id=request_logs.site_id AND whs.source_key=request_logs.source_key AND request_logs.source_key<>'' LEFT JOIN site_user_identities su ON su.site_id=request_logs.site_id AND su.source_key=request_logs.source_key AND su.user_id=request_logs.user_id AND request_logs.user_id<>''`
 	if len(conditions) > 0 {
 		query += " WHERE " + strings.Join(conditions, " AND ") // #nosec G202 -- conditions are fixed SQL fragments selected from validated filters; values remain parameters.
 	}
+	queryLimit := filter.Limit
+	if filter.FetchExtra {
+		queryLimit++
+	}
 	query += " ORDER BY request_logs.recorded_at_ms DESC, request_logs.id DESC LIMIT ?"
-	args = append(args, filter.Limit)
+	args = append(args, queryLimit)
 	rows, err := d.db.Query(query, args...)
 	if err != nil {
 		return nil, err
@@ -521,17 +612,19 @@ func (d *DB) ListRequestLogs(filter RequestLogFilter) ([]RequestLog, error) {
 		var entry RequestLog
 		var timelineAtMS int64
 		var diagnosticsJSON string
-		if err := rows.Scan(&entry.ID, &entry.SiteID, &entry.SiteName, &entry.FinalNode, &entry.ResourceCategory, &entry.StatusCode, &entry.ClientIP, &entry.UserAgent, &entry.UpstreamUserAgent, &entry.BackendAddress, &entry.Method, &entry.Path, &entry.CursorAtMS, &timelineAtMS, &entry.InboundColo, &entry.OutboundColo, &diagnosticsJSON); err != nil {
+		if err := rows.Scan(&entry.ID, &entry.SiteID, &entry.SiteName, &entry.SourceName, &entry.FinalNode, &entry.UserName, &entry.ResourceCategory, &entry.StatusCode, &entry.ClientIP, &entry.UserAgent, &entry.UpstreamUserAgent, &entry.BackendAddress, &entry.Method, &entry.Path, &entry.CursorAtMS, &timelineAtMS, &entry.InboundColo, &entry.OutboundColo, &diagnosticsJSON); err != nil {
 			return nil, err
 		}
 		entry.RecordedAtMS = timelineAtMS
+		if entry.SourceName == "" && entry.BackendAddress != "" && settings.LogWriteNode && settings.LogDisplayNode {
+			entry.SourceName = d.resolvePathTargetSourceName(entry.SiteID, "", entry.BackendAddress)
+		}
 		entry.RequestDiagnostics = parseRequestDiagnosticsJSON(diagnosticsJSON)
 		if entry.ResourceCategory == requestLogCategoryPlayback && isRequestLogPlaybackActivityPath(entry.Path) {
 			entry.ResourceCategory = requestLogCategoryPlaybackSync
 		}
 		logs = append(logs, entry)
 	}
-	settings := d.currentSystemSettings()
 	for i := range logs {
 		logs[i].RequestDiagnostics = filterRequestDiagnosticsFields(logs[i].RequestDiagnostics, settings.LogDisplayStatus, settings.LogDisplayTimeline, settings.LogDisplayCategory, settings.LogDisplayBackendAddress)
 		if !settings.LogDisplayStatus {
@@ -557,6 +650,10 @@ func (d *DB) ListRequestLogs(filter RequestLogFilter) ([]RequestLog, error) {
 		}
 		if !settings.LogDisplayNode {
 			logs[i].FinalNode = "hidden"
+			logs[i].SourceName = ""
+		}
+		if !settings.LogDisplayUser {
+			logs[i].UserName = "hidden"
 		}
 		if !settings.LogDisplayColo {
 			logs[i].InboundColo, logs[i].OutboundColo = "hidden", "hidden"
@@ -576,20 +673,33 @@ func (d *DB) writeRequestLogBatch(batch []queuedRequestLog) (int, error) {
 	defer tx.Rollback()
 	statement, err := tx.Prepare(`
 		INSERT INTO request_logs
-			(site_id, site_name, final_node, resource_category, status_code, client_ip, user_agent, upstream_user_agent, backend_address, inbound_colo, outbound_colo, method, path, recorded_at_ms, timeline_at_ms, diagnostics_json)
-		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+			(site_id, site_name, source_name, final_node, user_name, user_id, source_key, resource_category, status_code, client_ip, user_agent, upstream_user_agent, backend_address, inbound_colo, outbound_colo, method, path, recorded_at_ms, timeline_at_ms, diagnostics_json)
+		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
 		WHERE EXISTS (SELECT 1 FROM sites WHERE id=?)`)
 	if err != nil {
 		return 0, err
 	}
 	defer statement.Close()
 	skipped := 0
+	settings := d.currentSystemSettings()
 	for _, queued := range batch {
 		event := queued.event
+		if settings.LogWriteUser && event.UserName == "" && event.UserID != "" {
+			if resolved := d.lookupPersistedUserNameTx(tx, event.SiteID, event.SourceKey, event.UserID); resolved != "" {
+				event.UserName = resolved
+			}
+		}
+		if settings.LogWriteNode && event.SourceName == "" && (event.SourceKey != "" || event.BackendAddress != "") {
+			event.SourceName = d.resolvePathTargetSourceName(event.SiteID, event.SourceKey, event.BackendAddress)
+		}
 		result, err := statement.Exec(
 			event.SiteID,
 			event.SiteName,
+			event.SourceName,
 			event.FinalNode,
+			event.UserName,
+			event.UserID,
+			event.SourceKey,
 			event.ResourceCategory,
 			event.StatusCode,
 			event.ClientIP,
@@ -616,8 +726,18 @@ func (d *DB) writeRequestLogBatch(batch []queuedRequestLog) (int, error) {
 			skipped++
 		}
 	}
-	if err := pruneRequestLogsTx(tx, time.Now(), time.Duration(d.currentSystemSettings().LogRetentionDays)*24*time.Hour); err != nil {
-		return 0, err
+	// Throttle retention pruning so high-rate request bursts do not run four
+	// full DELETE scans on every single small SQLite batch transaction.
+	now := time.Now()
+	written := int64(len(batch) - skipped)
+	since := d.requestLogRowsSincePrune.Add(written)
+	lastPrune := d.lastRequestLogPruneMS.Load()
+	if since >= 500 || now.UnixMilli()-lastPrune >= int64((30*time.Second)/time.Millisecond) {
+		if err := pruneRequestLogsTx(tx, now, time.Duration(d.currentSystemSettings().LogRetentionDays)*24*time.Hour); err != nil {
+			return 0, err
+		}
+		d.requestLogRowsSincePrune.Store(0)
+		d.lastRequestLogPruneMS.Store(now.UnixMilli())
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
@@ -925,11 +1045,15 @@ func (w *requestLogResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error)
 	if !ok {
 		return nil, nil, fmt.Errorf("hijack not supported")
 	}
-	conn, buffer, err := hijacker.Hijack()
-	if err == nil && w.statusCode == 0 {
-		w.statusCode = http.StatusSwitchingProtocols
+	return hijacker.Hijack()
+}
+
+func (w *requestLogResponseWriter) setHijackedResponseStatus(statusCode int) {
+	if statusCode < 100 || statusCode > 599 {
+		return
 	}
-	return conn, buffer, err
+	w.statusCode = statusCode
+	w.diagnostics.SetResponseType(w.Header().Get("Content-Type"))
 }
 
 func (w *requestLogResponseWriter) Unwrap() http.ResponseWriter {
@@ -979,6 +1103,7 @@ func (a *App) handleRequestLogs(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			filter.AfterID = value
+			filter.AfterMaxID = value
 		}
 		if raw := strings.TrimSpace(query.Get("after_cursor")); raw != "" {
 			valueMS, valueID, err := decodeRequestLogCursor(raw)
@@ -999,13 +1124,16 @@ func (a *App) handleRequestLogs(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			filter.BeforeMS, filter.BeforeID = valueMS, valueID
-			if pageLimit < 500 {
-				filter.Limit = pageLimit + 1
-			}
 		}
+		filter.FetchExtra = true
 		logs, err := a.db.ListRequestLogs(filter)
 		if err != nil {
-			a.jsonErr(w, http.StatusBadRequest, err.Error())
+			var validationErr requestLogValidationError
+			if errors.As(err, &validationErr) {
+				a.jsonErr(w, http.StatusBadRequest, validationErr.Error())
+				return
+			}
+			a.jsonErr(w, http.StatusInternalServerError, "list request logs failed")
 			return
 		}
 		hasMore := len(logs) > pageLimit

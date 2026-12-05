@@ -203,6 +203,41 @@ func TestDeleteControlNodeRemovesOnlyManagedEdgeTLS(t *testing.T) {
 	}
 }
 
+func TestDeleteControlNodeRemovesExplicitChildRows(t *testing.T) {
+	app := newTestApp(t)
+	now := time.Now().UTC()
+	node, _, err := app.db.CreateControlNode(NodeCreateInput{Name: "child-row-cleanup", Address: "203.0.113.12", Port: 443}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	site, err := app.db.CreateSiteRecord(Site{Name: "child-row-cleanup-site", PublicHost: "child-row-cleanup.example.test", IngressMode: ingressModeHost, TargetURL: "http://127.0.0.1:8096"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.db.db.Exec(`INSERT INTO site_node_host_aliases(site_id,node_id,public_host,expires_at_ms,created_at_ms) VALUES(?,?,?,?,?)`, site.ID, node.ID, "old.example.test", now.Add(time.Hour).UnixMilli(), now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.db.db.Exec(`INSERT INTO node_request_events(node_id,agent_boot_id,event_id,received_at_ms) VALUES(?,?,?,?)`, node.ID, "boot", 1, now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.db.db.Exec(`INSERT INTO client_access_agent_state(node_id,applied_revision,applied_hash,attempted_revision,apply_error,reported_at_ms,report_session_id) VALUES(?,1,'hash',1,'',?, 'session')`, node.ID, now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.db.DeleteControlNode(node.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, table := range []string{"site_node_host_aliases", "node_request_events", "client_access_agent_state"} {
+		var count int
+		query := "SELECT COUNT(*) FROM " + table + " WHERE node_id=?"
+		if err := app.db.db.QueryRow(query, node.ID).Scan(&count); err != nil {
+			t.Fatalf("count %s rows: %v", table, err)
+		}
+		if count != 0 {
+			t.Errorf("%s retained %d rows for deleted node", table, count)
+		}
+	}
+}
+
 func TestUpdateControlNodePortInvalidatesRuntimeConfig(t *testing.T) {
 	app := newTestApp(t)
 	now := time.Date(2026, 8, 30, 12, 30, 0, 0, time.UTC)

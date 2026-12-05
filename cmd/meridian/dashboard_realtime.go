@@ -79,7 +79,8 @@ func (pm *ProxyManager) captureDashboardRealtimeSample() {
 	}
 
 	pm.dashboardRealtimeMu.Lock()
-	if sampledAtMS <= pm.dashboardRealtimeLastMS {
+	billingModeChanged := pm.dashboardRealtimeBillingMode != "" && pm.dashboardRealtimeBillingMode != snapshot.BillingMode
+	if sampledAtMS <= pm.dashboardRealtimeLastMS && !billingModeChanged {
 		pm.dashboardRealtimeMu.Unlock()
 		return
 	}
@@ -89,7 +90,7 @@ func (pm *ProxyManager) captureDashboardRealtimeSample() {
 	if pm.dashboardRealtimeEpoch == "" {
 		pm.dashboardRealtimeEpoch = fmt.Sprintf("%x-%x", startTime.UnixNano(), dashboardRealtimeEpochSequence.Add(1))
 	}
-	if pm.dashboardRealtimeBillingMode != "" && pm.dashboardRealtimeBillingMode != snapshot.BillingMode {
+	if billingModeChanged {
 		// Billing policy changes make old traffic_bytes incomparable with new
 		// samples. Start a fresh visible window while keeping historical logs.
 		pm.dashboardRealtimePoints = nil
@@ -164,10 +165,12 @@ func dashboardRealtimePointFromSnapshot(snapshot *TrafficSnapshot, previous map[
 		point.SiteContributions = nil
 		return point, next
 	}
+	var totalSites, availableSites, totalAgentSites, unavailableSites int
 	for _, site := range snapshot.LiveSites {
 		if site.ID <= 0 {
 			continue
 		}
+		totalSites++
 		current := dashboardRealtimeCounter{
 			BytesIn:               maxNonNegativeInt64(site.CumulativeBytesIn),
 			BytesOut:              maxNonNegativeInt64(site.CumulativeBytesOut),
@@ -203,6 +206,7 @@ func dashboardRealtimePointFromSnapshot(snapshot *TrafficSnapshot, previous map[
 			prior.AgentCounterDomain > 0 && current.AgentCounterDomain != prior.AgentCounterDomain &&
 			!dashboardAgentCounterIdentityMatches(prior, current)
 		if current.AgentRuntime {
+			totalAgentSites++
 			if !exists || sourceChanged || counterDomainChanged || current.AgentSampledAtMS > prior.AgentSampledAtMS {
 				current.LastAgentAdvanceMS = sampledAtMS
 			} else {
@@ -273,13 +277,20 @@ func dashboardRealtimePointFromSnapshot(snapshot *TrafficSnapshot, previous map[
 		point.DownloadBPS += sitePoint.DownloadBPS
 		point.UploadBPS += sitePoint.UploadBPS
 		if sitePoint.SpeedUnavailable {
-			point.SpeedUnavailable = true
+			unavailableSites++
+		} else {
+			availableSites++
 		}
 		current.LastDownloadBPS = sitePoint.DownloadBPS
 		current.LastUploadBPS = sitePoint.UploadBPS
 		current.LastRateValid = !sitePoint.SpeedUnavailable
 		next[site.ID] = current
 	}
+	point.TotalAgentSites = totalAgentSites
+	point.UnavailableSites = unavailableSites
+	// One stale Agent must not wipe healthy sites' aggregate speed. Only mark
+	// the aggregate point unavailable when no site has a valid rate.
+	point.SpeedUnavailable = totalSites > 0 && availableSites == 0 && unavailableSites > 0
 	point.Traffic = trafficBillableBytes(snapshot.BillingMode, point.BytesIn, point.BytesOut)
 	if len(point.SiteContributions) == 0 {
 		point.SiteContributions = nil

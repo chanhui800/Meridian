@@ -184,9 +184,16 @@ function watchHistoryEpisodeLabel(item) {
 }
 
 function watchHistoryIdentityLabel(item) {
-  const user = String((item && (item.user_name || item.user_id)) || '').trim();
+  const user = String((item && item.user_name) || '').trim();
   const client = String((item && item.client_name) || '').trim();
   return [user, client].filter(Boolean).join(' · ');
+}
+
+function watchHistorySourceNameLabel(item) {
+  const sourceKey = item && item.source_key;
+  if (typeof sourceKey !== 'string' || !/^[a-f0-9]{64}$/i.test(sourceKey)) return '';
+  const name = typeof item.source_name === 'string' ? item.source_name.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim() : '';
+  return name.slice(0, 160);
 }
 
 function watchHistorySourceAddressLabel(item) {
@@ -239,7 +246,10 @@ function watchHistoryCardHTML(item, index, context = {}) {
   const year = Number(item && (item.production_year || item.year));
   const secondary = episodeLabel || (Number.isInteger(year) && year > 1800 ? String(year) : '');
   const siteName = String((item && item.site_name) || '').trim() || '未知站点';
+  const sourceName = watchHistorySourceNameLabel(item);
   const sourceAddress = watchHistorySourceAddressLabel(item);
+  const sourceDisplayLabel = sourceName ? '目标站点' : '服务器地址';
+  const sourceDisplayValue = sourceName || sourceAddress;
   const watchedAt = Number(item && (item.last_watched_at_ms || item.last_seen_at_ms || item.started_at_ms));
   const timeText = watchHistoryFormatTime(watchedAt);
   const isoTime = Number.isFinite(watchedAt) && watchedAt > 0 && watchedAt <= 8640000000000000 ? new Date(watchedAt).toISOString() : '';
@@ -272,7 +282,7 @@ function watchHistoryCardHTML(item, index, context = {}) {
       </div>
       ${secondary ? `<p class="watch-history-secondary">${esc(secondary)}</p>` : ''}
       <p class="watch-history-site"><span>${esc(siteName)}</span></p>
-      ${sourceAddress ? `<p class="watch-history-source-address"><span class="watch-history-source-address-label">服务器地址</span><span class="watch-history-source-address-value">${esc(sourceAddress)}</span></p>` : ''}
+      ${sourceDisplayValue ? `<p class="watch-history-source-address"><span class="watch-history-source-address-label">${sourceDisplayLabel}</span><span class="watch-history-source-address-value">${esc(sourceDisplayValue)}</span></p>` : ''}
       ${identity ? `<p class="watch-history-identity">${esc(identity)}</p>` : ''}
       ${clientStop.state !== 'unknown' ? `<p class="watch-history-stop-note${clientStop.state === 'confirmed' ? ' is-confirmed' : ''}" data-client-stop-outcome="${esc(clientStop.state)}">${esc(clientStop.label)}</p>` : ''}
       ${progress > 0 ? `<div class="history-progress-line"><div class="watch-history-progress" role="progressbar" aria-label="观看进度 ${progressRounded}%" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${progressRounded}"><span style="width:${progress}%"></span></div><span>${progressRounded}%</span>${elapsedLabel ? `<span class="watch-history-progress-time">${esc(elapsedLabel)}</span>` : ''}</div>` : ''}
@@ -353,6 +363,17 @@ function watchHistoryUpdateInfo(item, mediaType) {
   return parts.join(' · ');
 }
 
+function watchHistoryEmptyTMDBMessage(item, kind) {
+  if (watchHistoryState.tmdbInvalid) return `暂无${kind}，TMDB Token 无效，请检查全局设置。`;
+  if (watchHistoryState.tmdbConfigured === false) return `暂无${kind}，尚未启用 TMDB 资料补全。`;
+  const status = String((item && (item.match_status || item.metadata_status)) || '').trim().toLowerCase();
+  if (!status || status === 'pending') return `暂无${kind}，等待 TMDB 资料补全。`;
+  if (status === 'no_confident_match' || status === 'insufficient_metadata' || status === 'unsupported_media_type' || status === 'client_error') {
+    return `暂无${kind}，暂未匹配到 TMDB 资料。`;
+  }
+  return `TMDB 暂无${kind}。`;
+}
+
 function watchHistoryDetailsHTML(item) {
   const title = String((item && (item.title || item.name)) || '').trim() || '未知媒体';
   const mediaType = String((item && (item.media_type || item.item_type)) || '').toLowerCase();
@@ -360,7 +381,10 @@ function watchHistoryDetailsHTML(item) {
   const year = Number(item && (item.production_year || item.year));
   const secondary = episode || (Number.isInteger(year) && year > 1800 ? String(year) : '');
   const siteName = String((item && item.site_name) || '').trim() || '未知站点';
+  const sourceName = watchHistorySourceNameLabel(item);
   const sourceAddress = watchHistorySourceAddressLabel(item);
+  const sourceDisplayLabel = sourceName ? '目标站点' : '服务器地址';
+  const sourceDisplayValue = sourceName || sourceAddress;
   const overview = String((item && item.overview) || '').trim();
   const progress = Math.round(watchHistoryProgress(item));
   const timeProgress = watchHistoryTimeProgress(item);
@@ -374,27 +398,27 @@ function watchHistoryDetailsHTML(item) {
   const ratingText = Number.isFinite(rating) && rating > 0 ? `${Math.min(10, Math.max(0, rating)).toFixed(1)} / 10` : '';
   const episodeInfo = watchHistoryEpisodeInfo(item, mediaType);
   const updateInfo = watchHistoryUpdateInfo(item, mediaType);
-  const viewerName = String((item && (item.user_name || item.user_id)) || '').trim();
+  const viewerName = String((item && item.user_name) || '').trim();
   const clientName = String((item && item.client_name) || '').trim();
   const stillURLs = watchHistoryStillURLs(item);
   const cast = watchHistoryCast(item);
   const castHTML = cast.length
     ? `<ul class="watch-history-detail-cast">${cast.map((member, index) => `<li><div class="watch-history-cast-avatar"><span class="watch-history-cast-avatar-fallback" aria-hidden="true">${esc(watchHistoryCastInitial(member.name))}</span>${member.profilePath ? `<img src="${esc(watchHistoryCastURL(item, index))}" alt="" loading="lazy" decoding="async">` : ''}</div><div class="watch-history-cast-copy"><strong>${esc(member.name)}</strong>${member.character ? `<span>${esc(member.character)}</span>` : ''}</div></li>`).join('')}</ul>`
-    : '<p class="watch-history-detail-muted">暂无演员资料，等待 TMDB 资料补全。</p>';
+    : `<p class="watch-history-detail-muted">${esc(watchHistoryEmptyTMDBMessage(item, '演员资料'))}</p>`;
   const stillsHTML = stillURLs.length
     ? `<div class="watch-history-detail-stills">${stillURLs.map((url, index) => `<button type="button" class="watch-history-detail-still" data-watch-history-image="${esc(url)}" data-watch-history-image-alt="剧照 ${index + 1}" aria-label="放大查看剧照 ${index + 1}"><img src="${esc(url)}" alt="剧照 ${index + 1}" loading="lazy" decoding="async"></button>`).join('')}</div>`
     : posterURL
       ? `<div class="watch-history-detail-stills watch-history-detail-stills-fallback"><button type="button" class="watch-history-detail-still" data-watch-history-image="${esc(posterURL)}" data-watch-history-image-alt="海报" aria-label="放大查看海报"><img src="${esc(posterURL)}" alt="海报" loading="lazy" decoding="async"></button></div>`
-      : '<p class="watch-history-detail-muted">暂无剧照或海报，等待 TMDB 资料补全。</p>';
+      : `<p class="watch-history-detail-muted">${esc(watchHistoryEmptyTMDBMessage(item, '剧照或海报'))}</p>`;
   return `<div class="watch-history-detail-shell history-detail-shell${backgroundURLs.length ? ' has-art' : ''}" data-watch-history-detail-item-id="${esc(String(item && item.id || ''))}" data-watch-history-detail-media-id="${esc(String(item && item.media_item_id || ''))}">
     ${backgroundURLs.length ? `<div class="watch-history-detail-background history-detail-art${posterURL ? ' is-poster' : ''}" data-watch-history-image="${esc(backgroundURLs[0])}" data-watch-history-image-alt="${artworkAlt}" role="button" tabindex="0" aria-label="放大查看${artworkAlt}"><img src="${esc(backgroundURLs[0])}" data-watch-history-background-fallbacks="${esc(JSON.stringify(backgroundURLs.slice(1)))}" alt=""><span>查看大图</span></div>` : ''}
     <div class="watch-history-detail-layout">
       <div class="watch-history-detail-main">
       <div class="watch-history-detail-heading"><span class="watch-history-type">${esc(watchHistoryTypeLabel(mediaType))}</span><h2 id="watch-history-detail-title">${esc(title)}</h2></div>
       ${secondary ? `<p class="watch-history-detail-secondary">${esc(secondary)}</p>` : ''}
-      <dl class="watch-history-detail-meta"><div><dt>站点</dt><dd>${esc(siteName)}</dd></div><div><dt>观看时间</dt><dd>${esc(watchHistoryFormatTime(item && (item.last_seen_at_ms || item.started_at_ms)))}</dd></div>${sourceAddress ? `<div class="watch-history-detail-source-address"><dt>服务器地址</dt><dd>${esc(sourceAddress)}</dd></div>` : ''}${viewerName ? `<div><dt>观看用户</dt><dd>${esc(viewerName)}</dd></div>` : ''}${clientName ? `<div><dt>播放客户端</dt><dd>${esc(clientName)}</dd></div>` : ''}${watchHistoryClientStopDetailsHTML(item)}${releaseDate ? `<div><dt>上映时间</dt><dd>${esc(releaseDate)}</dd></div>` : ''}${genres.length ? `<div><dt>影片类型</dt><dd>${esc(genres.join(' · '))}</dd></div>` : ''}${ratingText ? `<div><dt>评分</dt><dd class="watch-history-detail-rating">★ ${esc(ratingText)}</dd></div>` : ''}${episodeInfo ? `<div><dt>集数信息</dt><dd>${esc(episodeInfo)}</dd></div>` : ''}<div><dt>观看进度</dt><dd>${timeProgress ? `${esc(timeProgress)} · ` : ''}${progress}%</dd></div>${playMethod ? `<div><dt>播放方式</dt><dd>${esc(playMethod)}</dd></div>` : ''}</dl>
+      <dl class="watch-history-detail-meta"><div><dt>站点</dt><dd>${esc(siteName)}</dd></div><div><dt>观看时间</dt><dd>${esc(watchHistoryFormatTime(item && (item.last_seen_at_ms || item.started_at_ms)))}</dd></div>${sourceDisplayValue ? `<div class="watch-history-detail-source-address"><dt>${sourceDisplayLabel}</dt><dd>${esc(sourceDisplayValue)}</dd></div>` : ''}${viewerName ? `<div><dt>观看用户</dt><dd>${esc(viewerName)}</dd></div>` : ''}${clientName ? `<div><dt>播放客户端</dt><dd>${esc(clientName)}</dd></div>` : ''}${watchHistoryClientStopDetailsHTML(item)}${releaseDate ? `<div><dt>上映时间</dt><dd>${esc(releaseDate)}</dd></div>` : ''}${genres.length ? `<div><dt>影片类型</dt><dd>${esc(genres.join(' · '))}</dd></div>` : ''}${ratingText ? `<div><dt>评分</dt><dd class="watch-history-detail-rating">★ ${esc(ratingText)}</dd></div>` : ''}${episodeInfo ? `<div><dt>集数信息</dt><dd>${esc(episodeInfo)}</dd></div>` : ''}<div><dt>观看进度</dt><dd>${timeProgress ? `${esc(timeProgress)} · ` : ''}${progress}%</dd></div>${playMethod ? `<div><dt>播放方式</dt><dd>${esc(playMethod)}</dd></div>` : ''}</dl>
       ${updateInfo ? `<section class="watch-history-detail-section watch-history-detail-update"><h3>更新信息</h3><p>${esc(updateInfo)}</p></section>` : ''}
-      <section class="watch-history-detail-section"><h3>简介</h3><p>${overview ? esc(overview) : '暂无简介，等待 TMDB 资料补全。'}</p></section>
+      <section class="watch-history-detail-section"><h3>简介</h3><p>${overview ? esc(overview) : esc(watchHistoryEmptyTMDBMessage(item, '简介'))}</p></section>
       <section class="watch-history-detail-section"><h3>演员表</h3>${castHTML}</section>
       <section class="watch-history-detail-section"><h3>剧照</h3>${stillsHTML}</section>
       </div>
@@ -927,7 +951,7 @@ function watchHistoryRenderNotice() {
 function watchHistoryItemsRenderSignature(items, context = '') {
   const source = Array.isArray(items) ? items : [];
   return JSON.stringify([context, source.map(item => [
-    item && item.id, item && item.site_id, item && item.source_key, item && item.source_address,
+    item && item.id, item && item.site_id, item && item.source_key, item && item.source_address, item && item.source_name,
     item && item.media_item_id, item && item.upstream_item_id,
     item && item.media_type, item && item.title, item && item.series_name,
     item && item.last_seen_at_ms, item && item.position_ticks, item && item.runtime_ticks,

@@ -175,6 +175,12 @@ func (a *App) handleSSE(w http.ResponseWriter, r *http.Request) {
 	defer ticker.Stop()
 
 	ctx := r.Context()
+	enforceSession := false
+	if a.db != nil {
+		if _, _, err := a.authenticatedSessionIdentity(r); err == nil {
+			enforceSession = true
+		}
+	}
 
 	// Send initial data immediately
 	if err := a.sendSSEEvent(w, flusher); err != nil {
@@ -187,6 +193,11 @@ func (a *App) handleSSE(w http.ResponseWriter, r *http.Request) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if enforceSession {
+				if _, _, err := a.authenticatedSessionIdentity(r); err != nil {
+					return
+				}
+			}
 			if err := a.sendSSEEvent(w, flusher); err != nil {
 				log.Printf("send SSE event: %v", err)
 				return
@@ -208,10 +219,11 @@ func (a *App) sendSSEEvent(w http.ResponseWriter, flusher http.Flusher) error {
 			return err
 		}
 	}
-	snap.PanelDomain = a.panelHost
-	snap.PanelAccessURL = a.panelAccessURL()
+	cloned := *snap
+	cloned.PanelDomain = a.panelHost
+	cloned.PanelAccessURL = a.panelAccessURL()
 
-	data, err := json.Marshal(snap)
+	data, err := json.Marshal(&cloned)
 	if err != nil {
 		return err
 	}

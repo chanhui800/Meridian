@@ -288,24 +288,25 @@ func renewPanelCertificateIfDue(ctx context.Context, db *DB, manager *panelCerti
 	if provider != "cloudflare" {
 		return false, errors.New("自动续签暂仅支持 Cloudflare DNS")
 	}
-	issued, err := manager.issueCloudflare(ctx, settings.ACMEEmail, token, settings.PanelDomain, settings.RouteDomain, false)
-	if err != nil {
-		return false, err
-	}
-	backup, err := manager.backupInstalledFiles()
-	if err != nil {
-		return false, err
-	}
-	if err := manager.install(issued, true); err != nil {
-		_ = manager.restoreInstalledFiles(backup)
-		return false, err
-	}
 	recovered := !settings.TLSEnabled && settings.TLSDisabledReason == panelTLSDisabledReasonExpiredFallback
-	if recovered {
-		if err := db.SetPanelTLSEnabled(true); err != nil {
-			_ = manager.restoreInstalledFiles(backup)
-			return false, fmt.Errorf("re-enable panel TLS after renewal: %w", err)
+	if _, err := manager.issueCloudflareWithCommit(ctx, settings.ACMEEmail, token, settings.PanelDomain, settings.RouteDomain, false, func(issued *issuedPanelCertificate) error {
+		backup, err := manager.backupInstalledFiles()
+		if err != nil {
+			return err
 		}
+		if err := manager.install(issued, true); err != nil {
+			_ = manager.restoreInstalledFiles(backup)
+			return err
+		}
+		if recovered {
+			if err := db.SetPanelTLSEnabled(true); err != nil {
+				_ = manager.restoreInstalledFiles(backup)
+				return fmt.Errorf("re-enable panel TLS after renewal: %w", err)
+			}
+		}
+		return nil
+	}); err != nil {
+		return false, err
 	}
 	log.Printf("[panel-certificate] panel certificate renewed for %s", settings.PanelDomain)
 	return recovered, nil

@@ -41,6 +41,7 @@ const globalSettingsFormFields = {
     ['log_write_api', 'setting-write-api', 'checked'],
     ['log_write_auth', 'setting-write-auth', 'checked'],
     ['log_write_node', 'setting-write-node', 'checked'],
+    ['log_write_user', 'setting-write-user', 'checked'],
     ['log_write_category', 'setting-write-category', 'checked'],
     ['log_write_status', 'setting-write-status', 'checked'],
     ['log_write_client_ip', 'setting-write-ip', 'checked'],
@@ -53,6 +54,7 @@ const globalSettingsFormFields = {
     ['log_display_upstream_ua', 'setting-display-upstream-ua', 'checked'],
     ['log_display_backend_address', 'setting-display-backend-address', 'checked'],
     ['log_display_node', 'setting-display-node', 'checked'],
+    ['log_display_user', 'setting-display-user', 'checked'],
     ['log_display_category', 'setting-display-category', 'checked'],
     ['log_display_status', 'setting-display-status', 'checked'],
     ['log_display_timeline', 'setting-display-timeline', 'checked'],
@@ -542,6 +544,7 @@ function renderLogSettingsForm(s) {
   ];
   const fields = [
     ['node', '节点', s.log_write_node, s.log_display_node],
+    ['user', '用户', s.log_write_user, s.log_display_user],
     ['category', '资源类别', s.log_write_category, s.log_display_category],
     ['status', 'HTTP 状态', s.log_write_status, s.log_display_status],
     ['ip', '客户端 IP', s.log_write_client_ip, s.log_display_client_ip],
@@ -645,6 +648,7 @@ async function renderTLSSettings() {
   bindGlobalSettingsNav(page);
   try {
     let status = await API.panelCertificate();
+    if (!status) return;
     if (generation !== tlsSettingsRenderGeneration || Router.current !== 'settings-tls' || !page.isConnected) return;
     page.innerHTML = settingsPageFrame('tls', 'TLS 与域名', '管理面板地址、HTTPS 证书与自动续签。', `
       <section class="console-panel settings-panel tls-overview"><header><h2>证书状态</h2><span class="console-status ${status.configured ? 'is-online' : ''}">${status.configured ? '已配置' : '未配置'}</span></header><div class="global-settings-status" id="p-panel-certificate-status">${renderPanelCertificateStatus(status)}</div></section>

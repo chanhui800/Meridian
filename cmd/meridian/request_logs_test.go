@@ -396,3 +396,164 @@ func TestNewSiteLogsImmediatelyAndDefaultsToPassthrough(t *testing.T) {
 	}
 	t.Fatalf("new site request was not logged immediately: %#v", logs)
 }
+
+func TestRequestLogIncrementalPollingCatchesLateArrivingAgentRows(t *testing.T) {
+	app := newTestApp(t)
+	site, err := app.db.CreateSite("late-agent-site", freePort(t), "http://127.0.0.1:8096", "", "direct", "[]", "infuse", 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	insertRow := func(node, path string, recordedAtMS int64) int64 {
+		res, err := app.db.db.Exec(
+			`INSERT INTO request_logs(site_id,site_name,final_node,resource_category,status_code,client_ip,user_agent,method,path,recorded_at_ms,timeline_at_ms)
+			 VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+			site.ID, site.Name, node, requestLogCategoryAPI, http.StatusOK, "203.0.113.50", "Test/1", http.MethodGet, path, recordedAtMS, recordedAtMS,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, err := res.LastInsertId()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+
+	baseMS := time.Now().UnixMilli()
+	olderControllerID := insertRow("主控", "/controller/older", baseMS-2000)
+	newerControllerID := insertRow("主控", "/controller/newer", baseMS)
+	if newerControllerID <= olderControllerID {
+		t.Fatalf("expected autoincrement IDs: older=%d newer=%d", olderControllerID, newerControllerID)
+	}
+
+	// Simulate an Agent batch that arrives after the first poll, so it receives
+	// a larger SQLite id but carries an earlier completion timestamp.
+	lateAgentID := insertRow("edge-agent", "/agent/late", baseMS-1000)
+	if lateAgentID <= newerControllerID {
+		t.Fatalf("expected late agent row id > newer controller id: late=%d newer=%d", lateAgentID, newerControllerID)
+	}
+
+	afterCursor := encodeRequestLogCursor(baseMS, newerControllerID)
+	url := "/api/request-logs?limit=500&after_cursor=" + afterCursor + "&after_id=" + strconv.FormatInt(newerControllerID, 10)
+	rec := httptest.NewRecorder()
+	app.handleRequestLogs(rec, httptest.NewRequest(http.MethodGet, url, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET incremental status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var payload RequestLogsResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if len(payload.Logs) != 1 || payload.Logs[0].ID != lateAgentID {
+		t.Fatalf("incremental poll missed late agent row: got %#v want id=%d", payload.Logs, lateAgentID)
+	}
+
+	// A follow-up poll with the same newest cursor and updated max id must not
+	// re-deliver the already seen late agent row.
+	urlNext := "/api/request-logs?limit=500&after_cursor=" + afterCursor + "&after_id=" + strconv.FormatInt(lateAgentID, 10)
+	recNext := httptest.NewRecorder()
+	app.handleRequestLogs(recNext, httptest.NewRequest(http.MethodGet, urlNext, nil))
+	if recNext.Code != http.StatusOK {
+		t.Fatalf("GET follow-up status=%d body=%s", recNext.Code, recNext.Body.String())
+	}
+	var payloadNext RequestLogsResponse
+	if err := json.Unmarshal(recNext.Body.Bytes(), &payloadNext); err != nil {
+		t.Fatal(err)
+	}
+	if len(payloadNext.Logs) != 0 {
+		t.Fatalf("follow-up incremental poll should be empty, got %#v", payloadNext.Logs)
+	}
+
+	// A subsequent newer Controller row plus another late Agent row must both be
+	// returned sorted strictly by recorded_at_ms DESC, id DESC.
+	newestControllerID := insertRow("主控", "/controller/newest", baseMS+1000)
+	secondLateAgentID := insertRow("edge-agent", "/agent/late-2", baseMS-500)
+	recMixed := httptest.NewRecorder()
+	app.handleRequestLogs(recMixed, httptest.NewRequest(http.MethodGet, urlNext, nil))
+	if recMixed.Code != http.StatusOK {
+		t.Fatalf("GET mixed incremental status=%d body=%s", recMixed.Code, recMixed.Body.String())
+	}
+	var payloadMixed RequestLogsResponse
+	if err := json.Unmarshal(recMixed.Body.Bytes(), &payloadMixed); err != nil {
+		t.Fatal(err)
+	}
+	if len(payloadMixed.Logs) != 2 || payloadMixed.Logs[0].ID != newestControllerID || payloadMixed.Logs[1].ID != secondLateAgentID {
+		t.Fatalf("mixed incremental logs=%#v want [%d, %d]", payloadMixed.Logs, newestControllerID, secondLateAgentID)
+	}
+}
+
+func TestRequestLogOrdersByRequestStartTime(t *testing.T) {
+	slowStarted := make(chan struct{})
+	releaseSlow := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/Videos/slow/stream" {
+			close(slowStarted)
+			<-releaseSlow
+			w.WriteHeader(http.StatusPartialContent)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	app := newTestApp(t)
+	port := freePort(t)
+	releasePort(port)
+	site, err := app.db.CreateSite("start-order-site", port, upstream.URL, "", "direct", "[]", passthroughUAMode, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.pm.StartSite(*site); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.pm.StopSite(site.ID) })
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	slowDone := make(chan error, 1)
+	go func() {
+		resp, err := client.Get("http://127.0.0.1:" + strconv.Itoa(port) + "/Videos/slow/stream")
+		if err != nil {
+			slowDone <- err
+			return
+		}
+		_ = resp.Body.Close()
+		slowDone <- nil
+	}()
+	<-slowStarted
+	time.Sleep(30 * time.Millisecond)
+
+	fastResp, err := client.Get("http://127.0.0.1:" + strconv.Itoa(port) + "/Items/fast/PlaybackInfo")
+	if err != nil {
+		t.Fatalf("fast request failed: %v", err)
+	}
+	_ = fastResp.Body.Close()
+
+	time.Sleep(30 * time.Millisecond)
+	close(releaseSlow)
+	if err := <-slowDone; err != nil {
+		t.Fatalf("slow request failed: %v", err)
+	}
+
+	logs, err := app.db.ListRequestLogs(RequestLogFilter{Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(logs) != 2 {
+		t.Fatalf("logs=%d want 2: %#v", len(logs), logs)
+	}
+	// The fast request started AFTER the slow stream started, so DESC ordering
+	// must put /Items/fast/PlaybackInfo first even though /Videos/slow/stream
+	// finished later and received a larger SQLite id.
+	if logs[0].Path != "/Items/fast/PlaybackInfo" || logs[1].Path != "/Videos/slow/stream" {
+		t.Fatalf("order=%q (%d, id=%d) then %q (%d, id=%d), want fast before slow",
+			logs[0].Path, logs[0].RecordedAtMS, logs[0].ID,
+			logs[1].Path, logs[1].RecordedAtMS, logs[1].ID)
+	}
+	if logs[0].RecordedAtMS <= logs[1].RecordedAtMS {
+		t.Fatalf("expected fast start timestamp > slow start timestamp: fast=%d slow=%d", logs[0].RecordedAtMS, logs[1].RecordedAtMS)
+	}
+	if logs[1].ID <= logs[0].ID {
+		t.Fatalf("expected slow stream finishing later to get larger SQLite id: slow=%d fast=%d", logs[1].ID, logs[0].ID)
+	}
+}

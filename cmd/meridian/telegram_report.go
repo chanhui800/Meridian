@@ -425,10 +425,10 @@ func (d *DB) buildTelegramReportStats(now time.Time) (telegramReportStats, error
 		// deployments while the dashboard showed the real usage.
 		var bytesIn, bytesOut sql.NullInt64
 		err := d.db.QueryRow(`SELECT SUM(bytes_in), SUM(bytes_out) FROM (
-				SELECT bytes_in, bytes_out FROM traffic_logs WHERE recorded_at>=? AND recorded_at<?
+				SELECT bytes_in, bytes_out FROM traffic_logs WHERE (recorded_at_ms>=? AND recorded_at_ms<?) OR (recorded_at_ms=0 AND recorded_at>=? AND recorded_at<?)
 				UNION ALL
 				SELECT bytes_in, bytes_out FROM node_site_traffic_logs WHERE recorded_at_ms>=? AND recorded_at_ms<?
-			)`, trafficMinuteBucket(start), trafficMinuteBucket(tomorrow), start.UnixMilli(), tomorrow.UnixMilli()).Scan(&bytesIn, &bytesOut)
+			)`, start.UnixMilli(), tomorrow.UnixMilli(), trafficMinuteBucket(start), trafficMinuteBucket(tomorrow), start.UnixMilli(), tomorrow.UnixMilli()).Scan(&bytesIn, &bytesOut)
 		if err != nil || !bytesIn.Valid || !bytesOut.Valid {
 			return 0, err
 		}
@@ -441,13 +441,17 @@ func (d *DB) buildTelegramReportStats(now time.Time) (telegramReportStats, error
 	if stats.SevenDayTraffic, err = trafficSum(todayStart.AddDate(0, 0, -6)); err != nil {
 		return stats, err
 	}
+	// Minute logs are pruned, so lifetime totals must come from the durable site
+	// counters instead of scanning an increasingly large, retention-limited log.
+	if stats.LifetimeTraffic, err = d.SumTrafficSince(time.Time{}, billingMode); err != nil {
+		return stats, err
+	}
 	// The cycle figures follow the panel's own billing cycle: the configured
 	// reset day (e.g. the 15th) in the scheduling timezone, charged with the
 	// global billing mode. A rolling 30-day window would disagree with the panel.
 	// A reset day of zero disables the cycle entirely, which the panel documents
-	// as "use the lifetime total"; trafficSum(cycleStart) then degenerates to the
-	// all-time sum, so the renderer labels it as a cumulative figure rather than
-	// presenting an all-time number as a monthly one.
+	// as "use the lifetime total"; use the all-time sum so the renderer displays
+	// the true cumulative figure rather than zero.
 	stats.TrafficResetDay = settings.TrafficResetDay
 	cycleStart := trafficCycleStart(localNow, settings.TrafficResetDay, location)
 	if !cycleStart.IsZero() {
@@ -455,16 +459,9 @@ func (d *DB) buildTelegramReportStats(now time.Time) (telegramReportStats, error
 			return stats, err
 		}
 		stats.CycleStart = cycleStart
+	} else {
+		stats.CycleTraffic = stats.LifetimeTraffic
 	}
-	var lifetimeIn, lifetimeOut int64
-	if err := d.db.QueryRow(`SELECT COALESCE(SUM(bytes_in),0), COALESCE(SUM(bytes_out),0) FROM (
-			SELECT bytes_in, bytes_out FROM traffic_logs
-			UNION ALL
-			SELECT bytes_in, bytes_out FROM node_site_traffic_logs
-		)`).Scan(&lifetimeIn, &lifetimeOut); err != nil {
-		return stats, err
-	}
-	stats.LifetimeTraffic = trafficBillableBytes(billingMode, lifetimeIn, lifetimeOut)
 
 	requestRows, err := d.db.Query(`SELECT request_logs.site_id,
 		COALESCE(NULLIF(sites.name,''), NULLIF(MAX(request_logs.site_name),''), '站点 ' || request_logs.site_id),
@@ -492,10 +489,10 @@ func (d *DB) buildTelegramReportStats(now time.Time) (telegramReportStats, error
 	}
 	requestRows.Close()
 	trafficRows, err := d.db.Query(`SELECT source.site_id, COALESCE(NULLIF(sites.name,''), '站点 ' || source.site_id), COALESCE(SUM(source.bytes_in),0), COALESCE(SUM(source.bytes_out),0) FROM (
-			SELECT site_id, bytes_in, bytes_out FROM traffic_logs WHERE recorded_at>=? AND recorded_at<?
+			SELECT site_id, bytes_in, bytes_out FROM traffic_logs WHERE (recorded_at_ms>=? AND recorded_at_ms<?) OR (recorded_at_ms=0 AND recorded_at>=? AND recorded_at<?)
 			UNION ALL
 			SELECT site_id, bytes_in, bytes_out FROM node_site_traffic_logs WHERE recorded_at_ms>=? AND recorded_at_ms<?
-		) AS source LEFT JOIN sites ON sites.id=source.site_id GROUP BY source.site_id, sites.name`, trafficMinuteBucket(todayStart), trafficMinuteBucket(tomorrow), todayStart.UnixMilli(), tomorrow.UnixMilli())
+		) AS source LEFT JOIN sites ON sites.id=source.site_id GROUP BY source.site_id, sites.name`, todayStart.UnixMilli(), tomorrow.UnixMilli(), trafficMinuteBucket(todayStart), trafficMinuteBucket(tomorrow), todayStart.UnixMilli(), tomorrow.UnixMilli())
 	if err != nil {
 		return stats, err
 	}
@@ -1159,6 +1156,7 @@ func sendTelegramReport(ctx context.Context, botToken, chatID, message string) e
 }
 
 func (a *App) handleTelegramReport(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	switch r.Method {
 	case http.MethodGet:
 		stored, err := a.db.telegramReportSettings()
@@ -1218,6 +1216,10 @@ func (a *App) handleTelegramReport(w http.ResponseWriter, r *http.Request) {
 			ciphertext, replaceToken = "", true
 		}
 		if strings.TrimSpace(input.BotToken) != "" {
+			if jwtSecretEphemeral && input.Action != "test" {
+				a.jsonErr(w, http.StatusServiceUnavailable, "configure a persistent JWT secret before saving a Telegram Bot Token")
+				return
+			}
 			ciphertext, err = encryptTelegramBotToken(input.BotToken)
 			if err != nil {
 				a.jsonErr(w, http.StatusBadRequest, err.Error())

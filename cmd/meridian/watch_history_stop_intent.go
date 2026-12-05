@@ -69,11 +69,18 @@ func (state *watchHistoryStopState) close() {
 }
 
 func watchHistoryRequestIdentityHash(siteID int64, token string, clientIdentity ...string) string {
+	return watchHistoryRequestIdentityHashWithSecret(jwtSecret, siteID, token, clientIdentity...)
+}
+
+func watchHistoryRequestIdentityHashWithSecret(secret []byte, siteID int64, token string, clientIdentity ...string) string {
 	token = strings.TrimSpace(token)
 	if token == "" || len(token) > watchHistoryMaxTokenBytes || strings.ContainsAny(token, "\r\n") {
 		return ""
 	}
-	mac := hmac.New(sha256.New, jwtSecret)
+	if len(secret) == 0 {
+		secret = jwtSecret
+	}
+	mac := hmac.New(sha256.New, secret)
 	_, _ = mac.Write([]byte("meridian-watch-history-client-v1\x00"))
 	_, _ = mac.Write([]byte(strconv.FormatInt(siteID, 10)))
 	_, _ = mac.Write([]byte{0})
@@ -201,6 +208,49 @@ func (state *watchHistoryStopState) playbackChangesClient(event watchHistoryEven
 	defer state.mu.Unlock()
 	current, ok := state.sessions[watchHistorySessionKey{event.SiteID, event.SessionHash}]
 	return ok && event.ObservedAtMS >= current.playback.ObservedAtMS && !watchHistorySameObservedClient(current.playback, event)
+}
+
+// copySiteSessions carries trusted playback/stop entries from a previous Agent
+// bundle onto a freshly constructed bundle after a hot config apply, remapping
+// the ephemeral local SQLite site ID so active sessions keep stop-intent
+// matching across route reloads without waiting for another /Progress request.
+func (state *watchHistoryStopState) copySiteSessions(fromLocalSiteID, toLocalSiteID int64, dst *watchHistoryStopState) {
+	if state == nil || dst == nil || fromLocalSiteID <= 0 || toLocalSiteID <= 0 {
+		return
+	}
+	now := time.Now()
+	state.mu.Lock()
+	copied := make([]watchHistoryTrustedSession, 0)
+	for key, session := range state.sessions {
+		if key.siteID != fromLocalSiteID || now.Sub(session.touched) > accountRetentionSessionTTL {
+			continue
+		}
+		cloned := session
+		cloned.playback.SiteID = toLocalSiteID
+		if cloned.stop.SiteID != 0 {
+			cloned.stop.SiteID = toLocalSiteID
+		}
+		copied = append(copied, cloned)
+	}
+	state.mu.Unlock()
+	if len(copied) == 0 {
+		return
+	}
+	dst.mu.Lock()
+	defer dst.mu.Unlock()
+	if dst.closed {
+		return
+	}
+	for _, session := range copied {
+		key := watchHistorySessionKey{siteID: toLocalSiteID, sessionHash: session.playback.SessionHash}
+		if existing, exists := dst.sessions[key]; exists && existing.playback.ObservedAtMS > session.playback.ObservedAtMS {
+			continue
+		}
+		if _, exists := dst.sessions[key]; !exists {
+			dst.evictLocked(now)
+		}
+		dst.sessions[key] = session
+	}
 }
 
 func (state *watchHistoryStopState) evictLocked(now time.Time) {
@@ -417,6 +467,9 @@ func finishWatchHistoryCapture(capture *watchHistoryBodyCapture, database *DB, s
 	case http.StatusNoContent:
 		event.ClientStopOutcome = "confirmed"
 		event.StopResponseAtMS = time.Now().UnixMilli()
+		if event.StopResponseAtMS < event.ClientStopRequestedAtMS {
+			event.StopResponseAtMS = event.ClientStopRequestedAtMS
+		}
 	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusUnprocessableEntity:
 		event.ClientStopOutcome = "denied"
 	default:

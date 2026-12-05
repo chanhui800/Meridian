@@ -181,7 +181,7 @@ func TestDynamicTransportPoolReusesValidatedRangeRequests(t *testing.T) {
 	state.transports.mu.Lock()
 	for entry := range state.transports.entries {
 		transport := entry.transport
-		if transport.Proxy != nil || transport.DisableKeepAlives || transport.ForceAttemptHTTP2 || transport.MaxConnsPerHost <= 1 || transport.TLSClientConfig.InsecureSkipVerify || transport.TLSClientConfig.ClientSessionCache != nil {
+		if transport.Proxy != nil || transport.DisableKeepAlives || !transport.ForceAttemptHTTP2 || transport.MaxConnsPerHost <= 1 || transport.TLSClientConfig.InsecureSkipVerify || transport.TLSClientConfig.ClientSessionCache != nil {
 			t.Errorf("unsafe pooled transport: %#v", transport)
 		}
 	}

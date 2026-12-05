@@ -141,14 +141,17 @@ func fetchAgentReleaseChecksums(ctx context.Context, version string) (map[string
 		}
 		agentReleaseChecksums.Unlock()
 
-		requestCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		requestCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
 		endpoint := agentReleaseDownloadURL(version, "SHA256SUMS")
 		request, err := http.NewRequestWithContext(requestCtx, http.MethodGet, endpoint, nil)
 		if err != nil {
 			return nil, err
 		}
-		client := &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(req *http.Request, _ []*http.Request) error {
+		client := &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("too many GitHub redirects")
+			}
 			if req.URL.Scheme != "https" {
 				return errors.New("refusing non-HTTPS GitHub redirect")
 			}

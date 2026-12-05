@@ -22,6 +22,8 @@ const (
 	dynamicObservationCommandWatchHistoryWrite
 	dynamicObservationCommandAccountRetentionComplete
 	dynamicObservationCommandMediaCountsUpdate
+	dynamicObservationCommandUserIdentityUpsert
+	dynamicObservationCommandSourceNameUpsert
 	dynamicObservationCommandFlush
 	dynamicObservationCommandClear
 	dynamicObservationCommandRequestLogClear
@@ -37,6 +39,8 @@ type dynamicObservationCommand struct {
 	watchHistory watchHistoryEvent
 	retention    accountRetentionCompletionEvent
 	mediaCounts  mediaLibraryCountEvent
+	userIdentity siteUserIdentityEvent
+	sourceName   pathTargetSourceNameEvent
 	siteID       int64
 	historyID    int64
 	result       chan error
@@ -120,6 +124,8 @@ func (d *DB) runDynamicObservationWriter() {
 				}
 				if err := d.pruneWatchHistory(); err != nil {
 					log.Printf("[watch-history] optional retention write failed: %v", err)
+				} else {
+					d.reloadPathTargetSourceNameCache(0)
 				}
 				if err := d.pruneTrafficLogs(time.Now()); err != nil {
 					log.Printf("[traffic] optional retention write failed: %v", err)
@@ -279,6 +285,18 @@ func (d *DB) runDynamicObservationWriter() {
 			}
 			continue
 		}
+		if command.kind == dynamicObservationCommandUserIdentityUpsert {
+			if err := d.upsertSiteUserIdentity(command.userIdentity); err != nil {
+				log.Printf("[user-identity] upsert failed: %v", err)
+			}
+			continue
+		}
+		if command.kind == dynamicObservationCommandSourceNameUpsert {
+			if err := d.upsertPathTargetSourceName(command.sourceName); err != nil {
+				log.Printf("[path-target-source] upsert failed: %v", err)
+			}
+			continue
+		}
 
 		switch command.kind {
 		case dynamicObservationCommandFlush:
@@ -289,11 +307,29 @@ func (d *DB) runDynamicObservationWriter() {
 			command.result <- err
 		case dynamicObservationCommandRequestLogClear:
 			_, err := d.db.Exec("DELETE FROM request_logs")
+			if err == nil {
+				if pruneTx, txErr := d.db.Begin(); txErr == nil {
+					if pruneErr := pruneWatchHistorySourcesTx(pruneTx); pruneErr == nil {
+						_ = pruneTx.Commit()
+					} else {
+						_ = pruneTx.Rollback()
+					}
+				}
+				d.reloadPathTargetSourceNameCache(0)
+			}
 			command.result <- err
 		case dynamicObservationCommandWatchHistoryClear:
-			command.result <- d.clearWatchHistoryRows(command.siteID)
+			clearErr := d.clearWatchHistoryRows(command.siteID)
+			if clearErr == nil {
+				d.reloadPathTargetSourceNameCache(command.siteID)
+			}
+			command.result <- clearErr
 		case dynamicObservationCommandWatchHistoryDelete:
-			command.result <- d.deleteWatchHistoryRow(command.historyID)
+			deleteErr := d.deleteWatchHistoryRow(command.historyID)
+			if deleteErr == nil {
+				d.reloadPathTargetSourceNameCache(0)
+			}
+			command.result <- deleteErr
 		case dynamicObservationCommandStop:
 			command.result <- nil
 			return

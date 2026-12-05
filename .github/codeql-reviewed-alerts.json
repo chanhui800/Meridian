@@ -17,15 +17,15 @@
       "files": [
         {
           "path": "cmd/meridian/main.go",
-          "sha256": "b4f7165a999ea8dfdcc0582650f375677cbb14c806fe277c7e59bcffa698b148"
+          "sha256": "936926ca8d6a7cf544ce2f5ae7fd65ec746de9c5478f2834fd88895585e75bbe"
         },
         {
           "path": "cmd/meridian/app_http.go",
-          "sha256": "ce8c1d5a05406f1af3b62ed30d6e9f25d9ac9a35324885010da4dd611f7d2764"
+          "sha256": "942dd3924d1a4afc103c5a9b8107a4f52227e3d832c2b27e45a8bb4901b7b367"
         },
         {
           "path": "cmd/meridian/trusted_proxy.go",
-          "sha256": "23c0ec21bd7c37e797fb955397a4ede1e040049707af1d1d3e4b42d06013f4fc"
+          "sha256": "ecc497e6e21f46c9a9f3b5b9709d39bf95266bf8095a4fe5262bdaa6bf9078bc"
         },
         {
           "path": "cmd/meridian/diagnostics.go",
@@ -41,7 +41,7 @@
         },
         {
           "path": "cmd/meridian/app_core.go",
-          "sha256": "122a6ffdc70802fdc0a9be7c25c0b4fa7dbe2631a53f78ab228f1a9cbcc238d6"
+          "sha256": "6b11c70362cf54bfcbcb3ca3ab7ffc674ba10cb6cc1f2a313234b55e2c46192f"
         },
         {
           "path": "cmd/meridian/diagnostics_security_test.go",
@@ -49,7 +49,7 @@
         },
         {
           "path": "docs/code-scanning-review.md",
-          "sha256": "07f97c8d85a294cf013304e2560cca999a308a3b6554258432106bc521dc4d4b"
+          "sha256": "f2a10a849e2054370adf11fe5960ec73b35518ff6d5c219bb6cfe7815aa00acd"
         },
         {
           "path": "cmd/meridian/panel_ingress_configuration_test.go",
@@ -66,21 +66,21 @@
       },
       "reason": "The flagged copy serves authorized media capabilities rather than panel HTML. It always rebuilds headers with a restrictive CSP sandbox, default-src none, nosniff and DENY; upstream CSP and cookies cannot relax the boundary. Resource paths reject active MIME types. Regression tests confirm opaque media bytes and restrictive headers remain intact, so escaping the media body would break supported content without fixing an established XSS.",
       "reviewedBy": "Codex source review and isolated regression tests, authorized by repository owner",
-      "reviewedAt": "2026-11-25T00:00:00Z",
+      "reviewedAt": "2026-12-04T00:00:00Z",
       "expiresAt": "2027-02-23T00:00:00Z",
       "evidence": "docs/code-scanning-review.md",
       "files": [
         {
           "path": "cmd/meridian/dynamic_capability_service.go",
-          "sha256": "af30a20ea13db2dcaf6a7747ecc0a016913cebf2c0993c811b2821cda72d8bdc"
+          "sha256": "693a55fe4a73a4a193cc5fadac62cfe6b0aadb2c55fd88a9859783fce57456bf"
         },
         {
           "path": "cmd/meridian/dynamic_rewrite_core.go",
-          "sha256": "988d8e7d6f2e3bcf79578d5db79c993a1abbf2802544972988627434960f22c3"
+          "sha256": "ae54d2c616df1b2586a188e610e25e7947ade17ea84ec656e04863c86689cc49"
         },
         {
           "path": "cmd/meridian/dynamic_runtime_state.go",
-          "sha256": "499672e474dfb2005a9eefbdb8d8f69cd220cefcbb9bf23c49801943d4d6efcc"
+          "sha256": "0808549b0805e283e294c3717116357539d51a711411c265702b502680b31241"
         },
         {
           "path": "cmd/meridian/dynamic_capability_issuer.go",
@@ -92,7 +92,7 @@
         },
         {
           "path": "docs/code-scanning-review.md",
-          "sha256": "07f97c8d85a294cf013304e2560cca999a308a3b6554258432106bc521dc4d4b"
+          "sha256": "f2a10a849e2054370adf11fe5960ec73b35518ff6d5c219bb6cfe7815aa00acd"
         },
         {
           "path": "cmd/meridian/proxy_response_reliability_test.go",
@@ -100,11 +100,11 @@
         },
         {
           "path": "cmd/meridian/dynamic_transport_pool.go",
-          "sha256": "579ffb35684622887fb4ae49309acb99d29a0feed30d54c42c3402f075fcd523"
+          "sha256": "00713bf120439fca60fac3ad7f337daf84b254cc51806c3557dbf392d6cdc88a"
         },
         {
           "path": "cmd/meridian/dynamic_transport_pool_test.go",
-          "sha256": "832b60f877abc40d02e1416e76a95bcda0f1bc5723f00abe9ea2d9c1160575b4"
+          "sha256": "1f2b34c68afa5b4c2489a007ddcebe8664bd427e3a67946bb4e80d53037e96aa"
         },
         {
           "path": "cmd/meridian/dynamic_authority.go",
@@ -112,11 +112,15 @@
         },
         {
           "path": "cmd/meridian/dynamic_network.go",
-          "sha256": "eba5fad5a872df60c6525231e3a8091f7d04790a334b2dd522bb7e40593332b5"
+          "sha256": "49942ed01760c6102b4cbd278edf34e6a10dead280bfe43889971cfbee608e1a"
         },
         {
           "path": "cmd/meridian/request_diagnostics.go",
-          "sha256": "ff17911f9c79a1b209bacba0cacfb7ca76de269886defc73ff09f6dffccbdc9d"
+          "sha256": "88f9293efa862efae2238b6ca28d9a5b9ab53ac823c4d493a4ffa9cea08d8d95"
+        },
+        {
+          "path": "cmd/meridian/request_protocol_test.go",
+          "sha256": "413dc15053a30d4d78add6709233284974a6cb93226010d3835043eb578a2368"
         },
         {
           "path": "cmd/meridian/request_diagnostics_test.go",
@@ -155,19 +159,19 @@
       "files": [
         {
           "path": "cmd/meridian/command_line.go",
-          "sha256": "07e0633980d668f51e4e30b540cf7527f3be9f1727b46c14b73265c93d651679"
+          "sha256": "7d0ba6f54cd6c60c776adb2e38f12c73e704fac4e55acfe0d4b518fa62324030"
         },
         {
           "path": "cmd/meridian/app_core.go",
-          "sha256": "122a6ffdc70802fdc0a9be7c25c0b4fa7dbe2631a53f78ab228f1a9cbcc238d6"
+          "sha256": "6b11c70362cf54bfcbcb3ca3ab7ffc674ba10cb6cc1f2a313234b55e2c46192f"
         },
         {
           "path": "cmd/meridian/main_test.go",
-          "sha256": "b2f09cfe3eaf9308f074ace5b66ca5dae126f3233626024e5d0bbed22f77e657"
+          "sha256": "3a302c76dc14afb5a783d7c7dff6de8fb9e66718065c3924a64b6a4390ee4bb5"
         },
         {
           "path": "docs/code-scanning-review.md",
-          "sha256": "07f97c8d85a294cf013304e2560cca999a308a3b6554258432106bc521dc4d4b"
+          "sha256": "f2a10a849e2054370adf11fe5960ec73b35518ff6d5c219bb6cfe7815aa00acd"
         }
       ]
     },
@@ -198,11 +202,11 @@
         },
         {
           "path": "cmd/meridian/main_test.go",
-          "sha256": "b2f09cfe3eaf9308f074ace5b66ca5dae126f3233626024e5d0bbed22f77e657"
+          "sha256": "3a302c76dc14afb5a783d7c7dff6de8fb9e66718065c3924a64b6a4390ee4bb5"
         },
         {
           "path": "docs/code-scanning-review.md",
-          "sha256": "07f97c8d85a294cf013304e2560cca999a308a3b6554258432106bc521dc4d4b"
+          "sha256": "f2a10a849e2054370adf11fe5960ec73b35518ff6d5c219bb6cfe7815aa00acd"
         }
       ]
     }

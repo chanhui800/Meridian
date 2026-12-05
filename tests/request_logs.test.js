@@ -25,7 +25,7 @@ test('request log table keeps P2 fields without COLO columns', () => {
     path.join(__dirname, '..', 'web', 'static', 'js', 'pages', 'request-logs.js'),
     'utf8',
   );
-  for (const heading of ['节点', '资源类别', '状态', '客户端 IP', '客户端 UA', '上游 UA', '后端地址', '时间线']) {
+  for (const heading of ['节点', '用户', '资源类别', '状态', '客户端 IP', '客户端 UA', '上游 UA', '后端地址', '时间线']) {
     assert.match(source, new RegExp(`<th[^>]*>${heading}</th>`));
   }
   assert.doesNotMatch(source, /<th>入站机房<\/th>/);
@@ -40,6 +40,7 @@ test('global log write settings cover every visible request log column', () => {
   );
   for (const [id, property] of [
     ['setting-write-node', 'log_write_node'],
+    ['setting-write-user', 'log_write_user'],
     ['setting-write-category', 'log_write_category'],
     ['setting-write-status', 'log_write_status'],
     ['setting-write-ip', 'log_write_client_ip'],
@@ -378,6 +379,58 @@ function originFixture() {
   };
 }
 
+test('protocol details distinguish ingress from the actual protocol of each upstream attempt', () => {
+  const sandbox = loadRequestLogRenderer();
+  const entry = originFixture();
+  entry.client_protocol = 'HTTP/2.0';
+  entry.upstream_protocol = 'HTTP/1.1';
+  entry.upstream_attempts[0].protocol = 'HTTP/2.0';
+  entry.upstream_attempts[1].protocol = 'HTTP/1.1';
+  const html = sandbox.requestLogDetailsHTML(entry);
+  assert.match(html, /入站协议<\/dt><dd>HTTP\/2<\/dd>/);
+  assert.match(html, /末次回源协议<\/dt><dd>HTTP\/1\.1<\/dd>/);
+  const split = html.indexOf('第 2 次回源');
+  assert.match(html.slice(0, split), /回源协议 HTTP\/2 · 新建连接/);
+  assert.doesNotMatch(html.slice(0, split), /回源协议 HTTP\/1\.1/);
+  assert.match(html.slice(split), /回源协议 HTTP\/1\.1 · 复用连接/);
+});
+
+test('missing and invalid protocol values stay unknown instead of inheriting a prior hop or URL scheme', () => {
+  const sandbox = loadRequestLogRenderer();
+  for (const value of [undefined, null, false, '', 'h2', 'HTTP/2', '__proto__', '<img onerror=alert(1)>', ['HTTP/2.0'], {}]) {
+    assert.equal(sandbox.requestLogProtocolLabel(value), '未报告');
+  }
+  assert.equal(sandbox.requestLogProtocolLabel('HTTP/1.0'), 'HTTP/1.0');
+  const entry = originFixture();
+  entry.upstream_attempts[0].protocol = 'HTTP/2.0';
+  entry.upstream_attempts[1].outcome = 'error';
+  const html = sandbox.requestLogDetailsHTML(entry);
+  assert.match(html, /入站协议<\/dt><dd>未报告<\/dd>/);
+  assert.match(html, /末次回源协议<\/dt><dd>未报告<\/dd>/);
+  const last = html.slice(html.indexOf('第 2 次回源'));
+  assert.match(last, /回源协议 未报告/);
+  assert.doesNotMatch(last, /HTTP\/1\.1|HTTP\/2/);
+  const legacy = sandbox.requestLogDetailsHTML({ ...entry, diagnostics_version: undefined });
+  assert.doesNotMatch(legacy, /入站协议|回源协议|HTTP\/2/);
+});
+
+test('protocol fields honor all combinations of the existing diagnostic visibility settings', () => {
+  const sandbox = loadRequestLogRenderer();
+  const entry = originFixture();
+  entry.client_protocol = 'HTTP/2.0';
+  entry.upstream_protocol = 'HTTP/1.1';
+  entry.upstream_attempts.forEach(attempt => { attempt.protocol = 'HTTP/1.1'; });
+  for (let mask = 0; mask < 16; mask += 1) {
+    sandbox.visibility = { backend_address: !!(mask & 1), timeline: !!(mask & 2), status: !!(mask & 4), category: !!(mask & 8) };
+    vm.runInContext('Object.assign(requestLogDisplaySettings, visibility)', sandbox);
+    const html = sandbox.requestLogDetailsHTML(entry);
+    if (sandbox.visibility.category) assert.match(html, /入站协议<\/dt><dd>HTTP\/2/);
+    else assert.doesNotMatch(html, /入站协议|HTTP\/2/);
+    if (sandbox.visibility.backend_address) assert.match(html, /末次回源协议<\/dt><dd>HTTP\/1\.1/);
+    else assert.doesNotMatch(html, /回源协议|HTTP\/1\.1/);
+  }
+});
+
 test('origin steps keep their order, redirect totals, final connection and per-attempt phase clocks', () => {
   const sandbox = loadRequestLogRenderer();
   const html = sandbox.requestLogDetailsHTML(originFixture());
@@ -593,18 +646,35 @@ test('late request-log settings cannot repaint a newer shared modal or steal its
   assert.equal(h.document.activeElement, focused);
 });
 
-function requestLogPollingHarness() {
+function requestLogPollingHarness(options = {}) {
   const stored = [], calls = [], writes = [], errors = [];
+  let currentNow = options.initialNow ?? Date.parse('2026-08-05T12:00:30Z');
+  const FakeDate = class extends Date {
+    constructor(...args) {
+      if (args.length === 0) super(currentNow);
+      else super(...args);
+    }
+    static now() { return currentNow; }
+  };
   const body = {
     rows: [],
     querySelector() { return this.rows[0] || null; },
     querySelectorAll() { return this.rows; },
     get lastElementChild() { return this.rows[this.rows.length - 1]; },
     parseRows(html) {
-      return [...html.matchAll(/<tr\b[^>]*data-log-id="(\d+)"[\s\S]*?<\/tr>/g)].map(([markup, id]) => ({
-        markup, dataset: { logId: id },
-        remove() { body.rows.splice(body.rows.indexOf(this), 1); },
-      }));
+      return [...html.matchAll(/<tr\b[^>]*data-log-id="(\d+)"[\s\S]*?<\/tr>/g)].map(([markup, id]) => {
+        const timeMatch = markup.match(/<time\b[^>]*class="request-log-time"[^>]*>([\s\S]*?)<\/time>/);
+        const timeEl = { textContent: timeMatch ? timeMatch[1] : '' };
+        return {
+          markup,
+          dataset: { logId: id },
+          timeEl,
+          querySelector(selector) {
+            return selector === 'time.request-log-time' ? timeEl : null;
+          },
+          remove() { body.rows.splice(body.rows.indexOf(this), 1); },
+        };
+      });
     },
     get innerHTML() { return this.rows.map(row => row.markup).join(''); },
     set innerHTML(html) { writes.push(html); this.rows = this.parseRows(html); },
@@ -625,7 +695,7 @@ function requestLogPollingHarness() {
   const encodeCursor = entry => Buffer.from(`${entry.cursor_at_ms}:${entry.id}`).toString('base64url');
   const state = { holdNext: null };
   const sandbox = {
-    console, Date, Number, String, Math,
+    console, Date: FakeDate, Number, String, Math,
     btoa: value => Buffer.from(value).toString('base64'),
     document: { getElementById: id => elements[id] || null, querySelectorAll() { return []; } },
     Router: { current: 'request-logs' },
@@ -635,7 +705,10 @@ function requestLogPollingHarness() {
       async getRequestLogs(filters) {
         calls.push({ ...filters });
         let logs = stored.filter(entry => !filters.q || entry.path.includes(filters.q));
-        if (filters.after_cursor) {
+        if (filters.after_cursor && filters.after_id) {
+          const [afterMS, afterID] = Buffer.from(filters.after_cursor, 'base64url').toString().split(':').map(Number);
+          logs = logs.filter(entry => entry.cursor_at_ms > afterMS || (entry.cursor_at_ms === afterMS && entry.id > afterID) || entry.id > filters.after_id);
+        } else if (filters.after_cursor) {
           const [afterMS, afterID] = Buffer.from(filters.after_cursor, 'base64url').toString().split(':').map(Number);
           logs = logs.filter(entry => entry.cursor_at_ms > afterMS || entry.cursor_at_ms === afterMS && entry.id > afterID);
         } else if (filters.after_id) logs = logs.filter(entry => entry.id > filters.after_id);
@@ -655,6 +728,8 @@ function requestLogPollingHarness() {
   return {
     sandbox, calls, writes, errors, elements, encodeCursor,
     ids: () => body.rows.map(row => Number(row.dataset.logId)),
+    timeLabels: () => body.rows.map(row => row.timeEl.textContent),
+    advanceNow(deltaMS) { currentNow += deltaMS; },
     add(count, newestID, extra = {}) {
       stored.push(...Array.from({ length: count }, (_, index) => ({
         id: newestID - index, site_name: 'Polling fixture', path: `/Items/${newestID - index}`,
@@ -733,3 +808,168 @@ for (const reloadQueued of [true, false]) {
     assert.deepEqual(h.errors, []);
   });
 }
+
+test('incremental polling merges late-arriving agent rows in chronological order without moving newest cursor backwards', async () => {
+  const baseMS = Date.parse('2026-08-05T12:00:00Z');
+  const h = requestLogPollingHarness({ initialNow: baseMS + 10_000 });
+  h.add(1, 10, { cursor_at_ms: baseMS - 4000, recorded_at_ms: baseMS - 4000, final_node: '主控' });
+  h.add(1, 11, { cursor_at_ms: baseMS, recorded_at_ms: baseMS, final_node: '主控' });
+  await h.sandbox.loadRequestLogs();
+  assert.deepEqual(h.ids(), [11, 10]);
+
+  // Agent batch arrives later with a higher autoincrement id (12) but an earlier
+  // completion timestamp (baseMS - 2000).
+  h.add(1, 12, { cursor_at_ms: baseMS - 2000, recorded_at_ms: baseMS - 2000, final_node: 'Agent-A' });
+  await h.sandbox.loadRequestLogs({ incremental: true });
+  assert.deepEqual(h.ids(), [11, 12, 10]);
+  assert.equal(h.calls[1].after_cursor, h.encodeCursor({ cursor_at_ms: baseMS, id: 11 }));
+  assert.equal(h.calls[1].after_id, 11);
+
+  // Next poll must keep the newest cursor (11@baseMS) while advancing after_id
+  // to 12 so the late row is not fetched again or duplicated.
+  await h.sandbox.loadRequestLogs({ incremental: true });
+  assert.deepEqual(h.ids(), [11, 12, 10]);
+  assert.equal(h.calls[2].after_cursor, h.encodeCursor({ cursor_at_ms: baseMS, id: 11 }));
+  assert.equal(h.calls[2].after_id, 12);
+
+  // Another newer row (13) and another late agent row (14) arriving together
+  // must merge cleanly in strict (cursor_at_ms DESC, id DESC) order.
+  h.add(1, 13, { cursor_at_ms: baseMS + 5000, recorded_at_ms: baseMS + 5000, final_node: '主控' });
+  h.add(1, 14, { cursor_at_ms: baseMS - 1000, recorded_at_ms: baseMS - 1000, final_node: 'Agent-A' });
+  await h.sandbox.loadRequestLogs({ incremental: true });
+  assert.deepEqual(h.ids(), [13, 11, 14, 12, 10]);
+  assert.deepEqual(h.errors, []);
+});
+
+test('incremental polling refreshes relative time labels on existing rows even when no new logs arrive', async () => {
+  const baseMS = Date.parse('2026-08-05T12:00:00Z');
+  const h = requestLogPollingHarness({ initialNow: baseMS + 10_000 });
+  h.add(1, 1, { cursor_at_ms: baseMS - 30_000, recorded_at_ms: baseMS - 30_000 });
+  h.add(1, 2, { cursor_at_ms: baseMS, recorded_at_ms: baseMS });
+  await h.sandbox.loadRequestLogs();
+  assert.deepEqual(h.timeLabels(), ['刚刚', '刚刚']);
+
+  // Advance clock by 2 minutes; incremental poll with zero incoming rows must
+  // refresh the existing rows' relative time labels.
+  h.advanceNow(120_000);
+  await h.sandbox.loadRequestLogs({ incremental: true });
+  assert.deepEqual(h.timeLabels(), ['2 分钟前', '2 分钟前']);
+
+  // Advance another minute and add one fresh row on the fast-path prepend.
+  h.advanceNow(60_000);
+  h.add(1, 3, { cursor_at_ms: baseMS + 185_000, recorded_at_ms: baseMS + 185_000 });
+  await h.sandbox.loadRequestLogs({ incremental: true });
+  assert.deepEqual(h.ids(), [3, 2, 1]);
+  assert.deepEqual(h.timeLabels(), ['刚刚', '3 分钟前', '3 分钟前']);
+  assert.deepEqual(h.errors, []);
+});
+
+test('request logs render login username column and replace raw user UUID in display path', () => {
+  const sandbox = loadRequestLogHelpers();
+  sandbox.esc = value => String(value).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+  const entry = {
+    id: 42,
+    site_name: 'Emby',
+    final_node: '主控',
+    user_name: 'alice$1',
+    resource_category: 'metadata',
+    status_code: 200,
+    method: 'GET',
+    path: '/emby/Users/0123456789abcdef0123456789abcdef/Items/Latest',
+    recorded_at_ms: 1760000000000,
+  };
+  assert.equal(sandbox.requestLogDisplayPath(entry), '/emby/Users/alice$1/Items/Latest');
+  const rowHTML = sandbox.requestLogRowHTML(entry);
+  assert.match(rowHTML, /data-log-field="user"/);
+  assert.match(rowHTML, /alice\$1/);
+  assert.doesNotMatch(rowHTML, /0123456789abcdef0123456789abcdef/);
+
+  const detailHTML = sandbox.requestLogDetailsHTML(entry);
+  assert.match(detailHTML, /<dt>用户<\/dt><dd>alice\$1<\/dd>/);
+  assert.doesNotMatch(detailHTML, /0123456789abcdef0123456789abcdef/);
+
+  vm.runInContext('requestLogDisplaySettings.user = false;', sandbox);
+  assert.equal(sandbox.requestLogDisplayPath(entry), entry.path);
+  assert.doesNotMatch(sandbox.requestLogDetailsHTML(entry), /<dt>用户<\/dt>/);
+});
+
+test('request log detail renders hero KPI summary, grouped diagnostic cards, and dims unreported values', () => {
+  const sandbox = loadRequestLogRenderer();
+  const entry = {
+    ...originFixture(),
+    site_name: 'Media Hub',
+    final_node: 'Edge-1',
+    user_name: 'demo_user',
+    resource_category: 'stream',
+    status_code: 206,
+    response_status_code: 206,
+    method: 'GET',
+    path: '/emby/Videos/1/stream.mkv',
+    recorded_at_ms: 1760000000000,
+    client_protocol: 'HTTP/2.0',
+    upstream_protocol: 'HTTP/1.1',
+    termination_reason: 'completed',
+    duration_ms: 120,
+    body_bytes_written: 2 * 1024 * 1024,
+    cache_lookup: 'bypass',
+    cache_lookup_reason: 'range',
+    cache_write: 'not_attempted',
+  };
+  const html = sandbox.requestLogDetailsHTML(entry);
+  assert.match(html, /class="log-detail-hero"/);
+  assert.match(html, /id="request-log-copy-path"/);
+  assert.match(html, /HTTP\/2 → HTTP\/1\.1/);
+  assert.match(html, /2\.00 MB/);
+  for (const heading of ['基本信息与客户端', '回源过程', '协议与状态', '耗时与传输', '连接与建连', '缓存决策']) {
+    assert.match(html, new RegExp(heading));
+  }
+  assert.match(html, /class="is-unreported"><dt>写入原因<\/dt><dd>未报告<\/dd>/);
+});
+
+test('request logs render path-target source_name badge in row and detail modal and compute date presets', () => {
+  const sandbox = loadRequestLogRenderer();
+  const entry = {
+    id: 99,
+    site_name: '通用入口',
+    source_name: 'Aurora Media',
+    final_node: '主控',
+    user_name: 'viewer',
+    resource_category: 'playback',
+    status_code: 200,
+    method: 'POST',
+    path: '/emby/Items/1/PlaybackInfo',
+    recorded_at_ms: 1760000000000,
+  };
+  const rowHTML = sandbox.requestLogRowHTML(entry);
+  assert.match(rowHTML, /class="management-log-source-tag"[^>]*>Aurora Media<\/span>/);
+  assert.doesNotMatch(rowHTML, /class="management-log-path"/);
+
+  const detailHTML = sandbox.requestLogDetailsHTML(entry);
+  assert.match(detailHTML, /class="log-detail-chip is-source">Aurora Media<\/span>/);
+  assert.match(detailHTML, /<dt>目标站点<\/dt><dd>Aurora Media<\/dd>/);
+  assert.match(detailHTML, /class="log-detail-method">POST<\/span>/);
+  assert.match(detailHTML, /\/emby\/Items\/1\/PlaybackInfo/);
+
+  const anchor = Date.parse('2026-08-10T12:00:00Z');
+  const today = sandbox.requestLogDatePresetValues('today', anchor);
+  assert.equal(today.from, today.to);
+  const week = sandbox.requestLogDatePresetValues('7d', anchor);
+  assert.notEqual(week.from, week.to);
+});
+
+test('request log UA width recalculates total table width and hides matching col elements for hidden fields', () => {
+  const sandbox = loadRequestLogHelpers();
+  const baseWidth = sandbox.requestLogComputeTableWidth(240);
+  const wideWidth = sandbox.requestLogComputeTableWidth(420);
+  assert.equal(wideWidth - baseWidth, (420 - 240) * 2);
+
+  vm.runInContext('requestLogDisplaySettings.upstream_ua = false; requestLogDisplaySettings.backend_address = false;', sandbox);
+  const hiddenBase = sandbox.requestLogComputeTableWidth(240);
+  const hiddenWide = sandbox.requestLogComputeTableWidth(420);
+  assert.equal(hiddenWide - hiddenBase, 420 - 240);
+  assert.equal(baseWidth - hiddenBase, 240 + 190);
+
+  const source = fs.readFileSync(path.join(__dirname, '..', 'web', 'static', 'js', 'pages', 'request-logs.js'), 'utf8');
+  assert.match(source, /<col class="request-log-col-ua" data-log-field="ua">/);
+  assert.match(source, /<col class="request-log-col-upstream-ua" data-log-field="upstream-ua">/);
+});

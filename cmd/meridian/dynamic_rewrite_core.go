@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -272,6 +273,27 @@ func newDynamicPolicyDenialError(err error) *dynamicPolicyDenialError {
 // key-format identifier) is deliberately not a candidate: it cannot reach a
 // third-party host on its own, and an unrelated string that merely parses as a
 // URL must not block a compatibility preserve.
+func dynamicUnproxiedSchemeValueIsSafe(value, scheme string) bool {
+	lowered := strings.ToLower(value)
+	if value == "" || value != strings.TrimSpace(value) || containsDynamicUnsafeRune(value) || strings.ContainsAny(value, `"'`) {
+		return false
+	}
+	parsed, err := url.Parse(value)
+	if err != nil || !strings.EqualFold(parsed.Scheme, scheme) {
+		return false
+	}
+	switch scheme {
+	case "skd":
+		return strings.HasPrefix(lowered, "skd://") && strings.Count(lowered, "://") == 1 && parsed.Host != ""
+	case "blob":
+		return strings.HasPrefix(lowered, "blob:") && strings.Count(lowered, "://") <= 1 && parsed.Opaque != "" && parsed.Host == ""
+	case "data":
+		return strings.HasPrefix(lowered, "data:") && strings.Count(lowered, "://") == 0 && parsed.Opaque != "" && parsed.Host == ""
+	default:
+		return false
+	}
+}
+
 func dynamicURLScanCandidate(value string) (candidate, safe bool) {
 	trimmed := strings.TrimSpace(value)
 	lowered := strings.ToLower(trimmed)
@@ -288,24 +310,19 @@ func dynamicURLScanCandidate(value string) (candidate, safe bool) {
 		// backslashes as slashes; those spellings are rejected below.
 		scheme = "//"
 	default:
-		// Non-http schemes are deliberately not candidates here. The strict
-		// parsers already refuse them as a policy denial, so those bodies are
-		// never preserved, and several of them — skd://, for instance — are DRM
-		// identifiers that a player resolves through its own licence stack
-		// rather than a URL it fetches. Treating them as unroutable would
-		// reject ordinary FairPlay manifests for no security gain.
-		//
-		// A scheme followed by an authority is the one shape that could still
-		// reach a third-party host, so it is refused unless it is known not to
-		// name one. This keeps the scan conservative if a future strict parser
-		// stops rejecting an unfamiliar scheme.
-		if marker := strings.Index(lowered, "://"); marker > 0 {
-			switch lowered[:marker] {
-			case "skd", "blob", "data":
-				return false, false
-			default:
+		// These schemes are non-network references only when the whole scanned
+		// value is a single, well-formed URI. Never let an opaque-scheme prefix
+		// hide appended text or a second authority.
+		for _, nonNetworkScheme := range []string{"skd", "blob", "data"} {
+			if strings.HasPrefix(lowered, nonNetworkScheme+":") {
+				if dynamicUnproxiedSchemeValueIsSafe(trimmed, nonNetworkScheme) {
+					return false, false
+				}
 				return true, false
 			}
+		}
+		if marker := strings.Index(lowered, "://"); marker > 0 {
+			return true, false
 		}
 		return false, false
 	}
@@ -615,51 +632,35 @@ func scanDASHManifestURLs(payload []byte) (candidate, unsafe bool) {
 		}
 		return false
 	}
-	rest := string(payload)
+	decoder := xml.NewDecoder(bytes.NewReader(payload))
 	for {
-		open := strings.IndexByte(rest, '<')
-		if open < 0 {
-			break
+		token, err := decoder.Token()
+		if errors.Is(err, io.EOF) {
+			return sawCandidate, false
 		}
-		rest = rest[open+1:]
-		end := strings.IndexByte(rest, '>')
-		if end < 0 {
-			break
+		if err != nil {
+			return true, true
 		}
-		tag := rest[:end]
-		rest = rest[end+1:]
-		if strings.HasPrefix(tag, "!") {
-			// CDATA carries text, not markup, so its content must be scanned as
-			// a value rather than skipped with the other declarations.
-			if body, ok := dashCDataBody(tag); ok {
-				if scan(body) {
+		switch value := token.(type) {
+		case xml.StartElement:
+			for _, attribute := range value.Attr {
+				if scan(attribute.Value) {
 					return true, true
 				}
 			}
-			continue
-		}
-		if strings.HasPrefix(tag, "/") || strings.HasPrefix(tag, "?") {
-			continue
-		}
-		nameEnd := strings.IndexAny(tag, " \t\r\n/")
-		if nameEnd < 0 {
-			continue
-		}
-		for _, attribute := range dashScanAttributes(tag[nameEnd:]) {
-			if scan(attribute) {
+		case xml.CharData:
+			if scan(string(value)) {
 				return true, true
 			}
-		}
-	}
-	for _, text := range dashTextNodes(string(payload)) {
-		if scan(text) {
+		case xml.Directive:
+			// Do not preserve manifests whose entity declarations make their
+			// downstream-visible text ambiguous to this security scan.
 			return true, true
 		}
 	}
-	return sawCandidate, false
 }
 
-// dashCDataBody returns the section content when a `<!...>` token is a CDATA
+// dashScanDecodedValues returns the section content when a `<!...>` token is a CDATA
 // section.
 func dashCDataBody(tag string) (string, bool) {
 	const prefix = "![CDATA["
@@ -706,48 +707,6 @@ func dashScanDecodedValues(value string) []string {
 	return values
 }
 
-// dashScanAttributes returns the quoted attribute values of one XML start tag.
-func dashScanAttributes(body string) []string {
-	values := make([]string, 0, 8)
-	for index := 0; index < len(body); index++ {
-		quote := body[index]
-		if quote != '"' && quote != '\'' {
-			continue
-		}
-		close := strings.IndexByte(body[index+1:], quote)
-		if close < 0 {
-			break
-		}
-		values = append(values, body[index+1:index+1+close])
-		index += close + 1
-	}
-	return values
-}
-
-// dashTextNodes returns the character data between XML tags.
-func dashTextNodes(document string) []string {
-	nodes := make([]string, 0, 16)
-	rest := document
-	for {
-		open := strings.IndexByte(rest, '>')
-		if open < 0 {
-			break
-		}
-		rest = rest[open+1:]
-		next := strings.IndexByte(rest, '<')
-		if next < 0 {
-			if trimmed := strings.TrimSpace(rest); trimmed != "" {
-				nodes = append(nodes, trimmed)
-			}
-			break
-		}
-		if trimmed := strings.TrimSpace(rest[:next]); trimmed != "" {
-			nodes = append(nodes, trimmed)
-		}
-		rest = rest[next:]
-	}
-	return nodes
-}
 
 // dynamicURLScanValue classifies one extracted string.
 func dynamicURLScanValue(value string) (candidate, unsafe bool) {
@@ -1527,6 +1486,9 @@ func rewriteDynamicStructuredResponseAccepted(resp *http.Response, issuer *dynam
 			if !preservedStructuredBodyIsSafe(source, payload) {
 				log.Printf("[%s] %s rewrite rejected and the body contains an unroutable URL; refusing to preserve it", issuer.site.Name, source)
 				return recordFailure(dynamicStructuredRewriteDeniedReason(source))
+			}
+			if accept != nil && !accept() {
+				return errDynamicCapabilityExpiredDuringUse
 			}
 			log.Printf("[%s] %s rewrite rejected; preserving upstream response: %v", issuer.site.Name, source, err)
 			issuer.observe(source, dynamicObservationDecisionDenied, dynamicStructuredRewriteDeniedReason(source), authority)
