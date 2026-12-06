@@ -20,6 +20,7 @@ let watchHistoryRenderedBansSignature = '';
 let watchHistorySearchDebounceTimer = 0;
 let watchHistoryBanModalPreviousFocus = null;
 let watchHistoryState = {
+  activeTab: 'history',
   siteId: 'all',
   mediaType: 'all',
   range: 'all',
@@ -1380,6 +1381,11 @@ function watchHistoryRenderBans() {
   if (!section || !body) return;
   const bans = Array.isArray(watchHistoryState.bans) ? watchHistoryState.bans : [];
   if (countBadge) countBadge.textContent = String(bans.length);
+  const tabBansBadge = document.getElementById('watch-history-tab-bans-badge');
+  if (tabBansBadge) {
+    tabBansBadge.textContent = String(bans.length);
+    tabBansBadge.hidden = bans.length === 0;
+  }
   const signature = JSON.stringify([watchHistoryState.bansLoadError, bans]);
   if (signature === watchHistoryRenderedBansSignature) return;
   watchHistoryRenderedBansSignature = signature;
@@ -1446,6 +1452,12 @@ function watchHistoryRenderStats() {
   const stats = watchHistoryState.stats;
   const users = Array.isArray(stats && stats.users) ? stats.users : [];
   const summary = (stats && stats.summary) || { total_users: 0, total_plays: 0, total_watched_seconds: 0, active_sessions: 0, active_bans: (watchHistoryState.bans || []).length };
+  const tabStatsBadge = document.getElementById('watch-history-tab-stats-badge');
+  if (tabStatsBadge) {
+    const uCount = Number(summary.total_users) || 0;
+    tabStatsBadge.textContent = String(uCount);
+    tabStatsBadge.hidden = uCount === 0;
+  }
   const signature = JSON.stringify([watchHistoryState.statsPeriod, watchHistoryState.selectedUser, watchHistoryState.statsLoadError, summary, users]);
   if (signature === watchHistoryRenderedStatsSignature) return;
   watchHistoryRenderedStatsSignature = signature;
@@ -1544,6 +1556,7 @@ function watchHistoryRenderStats() {
         : String(user.user_name || '').trim();
       watchHistoryState.selectedUser = next;
       watchHistoryRenderActiveUserChip();
+      if (next) watchHistorySetTab('history');
       loadWatchHistory(true);
     });
   });
@@ -1592,6 +1605,11 @@ function watchHistoryRenderLive() {
   const items = Array.isArray(watchHistoryState.liveItems) ? watchHistoryState.liveItems.filter(watchHistoryItemIsActive) : [];
   watchHistoryState.liveItems = items;
   count.textContent = String(items.length);
+  const tabLiveBadge = document.getElementById('watch-history-tab-live-badge');
+  if (tabLiveBadge) {
+    tabLiveBadge.textContent = `${items.length} 在看`;
+    tabLiveBadge.hidden = items.length === 0;
+  }
   if (watchHistoryState.liveLoadError) {
     section.hidden = false;
     description.textContent = `正在观看读取失败：${watchHistoryState.liveLoadError}`;
@@ -1867,6 +1885,23 @@ function stopWatchHistoryRefresh() {
   watchHistoryKeydownHandler = null;
 }
 
+function watchHistorySetTab(tab) {
+  const next = tab === 'stats' || tab === 'bans' ? tab : 'history';
+  watchHistoryState.activeTab = next;
+  const nav = document.getElementById('watch-history-workspace-nav');
+  if (nav) {
+    nav.querySelectorAll('[data-history-tab]').forEach(btn => {
+      const active = btn.dataset.historyTab === next;
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+      btn.classList.toggle('is-active', active);
+    });
+  }
+  ['history', 'stats', 'bans'].forEach(key => {
+    const panel = document.getElementById(`watch-history-panel-${key}`);
+    if (panel) panel.hidden = key !== next;
+  });
+}
+
 function renderWatchHistory() {
   const page = document.getElementById('page-watch-history');
   if (!page) return;
@@ -1888,53 +1923,72 @@ function renderWatchHistory() {
   watchHistoryRenderedBansSignature = '';
   page.innerHTML = `<div class="console-page history-console watch-history-page">
     <header class="console-heading">
-      <div><p class="console-eyebrow">Meridian / playback</p><h1>观看历史</h1><p class="console-lead">查看当前播放、封禁管控、账号统计与历史观看记录。</p></div>
+      <div><p class="console-eyebrow">Meridian / playback</p><h1>观看历史</h1><p class="console-lead">查看实时播放动态、历史记录、账号观看统计与观看封禁管控。</p></div>
       <div class="console-heading-actions"><span class="console-status is-online">${WATCH_HISTORY_REFRESH_INTERVAL_MS / 1000} 秒自动刷新</span><button type="button" class="console-button" id="watch-history-refresh">刷新</button></div>
     </header>
+    <nav class="history-workspace-nav" id="watch-history-workspace-nav" role="tablist" aria-label="观看历史视图切换">
+      <button type="button" role="tab" class="history-workspace-tab is-active" id="watch-history-tab-history" data-history-tab="history" aria-controls="watch-history-panel-history" aria-selected="true">
+        <span>播放记录</span><b class="history-tab-badge is-live" id="watch-history-tab-live-badge" hidden>0 在看</b>
+      </button>
+      <button type="button" role="tab" class="history-workspace-tab" id="watch-history-tab-stats" data-history-tab="stats" aria-controls="watch-history-panel-stats" aria-selected="false">
+        <span>账号统计</span><b class="history-tab-badge" id="watch-history-tab-stats-badge" hidden>0</b>
+      </button>
+      <button type="button" role="tab" class="history-workspace-tab" id="watch-history-tab-bans" data-history-tab="bans" aria-controls="watch-history-panel-bans" aria-selected="false">
+        <span>封禁管理</span><b class="history-tab-badge is-danger" id="watch-history-tab-bans-badge" hidden>0</b>
+      </button>
+    </nav>
     <div class="watch-history-notice history-notice" id="watch-history-notice" role="status" aria-live="polite" aria-atomic="true" hidden></div>
-    <section class="console-panel history-live-panel" id="watch-history-live-section" aria-labelledby="watch-history-live-title" hidden>
-      <header class="console-panel-heading"><div><h2 id="watch-history-live-title">正在观看 <b class="history-count" id="watch-history-live-count">0</b></h2><p id="watch-history-live-description">正在读取播放会话…</p></div><span class="console-status is-online">正在同步</span></header>
-      <div class="watch-history-live-grid history-record-list" id="watch-history-live-grid" aria-label="正在观看列表"></div>
-    </section>
-    <section class="console-panel history-bans-panel" id="watch-history-bans-section" aria-labelledby="watch-history-bans-title">
-      <header class="console-panel-heading">
-        <div><h2 id="watch-history-bans-title">观看封禁 <b class="history-count" id="watch-history-bans-count" role="status" aria-atomic="true">0</b></h2><p>按“用户名 + 后端域名”维度阻断播放，并自动关联封禁对应设备 ID 与会话 Token。</p></div>
-        <button type="button" class="console-button history-add-ban-btn" id="watch-history-bans-add">+ 添加封禁</button>
-      </header>
-      <div class="history-panel-body" id="watch-history-bans-body"></div>
-    </section>
-    <section class="console-panel history-stats-panel" id="watch-history-stats-section" aria-labelledby="watch-history-stats-title">
-      <header class="console-panel-heading history-stats-heading">
-        <div><h2 id="watch-history-stats-title">账号观看统计</h2><p>按日 / 周 / 月 / 全量统计各账号播放次数、观看时长与后端分布。</p></div>
-        <div class="history-stats-controls">
-          <label class="history-search-field" for="watch-history-account-search">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-            <input type="search" id="watch-history-account-search" placeholder="搜索账号、后端域名或影片…" autocomplete="off" spellcheck="false" value="${esc(watchHistoryState.query || '')}">
-          </label>
-          <div class="history-period-tabs" role="tablist" aria-label="统计周期">
-            <button type="button" role="tab" class="history-period-tab" data-stats-period="day" aria-selected="false">日</button>
-            <button type="button" role="tab" class="history-period-tab" data-stats-period="week" aria-selected="false">周</button>
-            <button type="button" role="tab" class="history-period-tab" data-stats-period="month" aria-selected="false">月</button>
-            <button type="button" role="tab" class="history-period-tab" data-stats-period="all" aria-selected="true">全量</button>
+    <div class="history-tab-panel" id="watch-history-panel-history" role="tabpanel" aria-labelledby="watch-history-tab-history">
+      <section class="console-panel history-live-panel" id="watch-history-live-section" aria-labelledby="watch-history-live-title" hidden>
+        <header class="console-panel-heading"><div><h2 id="watch-history-live-title"><i class="history-live-pulse" aria-hidden="true"></i>正在观看 <b class="history-count" id="watch-history-live-count">0</b></h2><p id="watch-history-live-description">正在读取播放会话…</p></div><span class="console-status is-online">实时同步</span></header>
+        <div class="watch-history-live-grid history-record-list" id="watch-history-live-grid" aria-label="正在观看列表"></div>
+      </section>
+      <section class="console-panel history-library" aria-labelledby="watch-history-library-title">
+        <header class="console-panel-heading"><div><h2 id="watch-history-library-title">观看记录</h2><p id="watch-history-status" role="status" aria-live="polite">正在读取观看历史…</p></div><button type="button" class="console-button history-clear-button" id="watch-history-clear">清空记录</button></header>
+        <div class="history-filter-toolbar watch-history-toolbar" aria-label="观看历史筛选">
+          <div class="watch-history-filters">
+            <label><span>站点</span><select class="form-select" id="watch-history-site">${watchHistorySiteOptionsHTML()}</select></label>
+            <label><span>媒体类型</span><select class="form-select" id="watch-history-type"><option value="all">全部类型</option><option value="movie">电影</option><option value="episode">剧集</option><option value="series">剧集合集</option></select></label>
+            <label><span>时间</span><select class="form-select" id="watch-history-range"><option value="all">全部时间</option><option value="today">今天</option><option value="7d">最近 7 天</option><option value="30d">最近 30 天</option></select></label>
+          </div>
+          <div class="history-active-filter-row" id="watch-history-active-filter-row" hidden>
+            <div class="history-active-user-chip" id="watch-history-active-user-chip" hidden></div>
           </div>
         </div>
-      </header>
-      <div class="history-stats-kpi-bar" id="watch-history-stats-summary" aria-label="观看统计摘要"></div>
-      <div class="history-active-filter-row" id="watch-history-active-filter-row" hidden>
-        <div class="history-active-user-chip" id="watch-history-active-user-chip" hidden></div>
-      </div>
-      <div class="history-panel-body" id="watch-history-stats-body"></div>
-    </section>
-    <section class="console-panel history-library" aria-labelledby="watch-history-library-title">
-      <header class="console-panel-heading"><div><h2 id="watch-history-library-title">观看记录</h2><p id="watch-history-status" role="status" aria-live="polite">正在读取观看历史…</p></div><button type="button" class="console-button history-clear-button" id="watch-history-clear">清空记录</button></header>
-      <div class="history-filter-toolbar watch-history-toolbar" aria-label="观看历史筛选"><div class="watch-history-filters">
-        <label><span>站点</span><select class="form-select" id="watch-history-site">${watchHistorySiteOptionsHTML()}</select></label>
-        <label><span>媒体类型</span><select class="form-select" id="watch-history-type"><option value="all">全部类型</option><option value="movie">电影</option><option value="episode">剧集</option><option value="series">剧集合集</option></select></label>
-        <label><span>时间</span><select class="form-select" id="watch-history-range"><option value="all">全部时间</option><option value="today">今天</option><option value="7d">最近 7 天</option><option value="30d">最近 30 天</option></select></label>
-      </div></div>
-      <div class="watch-history-grid history-record-list" id="watch-history-grid" aria-label="观看历史列表" aria-busy="true"></div>
-      <div class="watch-history-more-wrap"><button type="button" class="console-button" id="watch-history-more" hidden>加载更多</button></div>
-    </section>
+        <div class="watch-history-grid history-record-list" id="watch-history-grid" aria-label="观看历史列表" aria-busy="true"></div>
+        <div class="watch-history-more-wrap"><button type="button" class="console-button" id="watch-history-more" hidden>加载更多</button></div>
+      </section>
+    </div>
+    <div class="history-tab-panel" id="watch-history-panel-stats" role="tabpanel" aria-labelledby="watch-history-tab-stats" hidden>
+      <section class="console-panel history-stats-panel" id="watch-history-stats-section" aria-labelledby="watch-history-stats-title">
+        <header class="console-panel-heading history-stats-heading">
+          <div><h2 id="watch-history-stats-title">账号观看统计</h2><p>按日 / 周 / 月 / 全量统计各账号播放次数、真实观看时长与后端分布。</p></div>
+          <div class="history-stats-controls">
+            <label class="history-search-field" for="watch-history-account-search">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+              <input type="search" id="watch-history-account-search" placeholder="搜索账号、后端域名或影片…" autocomplete="off" spellcheck="false" value="${esc(watchHistoryState.query || '')}">
+            </label>
+            <div class="history-period-tabs" role="tablist" aria-label="统计周期">
+              <button type="button" role="tab" class="history-period-tab" data-stats-period="day" aria-selected="false">日</button>
+              <button type="button" role="tab" class="history-period-tab" data-stats-period="week" aria-selected="false">周</button>
+              <button type="button" role="tab" class="history-period-tab" data-stats-period="month" aria-selected="false">月</button>
+              <button type="button" role="tab" class="history-period-tab" data-stats-period="all" aria-selected="true">全量</button>
+            </div>
+          </div>
+        </header>
+        <div class="history-stats-kpi-bar" id="watch-history-stats-summary" aria-label="观看统计摘要"></div>
+        <div class="history-panel-body" id="watch-history-stats-body"></div>
+      </section>
+    </div>
+    <div class="history-tab-panel" id="watch-history-panel-bans" role="tabpanel" aria-labelledby="watch-history-tab-bans" hidden>
+      <section class="console-panel history-bans-panel" id="watch-history-bans-section" aria-labelledby="watch-history-bans-title">
+        <header class="console-panel-heading">
+          <div><h2 id="watch-history-bans-title">观看封禁 <b class="history-count" id="watch-history-bans-count" role="status" aria-atomic="true">0</b></h2><p>按“用户名 + 后端域名”维度阻断播放，并自动关联封禁对应设备 ID 与会话 Token。</p></div>
+          <button type="button" class="console-button history-add-ban-btn" id="watch-history-bans-add">+ 添加封禁</button>
+        </header>
+        <div class="history-panel-body" id="watch-history-bans-body"></div>
+      </section>
+    </div>
     <div class="watch-history-detail-modal" id="watch-history-detail-modal" hidden>
       <div class="watch-history-detail-backdrop" data-watch-history-close></div>
       <div class="watch-history-detail-dialog" role="dialog" aria-modal="true" aria-labelledby="watch-history-detail-title" tabindex="-1">
@@ -2023,6 +2077,13 @@ function renderWatchHistory() {
       }
     });
   }
+  const workspaceNav = document.getElementById('watch-history-workspace-nav');
+  if (workspaceNav) {
+    workspaceNav.querySelectorAll('[data-history-tab]').forEach(btn => {
+      btn.addEventListener('click', () => watchHistorySetTab(btn.dataset.historyTab || 'history'));
+    });
+  }
+  watchHistorySetTab(watchHistoryState.activeTab || 'history');
   const statsSection = document.getElementById('watch-history-stats-section');
   if (statsSection) {
     statsSection.querySelectorAll('[data-stats-period]').forEach(tab => {

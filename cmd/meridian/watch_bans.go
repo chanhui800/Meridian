@@ -158,6 +158,33 @@ func ensureWatchBanSchema(ctx context.Context, conn *sql.Conn) error {
 	);
 	CREATE INDEX IF NOT EXISTS idx_watch_bans_host ON watch_bans(backend_host);
 	`)
+	if err != nil {
+		return err
+	}
+	return ensureWatchSessionWatchedMSColumn(ctx, conn)
+}
+
+func ensureWatchSessionWatchedMSColumn(ctx context.Context, conn *sql.Conn) error {
+	rows, err := conn.QueryContext(ctx, `PRAGMA table_info(watch_sessions)`)
+	if err != nil {
+		return err
+	}
+	hasWatchedMS := false
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if scanErr := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); scanErr == nil && name == "watched_ms" {
+			hasWatchedMS = true
+		}
+	}
+	_ = rows.Close()
+	if hasWatchedMS {
+		return nil
+	}
+	_, err = conn.ExecContext(ctx, `ALTER TABLE watch_sessions ADD COLUMN watched_ms INTEGER NOT NULL DEFAULT 0`)
 	return err
 }
 
@@ -1081,7 +1108,7 @@ func (d *DB) getWatchHistoryStatsAt(filter WatchHistoryStatsFilter, now time.Tim
 	d.watchHistoryWriteMu.RLock()
 	// #nosec G202 -- conditions contains only fixed SQL fragments; all values are bound parameters.
 	rows, err := d.db.Query(`SELECT ws.site_id, s.name, s.target_url, COALESCE(whs.source_address,''),
-		ws.media_item_id, ws.last_seen_at_ms, ws.stopped_at_ms, ws.completed, ws.position_ticks, ws.runtime_ticks,
+		ws.media_item_id, ws.started_at_ms, ws.last_seen_at_ms, ws.stopped_at_ms, ws.completed, ws.position_ticks, ws.runtime_ticks, ws.watched_ms,
 		COALESCE(NULLIF(ws.user_name, ''), su.user_name, ''), ws.device_id
 		FROM watch_sessions ws
 		JOIN media_items mi ON mi.id=ws.media_item_id
@@ -1114,11 +1141,11 @@ func (d *DB) getWatchHistoryStatsAt(filter WatchHistoryStatsFilter, now time.Tim
 
 	byUser := make(map[string]*userAgg)
 	for rows.Next() {
-		var siteID, mediaItemID, lastSeenAtMS, stoppedAtMS, positionTicks, runtimeTicks int64
+		var siteID, mediaItemID, startedAtMS, lastSeenAtMS, stoppedAtMS, positionTicks, runtimeTicks, watchedMS int64
 		var completed int
 		var siteName, targetURL, sourceAddr, userName, deviceID string
 		if err := rows.Scan(&siteID, &siteName, &targetURL, &sourceAddr,
-			&mediaItemID, &lastSeenAtMS, &stoppedAtMS, &completed, &positionTicks, &runtimeTicks,
+			&mediaItemID, &startedAtMS, &lastSeenAtMS, &stoppedAtMS, &completed, &positionTicks, &runtimeTicks, &watchedMS,
 			&userName, &deviceID); err != nil {
 			return WatchHistoryStatsResponse{}, err
 		}
@@ -1162,18 +1189,7 @@ func (d *DB) getWatchHistoryStatsAt(filter WatchHistoryStatsFilter, now time.Tim
 		if lastSeenAtMS > agg.lastSeenAtMS {
 			agg.lastSeenAtMS = lastSeenAtMS
 		}
-		var ticks int64
-		if positionTicks > 0 {
-			ticks = positionTicks
-			if runtimeTicks > 0 && ticks > runtimeTicks {
-				ticks = runtimeTicks
-			}
-		} else if completed == 1 && runtimeTicks > 0 {
-			ticks = runtimeTicks
-		}
-		if ticks > 0 {
-			agg.watchedSeconds += ticks / 10000000
-		}
+		agg.watchedSeconds += watchSessionWatchedSeconds(watchedMS, startedAtMS, lastSeenAtMS, positionTicks, runtimeTicks, completed == 1)
 		if stoppedAtMS == 0 && completed == 0 && lastSeenAtMS >= activeCutoffMS {
 			agg.activeCount++
 		}
@@ -1267,6 +1283,39 @@ func (d *DB) getWatchHistoryStatsAt(filter WatchHistoryStatsFilter, now time.Tim
 		Summary: summary,
 		Users:   users,
 	}, nil
+}
+
+func watchSessionWatchedSeconds(watchedMS, startedAtMS, lastSeenAtMS, positionTicks, runtimeTicks int64, completed bool) int64 {
+	if watchedMS > 0 {
+		return watchedMS / 1000
+	}
+	// Fallback for legacy rows recorded before incremental watched_ms existed:
+	// cap by the smaller of playback position and wall-clock session span when
+	// both exist so resumed/seeked legacy sessions do not inflate wildly.
+	var posSec int64
+	if positionTicks > 0 {
+		ticks := positionTicks
+		if runtimeTicks > 0 && ticks > runtimeTicks {
+			ticks = runtimeTicks
+		}
+		posSec = ticks / 10000000
+	} else if completed && runtimeTicks > 0 {
+		posSec = runtimeTicks / 10000000
+	}
+	wallSec := int64(0)
+	if startedAtMS > 0 && lastSeenAtMS > startedAtMS {
+		wallSec = (lastSeenAtMS - startedAtMS) / 1000
+	}
+	if posSec > 0 && wallSec > 0 && wallSec < posSec {
+		return wallSec
+	}
+	if posSec > 0 {
+		return posSec
+	}
+	if wallSec > 0 {
+		return wallSec
+	}
+	return 0
 }
 
 func (d *DB) ListWatchBanCandidates() (WatchBanCandidates, error) {

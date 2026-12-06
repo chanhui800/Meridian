@@ -265,3 +265,33 @@ test('watch history keeps a single add-ban button and single combobox pickers in
   assert.match(hostMenu.innerHTML, /欧洲多线节点/);
   assert.match(hostMenu.innerHTML, /北美备用节点/);
 });
+
+test('watch history workspace tabs switch cleanly between playback, stats, and bans panels', () => {
+  const sandbox = loadWatchHistorySandbox();
+  const makeBtn = tab => ({
+    dataset: { historyTab: tab },
+    attrs: {},
+    classes: new Set(),
+    setAttribute(k, v) { this.attrs[k] = v; },
+    classList: { toggle(c, on) { if (on) this._set.add(c); else this._set.delete(c); }, _set: new Set() },
+  });
+  const btns = [makeBtn('history'), makeBtn('stats'), makeBtn('bans')];
+  const panels = {
+    'watch-history-panel-history': { hidden: false },
+    'watch-history-panel-stats': { hidden: true },
+    'watch-history-panel-bans': { hidden: true },
+    'watch-history-workspace-nav': { querySelectorAll() { return btns; } },
+  };
+  sandbox.document.getElementById = id => panels[id] || null;
+
+  sandbox.watchHistorySetTab('stats');
+  assert.equal(panels['watch-history-panel-history'].hidden, true);
+  assert.equal(panels['watch-history-panel-stats'].hidden, false);
+  assert.equal(panels['watch-history-panel-bans'].hidden, true);
+  assert.equal(btns[1].attrs['aria-selected'], 'true');
+
+  sandbox.watchHistorySetTab('bans');
+  assert.equal(panels['watch-history-panel-bans'].hidden, false);
+  assert.equal(panels['watch-history-panel-stats'].hidden, true);
+  assert.equal(btns[2].attrs['aria-selected'], 'true');
+});

@@ -71,10 +71,14 @@ type watchHistoryEvent struct {
 	SessionHash     string
 	UpstreamItemID  string
 	EventType       string
-	ObservedAtMS    int64
-	PositionTicks   int64
-	RunTimeTicks    int64
-	PlayMethod      string
+	ObservedAtMS        int64
+	PositionTicks       int64
+	RunTimeTicks        int64
+	IsPaused            bool `json:"is_paused,omitempty"`
+	firstObservedAtMS   int64
+	firstObservedPaused bool
+	coalescedWatchedMS  int64
+	PlayMethod          string
 	MediaType       string
 	Title           string
 	OriginalTitle   string
@@ -468,6 +472,7 @@ type watchHistoryPlaybackPayload struct {
 	MediaSourceID  string                    `json:"MediaSourceId"`
 	PositionTicks  int64                     `json:"PositionTicks"`
 	RunTimeTicks   int64                     `json:"RunTimeTicks"`
+	IsPaused       bool                      `json:"IsPaused"`
 	PlayMethod     string                    `json:"PlayMethod"`
 	Item           *watchHistoryPlaybackItem `json:"Item"`
 	NowPlayingItem *watchHistoryPlaybackItem `json:"NowPlayingItem"`
@@ -1271,6 +1276,7 @@ func watchHistoryPlaybackEventFromCapture(capture *watchHistoryBodyCapture, site
 		ObservedAtMS:   observedAt.UnixMilli(),
 		PositionTicks:  payload.PositionTicks,
 		RunTimeTicks:   payload.RunTimeTicks,
+		IsPaused:       payload.IsPaused,
 		PlayMethod:     requestLogSafeText(payload.PlayMethod, 64),
 		SeasonNumber:   -1,
 		EpisodeNumber:  -1,
@@ -1374,6 +1380,7 @@ func decodeWatchHistoryPlaybackPayload(payloadBytes []byte) (watchHistoryPlaybac
 	var positionOK, runtimeOK bool
 	payload.PositionTicks, positionOK = parseTicks("PositionTicks")
 	payload.RunTimeTicks, runtimeOK = parseTicks("RunTimeTicks")
+	payload.IsPaused = isTruthyQueryParam(value("IsPaused"))
 	payload.PlayMethod = value("PlayMethod")
 	return payload, payload.ItemID != "" && positionOK && runtimeOK
 }
@@ -1481,6 +1488,7 @@ func watchHistoryLegacyProgressEvent(site Site, request *http.Request, trustedPr
 		ObservedAtMS:   observedAt.UnixMilli(),
 		PositionTicks:  positionTicks,
 		RunTimeTicks:   runtimeTicks,
+		IsPaused:       isTruthyQueryParam(watchHistoryQueryValue(request, "IsPaused")),
 		PlayMethod:     requestLogSafeText(watchHistoryQueryValue(request, "PlayMethod"), 64),
 		SeasonNumber:   -1,
 		EpisodeNumber:  -1,
@@ -1710,7 +1718,20 @@ func (d *DB) DroppedWatchHistory() uint64 {
 	return d.droppedWatchHistory.Load()
 }
 
+const watchHistoryMaxActiveStepMS = int64(120 * 1000)
+
 func mergeWatchHistoryEvents(current, candidate watchHistoryEvent) watchHistoryEvent {
+	if current.firstObservedAtMS == 0 {
+		current.firstObservedAtMS = current.ObservedAtMS
+		current.firstObservedPaused = current.IsPaused
+	}
+	candFirstObs := candidate.firstObservedAtMS
+	candFirstPaused := candidate.firstObservedPaused
+	if candFirstObs == 0 {
+		candFirstObs = candidate.ObservedAtMS
+		candFirstPaused = candidate.IsPaused
+	}
+	current.coalescedWatchedMS += candidate.coalescedWatchedMS
 	newer := candidate.ObservedAtMS > current.ObservedAtMS
 	identityNewer := candidate.ObservedAtMS >= current.ObservedAtMS
 	if candidate.SourceAddress != "" && (identityNewer || candidate.SourceKey == current.SourceKey) {
@@ -1719,13 +1740,23 @@ func mergeWatchHistoryEvents(current, candidate watchHistoryEvent) watchHistoryE
 		current.SourceAddress = ""
 	}
 	if newer {
+		if delta := candFirstObs - current.ObservedAtMS; !candFirstPaused && delta > 0 && delta <= watchHistoryMaxActiveStepMS {
+			current.coalescedWatchedMS += delta
+		}
 		current.EventType = candidate.EventType
 		current.ObservedAtMS = candidate.ObservedAtMS
 		current.PositionTicks = candidate.PositionTicks
 		current.RunTimeTicks = candidate.RunTimeTicks
+		current.IsPaused = candidate.IsPaused
 		if candidate.PlayMethod != "" {
 			current.PlayMethod = candidate.PlayMethod
 		}
+	} else if candidate.ObservedAtMS < current.firstObservedAtMS {
+		if delta := current.firstObservedAtMS - candidate.ObservedAtMS; !current.firstObservedPaused && delta > 0 && delta <= watchHistoryMaxActiveStepMS {
+			current.coalescedWatchedMS += delta
+		}
+		current.firstObservedAtMS = candFirstObs
+		current.firstObservedPaused = candFirstPaused
 	} else if candidate.ObservedAtMS == current.ObservedAtMS {
 		if candidate.EventType == "stopped" {
 			current.EventType = "stopped"
@@ -1931,6 +1962,16 @@ func (d *DB) writeWatchHistoryBatch(batch []watchHistoryEvent) (int, error) {
 		}
 		completed := sqliteBool(watchHistoryCompleted(event.PositionTicks, event.RunTimeTicks))
 		startedAtMS := event.ObservedAtMS
+		initialWatchedMS := event.coalescedWatchedMS
+		if event.firstObservedAtMS > 0 && event.firstObservedAtMS < startedAtMS {
+			startedAtMS = event.firstObservedAtMS
+		}
+		firstObsMS := event.firstObservedAtMS
+		firstObsPaused := event.firstObservedPaused
+		if firstObsMS == 0 {
+			firstObsMS = event.ObservedAtMS
+			firstObsPaused = event.IsPaused
+		}
 		if event.PlaySessionID != "" {
 			// A prior Agent binary (before stable watch-history digest keys or
 			// Controller canonicalization) may have inserted an active row for
@@ -1944,18 +1985,21 @@ func (d *DB) writeWatchHistoryBatch(batch []watchHistoryEvent) (int, error) {
 			if activeFloorMS < 0 {
 				activeFloorMS = 0
 			}
-			var legacyStarted sql.NullInt64
-			if err := tx.QueryRow(`SELECT MIN(started_at_ms) FROM watch_sessions
+			var legacyStarted, legacyWatched sql.NullInt64
+			if err := tx.QueryRow(`SELECT MIN(started_at_ms), SUM(watched_ms) FROM watch_sessions
 				WHERE site_id=? AND media_item_id=? AND play_session_id=? AND session_hash<>?
 					AND stopped_at_ms=0 AND completed=0
 					AND (client_stop_requested_at_ms=0 OR client_stop_requested_at_ms<?)
 					AND last_seen_at_ms>=? AND last_seen_at_ms<=?`,
 				event.SiteID, mediaItemID, event.PlaySessionID, event.SessionHash,
-				event.ObservedAtMS, activeFloorMS, event.ObservedAtMS).Scan(&legacyStarted); err != nil {
+				event.ObservedAtMS, activeFloorMS, event.ObservedAtMS).Scan(&legacyStarted, &legacyWatched); err != nil {
 				return 0, err
 			}
 			if legacyStarted.Valid && legacyStarted.Int64 > 0 && legacyStarted.Int64 < startedAtMS {
 				startedAtMS = legacyStarted.Int64
+			}
+			if legacyWatched.Valid && legacyWatched.Int64 > 0 {
+				initialWatchedMS += legacyWatched.Int64
 			}
 			if _, err := tx.Exec(`DELETE FROM watch_sessions
 				WHERE site_id=? AND media_item_id=? AND play_session_id=? AND session_hash<>?
@@ -1969,11 +2013,16 @@ func (d *DB) writeWatchHistoryBatch(batch []watchHistoryEvent) (int, error) {
 		}
 		_, err = tx.Exec(`INSERT INTO watch_sessions (
 			site_id, media_item_id, session_hash, started_at_ms, last_seen_at_ms, stopped_at_ms,
-			position_ticks, runtime_ticks, play_method, completed, user_name, user_id, client_name, device_id, device_name, play_session_id, token_ciphertext
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			position_ticks, runtime_ticks, watched_ms, play_method, completed, user_name, user_id, client_name, device_id, device_name, play_session_id, token_ciphertext
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(site_id, session_hash) DO UPDATE SET
 			media_item_id=excluded.media_item_id,
 			started_at_ms=MIN(watch_sessions.started_at_ms, excluded.started_at_ms),
+			watched_ms=watch_sessions.watched_ms + excluded.watched_ms + CASE
+				WHEN ?=0 AND ?>watch_sessions.last_seen_at_ms AND (?-watch_sessions.last_seen_at_ms)<=?
+				THEN (?-watch_sessions.last_seen_at_ms)
+				ELSE 0
+			END,
 			last_seen_at_ms=MAX(watch_sessions.last_seen_at_ms, excluded.last_seen_at_ms),
 			stopped_at_ms=CASE WHEN excluded.last_seen_at_ms>watch_sessions.last_seen_at_ms AND excluded.last_seen_at_ms>watch_sessions.client_stop_requested_at_ms THEN excluded.stopped_at_ms WHEN excluded.stopped_at_ms>0 AND excluded.last_seen_at_ms>=watch_sessions.last_seen_at_ms AND excluded.last_seen_at_ms>=watch_sessions.client_stop_requested_at_ms THEN MAX(watch_sessions.stopped_at_ms, excluded.stopped_at_ms) ELSE watch_sessions.stopped_at_ms END,
 			client_stop_requested_at_ms=CASE WHEN excluded.stopped_at_ms=0 AND excluded.last_seen_at_ms>watch_sessions.last_seen_at_ms AND excluded.last_seen_at_ms>watch_sessions.client_stop_requested_at_ms THEN 0 ELSE watch_sessions.client_stop_requested_at_ms END,
@@ -1990,7 +2039,8 @@ func (d *DB) writeWatchHistoryBatch(batch []watchHistoryEvent) (int, error) {
 			play_session_id=CASE WHEN excluded.last_seen_at_ms>=watch_sessions.last_seen_at_ms AND excluded.play_session_id<>'' THEN excluded.play_session_id ELSE watch_sessions.play_session_id END,
 			token_ciphertext=CASE WHEN excluded.last_seen_at_ms>=watch_sessions.last_seen_at_ms AND excluded.token_ciphertext<>'' THEN excluded.token_ciphertext ELSE watch_sessions.token_ciphertext END`,
 			event.SiteID, mediaItemID, event.SessionHash, startedAtMS, event.ObservedAtMS, stoppedAtMS,
-			event.PositionTicks, event.RunTimeTicks, event.PlayMethod, completed, event.UserName, event.UserID, event.ClientName, event.DeviceID, event.DeviceName, event.PlaySessionID, event.TokenCiphertext)
+			event.PositionTicks, event.RunTimeTicks, initialWatchedMS, event.PlayMethod, completed, event.UserName, event.UserID, event.ClientName, event.DeviceID, event.DeviceName, event.PlaySessionID, event.TokenCiphertext,
+			sqliteBool(firstObsPaused), firstObsMS, firstObsMS, watchHistoryMaxActiveStepMS, firstObsMS)
 		if err != nil {
 			return 0, err
 		}

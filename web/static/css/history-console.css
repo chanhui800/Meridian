@@ -265,6 +265,84 @@ body.console-shell #page-watch-history .history-console .watch-history-card-ban:
   border-color: rgba(225, 29, 72, 0.56);
   transform: translateY(-1px);
 }
+body.console-shell #page-watch-history .history-console .history-workspace-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px;
+  border-radius: 999px;
+  border: 1px solid var(--console-line);
+  background: var(--glass-surface-subtle, rgba(15, 23, 42, 0.04));
+  width: fit-content;
+  max-width: 100%;
+  overflow-x: auto;
+}
+body.console-shell #page-watch-history .history-console .history-workspace-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 36px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--console-muted);
+  font-size: 13.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
+}
+body.console-shell #page-watch-history .history-console .history-workspace-tab:hover {
+  color: var(--console-ink);
+}
+body.console-shell #page-watch-history .history-console .history-workspace-tab.is-active,
+body.console-shell #page-watch-history .history-console .history-workspace-tab[aria-selected="true"] {
+  color: #ffffff;
+  background: var(--glass-cta-gradient, linear-gradient(135deg, #4f46e5 0%, #2563eb 56%, #0d9488 100%));
+  box-shadow: 0 5px 14px rgba(79, 70, 229, 0.28);
+}
+body.console-shell #page-watch-history .history-console .history-tab-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.5;
+  background: rgba(15, 23, 42, 0.08);
+  color: var(--console-ink);
+  font-variant-numeric: tabular-nums;
+}
+body.console-shell #page-watch-history .history-console .history-tab-badge.is-live {
+  background: rgba(16, 185, 129, 0.16);
+  color: #059669;
+}
+body.console-shell #page-watch-history .history-console .history-tab-badge.is-danger {
+  background: rgba(225, 29, 72, 0.14);
+  color: var(--console-danger);
+}
+body.console-shell #page-watch-history .history-console .history-workspace-tab.is-active .history-tab-badge {
+  background: rgba(255, 255, 255, 0.22);
+  color: #ffffff;
+}
+body.console-shell #page-watch-history .history-console .history-tab-panel {
+  display: grid;
+  gap: 18px;
+}
+body.console-shell #page-watch-history .history-console .history-tab-panel[hidden] {
+  display: none;
+}
+body.console-shell #page-watch-history .history-console .history-live-pulse {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 8px;
+  border-radius: 50%;
+  background: #10b981;
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.22);
+  vertical-align: middle;
+}
 body.console-shell #page-watch-history .history-console .history-panel-body {
   padding: 18px 22px 22px;
 }
@@ -909,6 +987,16 @@ body.console-shell #page-watch-history .history-console .console-button.is-dange
   border-color: var(--console-danger);
 }
 @media (max-width: 768px) {
+  body.console-shell #page-watch-history .history-console .history-workspace-nav {
+    width: 100%;
+    justify-content: space-between;
+  }
+  body.console-shell #page-watch-history .history-console .history-workspace-tab {
+    flex: 1 1 auto;
+    justify-content: center;
+    padding: 0 10px;
+    font-size: 13px;
+  }
   body.console-shell #page-watch-history .history-console .history-panel-body {
     padding: 14px 16px 18px;
   }

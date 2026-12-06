@@ -258,9 +258,10 @@ func TestWatchHistoryStatsPeriodsAndAccountSearch(t *testing.T) {
 		{404, 304, thisMonthMS, 900 * 10000000, "bob", "dev-b1"},
 	}
 	for _, s := range sessions {
-		if _, err := app.db.db.Exec(`INSERT INTO watch_sessions(id,site_id,media_item_id,session_hash,started_at_ms,last_seen_at_ms,stopped_at_ms,position_ticks,runtime_ticks,completed,user_name,device_id)
-			VALUES(?,?,?,'sh-'||?,?,?,?,?,36000000000,1,?,?)`,
-			s.id, siteID, s.media, s.id, s.seenMS-60_000, s.seenMS, s.seenMS, s.pos, s.user, s.dev); err != nil {
+		watchedMS := s.pos / 10_000
+		if _, err := app.db.db.Exec(`INSERT INTO watch_sessions(id,site_id,media_item_id,session_hash,started_at_ms,last_seen_at_ms,stopped_at_ms,position_ticks,runtime_ticks,watched_ms,completed,user_name,device_id)
+			VALUES(?,?,?,'sh-'||?,?,?,?,?,36000000000,?,1,?,?)`,
+			s.id, siteID, s.media, s.id, s.seenMS-watchedMS, s.seenMS, s.seenMS, s.pos, watchedMS, s.user, s.dev); err != nil {
 			t.Fatalf("insert session %d: %v", s.id, err)
 		}
 	}
@@ -437,5 +438,97 @@ func TestSystemUpdateForceRefreshBypassesCache(t *testing.T) {
 	u, _ := url.Parse("https://Origin.Example.com:8920/emby")
 	if got := watchBanHostFromURL(u); got != "origin.example.com" {
 		t.Fatalf("watchBanHostFromURL = %q, want origin.example.com", got)
+	}
+}
+
+func TestWatchHistoryIncrementalWatchedDurationIgnoresSeekResumeAndPause(t *testing.T) {
+	app := newTestApp(t)
+	site, err := app.db.CreateSite("Duration Site", freePort(t), "https://dur.example.com", "passthrough", "", "", "", 0, 0)
+	if err != nil {
+		t.Fatalf("create site: %v", err)
+	}
+	base := time.Date(2026, time.December, 6, 12, 0, 0, 0, time.UTC)
+	sessHash := strings.Repeat("a", 64)
+
+	// Simulate resuming at 01:30:00 (5400s), playing 30s (3 x 10s syncs),
+	// seeking forward to 01:55:00 (6900s) during the 4th 10s interval,
+	// pausing (IsPaused=true) for 20s, idling 10m (>120s gap), then playing 10s more.
+	// True active playback duration = 10 + 10 + 10 + 10 (seek step) + 0 (paused) + 0 (10m gap) + 10 = 50s!
+	steps := []struct {
+		offset time.Duration
+		posSec int64
+		paused bool
+		etype  string
+	}{
+		{0, 5400, false, "start"},
+		{10 * time.Second, 5410, false, "progress"},
+		{20 * time.Second, 5420, false, "progress"},
+		{30 * time.Second, 5430, false, "progress"},
+		{40 * time.Second, 6900, false, "progress"},             // big seek forward; only 10s wall time elapsed
+		{60 * time.Second, 6900, true, "progress"},              // paused: must add 0
+		{11 * time.Minute, 6900, false, "progress"},             // resumed after 10m gap (>120s): must add 0
+		{11*time.Minute + 10*time.Second, 6910, false, "stopped"}, // 10s active step before stop
+	}
+	for _, st := range steps {
+		app.db.EnqueueWatchHistory(watchHistoryEvent{
+			SiteID:         site.ID,
+			SessionHash:    sessHash,
+			UpstreamItemID: "movie-dur-1",
+			EventType:      st.etype,
+			ObservedAtMS:   base.Add(st.offset).UnixMilli(),
+			PositionTicks:  st.posSec * 10_000_000,
+			RunTimeTicks:   7200 * 10_000_000,
+			IsPaused:       st.paused,
+			MediaType:      "movie",
+			Title:          "Duration Test Movie",
+			UserName:       "alice",
+			DeviceID:       "dev-dur-1",
+		})
+		if err := app.db.flushDynamicObservations(); err != nil {
+			t.Fatalf("flush step %v: %v", st.offset, err)
+		}
+	}
+
+	stats, err := app.db.getWatchHistoryStatsAt(WatchHistoryStatsFilter{Period: "all"}, base.Add(12*time.Minute))
+	if err != nil {
+		t.Fatalf("stats: %v", err)
+	}
+	if len(stats.Users) != 1 {
+		t.Fatalf("expected 1 user, got %+v", stats.Users)
+	}
+	if stats.Users[0].WatchedSeconds != 50 {
+		t.Fatalf("expected exact incremental watched_seconds=50 (ignoring 90m resume, seek jump, pause & 10m idle), got %d", stats.Users[0].WatchedSeconds)
+	}
+	if stats.Summary.TotalWatchedSeconds != 50 {
+		t.Fatalf("summary total_watched_seconds = %d, want 50", stats.Summary.TotalWatchedSeconds)
+	}
+
+	// Also verify batch coalescing (multiple steps flushed together in a single batch).
+	batchHash := strings.Repeat("b", 64)
+	for i := 0; i < 4; i++ {
+		app.db.EnqueueWatchHistory(watchHistoryEvent{
+			SiteID:         site.ID,
+			SessionHash:    batchHash,
+			UpstreamItemID: "movie-dur-2",
+			EventType:      "progress",
+			ObservedAtMS:   base.Add(time.Duration(i*15) * time.Second).UnixMilli(),
+			PositionTicks:  int64(3600+i*15) * 10_000_000,
+			RunTimeTicks:   7200 * 10_000_000,
+			IsPaused:       false,
+			MediaType:      "movie",
+			Title:          "Coalesced Movie",
+			UserName:       "bob",
+			DeviceID:       "dev-dur-2",
+		})
+	}
+	if err := app.db.flushDynamicObservations(); err != nil {
+		t.Fatalf("flush coalesced: %v", err)
+	}
+	stats2, err := app.db.getWatchHistoryStatsAt(WatchHistoryStatsFilter{Period: "all", Query: "bob"}, base.Add(12*time.Minute))
+	if err != nil {
+		t.Fatalf("stats bob: %v", err)
+	}
+	if len(stats2.Users) != 1 || stats2.Users[0].WatchedSeconds != 45 {
+		t.Fatalf("expected coalesced bob watched_seconds=45 (3x15s), got %+v", stats2.Users)
 	}
 }
