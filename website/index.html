@@ -7,7 +7,7 @@
   <title>Meridian · Emby / Jellyfin 多站点反向代理与节点调度</title>
   <meta name="description" content="Meridian 为 Emby / Jellyfin 提供固定回源与通用反代、HTTP/2 入站与回源、播放地址改写、观看历史、实时趋势与 TLS 证书，并通过 Agent 扩展多节点入口。">
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
-  <link rel="stylesheet" href="style.css?v=1.11.22">
+  <link rel="stylesheet" href="style.css?v=1.11.23">
 </head>
 <body>
   <a class="skip-link" href="#top">跳至正文内容</a>
@@ -26,7 +26,7 @@
           <path d="M9 28 L15 13 L19 21 L23 15 L31 28" fill="none" stroke="#fff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
         </svg>
         <span>Meridian</span>
-        <span class="brand-version">v1.11.22</span>
+        <span class="brand-version">v1.11.23</span>
       </a>
       <nav class="nav-links" aria-label="页面导航">
         <a href="#features">功能</a>
@@ -57,14 +57,14 @@
   <main id="top">
     <section class="hero">
       <div class="hero-inner">
-        <a class="hero-badge" href="https://github.com/chanhui800/Meridian/releases/tag/v1.11.22" target="_blank" rel="noopener"><span class="dot"></span>v1.11.22 已发布</a>
+        <a class="hero-badge" href="https://github.com/chanhui800/Meridian/releases/tag/v1.11.23" target="_blank" rel="noopener"><span class="dot"></span>v1.11.23 已发布</a>
         <h1>Emby / Jellyfin 多站点反向代理<br><span class="hero-title-accent">与边缘节点调度面板</span></h1>
         <p class="hero-sub">固定回源与通用反代两种模式，原生支持 HTTP/2 入站与回源，把站点入口、播放改写、观看历史、实时趋势、TLS 证书与边缘节点收进同一套面板。</p>
         <div class="hero-actions">
           <a class="btn btn-primary" href="#install">快速开始</a>
-          <a class="btn btn-ghost" href="https://github.com/chanhui800/Meridian/releases/tag/v1.11.22" target="_blank" rel="noopener">下载正式版</a>
+          <a class="btn btn-ghost" href="https://github.com/chanhui800/Meridian/releases/tag/v1.11.23" target="_blank" rel="noopener">下载正式版</a>
         </div>
-        <p class="release-overview">本次更新：全面支持 HTTP/2 入站与回源及协议日志诊断，全新 Apple-Glass 面板视觉与双层实时趋势图，增强用户/来源名称识别与 Agent 升级观影历史防重。</p>
+        <p class="release-overview">本次更新：观看历史新增账号封禁管理、增量活跃观看时长统计与三标签页工作区，面板检查更新支持强制刷新，并优化 Agent 配置哈希稳定性与 CI/Release 并行构建流程。</p>
         <div class="hero-stats">
           <div><strong>HTTP/2 + 双模式</strong><span>固定线路或客户端路径指定回源，全链路 H2 加速</span></div>
           <div><strong>边缘节点调度</strong><span>一台 Controller 统一管理多台 Linux Agent</span></div>
@@ -72,7 +72,7 @@
         </div>
       </div>
       <div class="hero-shot">
-        <div class="browser-bar"><span></span><span></span><span></span><em>meridian · 仪表盘 · v1.11.22</em></div>
+        <div class="browser-bar"><span></span><span></span><span></span><em>meridian · 仪表盘 · v1.11.23</em></div>
         <img src="images/dashboard.png" alt="Meridian 新版 Apple-Glass 仪表盘界面" width="1440" height="1040" loading="eager">
       </div>
     </section>
@@ -315,7 +315,7 @@
       </div>
       <div class="install-actions">
         <a class="btn btn-primary" href="https://github.com/chanhui800/Meridian#readme" target="_blank" rel="noopener">阅读完整文档</a>
-        <a class="btn btn-ghost" href="https://github.com/chanhui800/Meridian/releases/tag/v1.11.22" target="_blank" rel="noopener">Release 与校验文件</a>
+        <a class="btn btn-ghost" href="https://github.com/chanhui800/Meridian/releases/tag/v1.11.23" target="_blank" rel="noopener">Release 与校验文件</a>
       </div>
     </section>
   </main>
@@ -344,6 +344,6 @@
     <img id="lightboxImg" alt="">
   </div>
 
-  <script src="app-v1.11.22.js"></script>
+  <script src="app-v1.11.23.js"></script>
 </body>
 </html>
