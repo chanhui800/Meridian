@@ -27,7 +27,8 @@ findings.md
 progress.md
 task_plan.md
 AGENTS.md
-docs/images
+docs
+*.md
 tests
 *.log
 *.mrbak

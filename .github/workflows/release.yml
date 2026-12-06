@@ -88,13 +88,16 @@ jobs:
             --repo "$GITHUB_REPOSITORY" --sha "$(git rev-parse HEAD)" \
             --policy .github/codeql-reviewed-alerts.json
 
-
   build:
     needs: verify
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [linux-amd64, linux-arm64, desktop]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -104,52 +107,64 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Build release binaries
+      - name: Build release binaries (${{ matrix.target }})
         env:
           CGO_ENABLED: 0
           RELEASE_TAG: ${{ needs.verify.outputs.release_tag }}
+          BUILD_TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          build() {
-            local goos="$1" goarch="$2" suffix="$3"
-            echo "Building ${goos}/${goarch} -> meridian-${suffix}"
+          mkdir -p release-artifacts
+          build_bin() {
+            local goos="$1" goarch="$2" mode="$3" output="$4"
+            echo "Building ${goos}/${goarch} (${mode}) -> ${output}"
             GOOS="${goos}" GOARCH="${goarch}" go build -trimpath -buildvcs=false \
-              -ldflags="-s -w -X main.appVersion=${RELEASE_TAG} -X main.buildMode=controller" \
-              -o "meridian-${suffix}" ./cmd/meridian
+              -ldflags="-s -w -X main.appVersion=${RELEASE_TAG} -X main.buildMode=${mode}" \
+              -o "release-artifacts/${output}" ./cmd/meridian
           }
-          build linux amd64 linux-amd64
-          build linux arm64 linux-arm64
-          GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false \
-            -ldflags="-s -w -X main.appVersion=${RELEASE_TAG} -X main.buildMode=agent" \
-            -o meridian-agent-linux-amd64 ./cmd/meridian
-          GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false \
-            -ldflags="-s -w -X main.appVersion=${RELEASE_TAG} -X main.buildMode=agent" \
-            -o meridian-agent-linux-arm64 ./cmd/meridian
-          build windows amd64 windows-amd64.exe
-          build darwin amd64 darwin-amd64
-          build darwin arm64 darwin-arm64
+          case "$BUILD_TARGET" in
+            linux-amd64)
+              build_bin linux amd64 controller meridian-linux-amd64
+              build_bin linux amd64 agent meridian-agent-linux-amd64
+              cp install.sh release-artifacts/install.sh
+              ;;
+            linux-arm64)
+              build_bin linux arm64 controller meridian-linux-arm64
+              build_bin linux arm64 agent meridian-agent-linux-arm64
+              ;;
+            desktop)
+              build_bin windows amd64 controller meridian-windows-amd64.exe
+              build_bin darwin amd64 controller meridian-darwin-amd64
+              build_bin darwin arm64 controller meridian-darwin-arm64
+              ;;
+            *)
+              echo "Unknown build target: $BUILD_TARGET" >&2
+              exit 1
+              ;;
+          esac
 
       - name: Verify release binary metadata
+        if: matrix.target == 'linux-amd64'
         env:
           RELEASE_TAG: ${{ needs.verify.outputs.release_tag }}
         run: |
           set -euo pipefail
-          test "$(./meridian-linux-amd64 --version)" = "$RELEASE_TAG"
-          test "$(./meridian-linux-amd64 --build-mode)" = "controller"
-          test "$(./meridian-agent-linux-amd64 --version)" = "$RELEASE_TAG"
-          test "$(./meridian-agent-linux-amd64 --build-mode)" = "agent"
+          test "$(./release-artifacts/meridian-linux-amd64 --version)" = "$RELEASE_TAG"
+          test "$(./release-artifacts/meridian-linux-amd64 --build-mode)" = "controller"
+          test "$(./release-artifacts/meridian-agent-linux-amd64 --version)" = "$RELEASE_TAG"
+          test "$(./release-artifacts/meridian-agent-linux-amd64 --build-mode)" = "agent"
 
       - name: Install and upgrade the release binary on Linux
+        if: matrix.target == 'linux-amd64'
         env:
           RELEASE_TAG: ${{ needs.verify.outputs.release_tag }}
-        run: bash tests/release_install_smoke_test.sh "$RELEASE_TAG" ./meridian-linux-amd64 v1.11.9
+        run: bash tests/release_install_smoke_test.sh "$RELEASE_TAG" ./release-artifacts/meridian-linux-amd64 v1.11.9
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: meridian-release-binaries
-          path: |
-            meridian-*
-            install.sh
+          name: meridian-release-${{ matrix.target }}
+          path: release-artifacts
+          if-no-files-found: error
 
   release:
     needs: [verify, build, docker]
@@ -170,7 +185,23 @@ jobs:
 
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: meridian-release-binaries
+          pattern: meridian-release-*
+          merge-multiple: true
+
+      - name: Verify release artifact inventory
+        run: |
+          set -euo pipefail
+          for artifact in \
+            meridian-linux-amd64 \
+            meridian-linux-arm64 \
+            meridian-agent-linux-amd64 \
+            meridian-agent-linux-arm64 \
+            meridian-windows-amd64.exe \
+            meridian-darwin-amd64 \
+            meridian-darwin-arm64 \
+            install.sh; do
+            test -s "$artifact" || { echo "Missing release artifact: $artifact" >&2; exit 1; }
+          done
 
       - name: Generate checksums
         run: sha256sum meridian-* install.sh > SHA256SUMS
@@ -284,7 +315,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.verify.outputs.release_commit }}
-          fetch-depth: 0
 
       - name: Check whether this is the newest successful release
         id: newest
