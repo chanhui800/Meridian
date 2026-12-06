@@ -116,7 +116,7 @@
         },
         {
           "path": "cmd/meridian/request_diagnostics.go",
-          "sha256": "88f9293efa862efae2238b6ca28d9a5b9ab53ac823c4d493a4ffa9cea08d8d95"
+          "sha256": "bdc2f58649c3ad74f94bb9a3053ebba9894cc501690aabfef87695137d18f755"
         },
         {
           "path": "cmd/meridian/request_protocol_test.go",
@@ -190,7 +190,7 @@
       "files": [
         {
           "path": "cmd/meridian/account_retention.go",
-          "sha256": "5d6c43755a6d59983ba63677efdd9df6e403f0f94b4c2b4d5ea6802a15a6bb71"
+          "sha256": "770c41a6b8e9e81c7f8943a403f19e90b7ecf6dbdba4fd5e7117bb959731e43b"
         },
         {
           "path": "cmd/meridian/account_repository.go",
@@ -198,7 +198,7 @@
         },
         {
           "path": "cmd/meridian/account_retention_test.go",
-          "sha256": "78e45c917dc9ed3753ba24040a3343e1227a385e55c2662324995c62c7fb5693"
+          "sha256": "d9a68b2e5b48aa41aa20feea968d0ef13caff52e45737d3b9b746cfcbf77cea6"
         },
         {
           "path": "cmd/meridian/main_test.go",
