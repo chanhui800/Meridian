@@ -9,7 +9,7 @@
 
 Meridian 是面向 Emby 和 Jellyfin 的多站点反向代理与节点调度面板，同时支持在请求路径中指定目标的通用 HTTP(S) 反代。它把站点入口、备用线路、播放地址改写、流量统计、请求日志、观看历史、TLS 和可选的边缘 Agent 放在一个控制面板里。
 
-当前正式版为 [v1.11.23](https://github.com/chanhui800/Meridian/releases/tag/v1.11.23)，安装文件和 `SHA256SUMS` 可从 Release 获取，变化见 [v1.11.23 发布说明](docs/releases/v1.11.23.md)。节点调度按站点启用，未启用的站点继续使用原面板入口。
+当前正式版为 [v1.11.24](https://github.com/chanhui800/Meridian/releases/tag/v1.11.24)，安装文件和 `SHA256SUMS` 可从 Release 获取，变化见 [v1.11.24 发布说明](docs/releases/v1.11.24.md)。节点调度按站点启用，未启用的站点继续使用原面板入口。
 
 ## 仓库结构
 
@@ -347,7 +347,7 @@ v1.11.12 Agent 的监听范围跟随 DNS 发布策略，所有调度站点共用
 
 正式版本、校验文件和变更说明见 [GitHub Releases](https://github.com/chanhui800/Meridian/releases)。固定版本镜像格式为 `ghcr.io/chanhui800/meridian:<版本号>`，`latest` 只指向最新成功的正式 Release。
 
-v1.11.23 在观看历史中新增账号封禁管理、账号观看统计（含增量活跃观看时长与按周期检索）并重构为三标签页工作区，面板检查更新支持强制刷新，同时优化 Agent 保活/媒体库配置哈希稳定性与 CI/Release 并行构建流水线。完整变化见 [v1.11.23 发布说明](docs/releases/v1.11.23.md)。
+v1.11.24 在观看历史中新增账号封禁管理、账号观看统计（含增量活跃观看时长与按周期检索）并重构为三标签页工作区，面板检查更新支持强制刷新，同时优化 Agent 保活/媒体库配置哈希稳定性与 CI/Release 并行构建流水线。完整变化见 [v1.11.24 发布说明](docs/releases/v1.11.24.md)。
 
 v1.11.22 新增 HTTP/2 入站/回源支持与协议诊断日志，重构管理面板为 Apple-Glass 视觉风格并升级双层实时趋势图与 2 秒就地刷新，增强登录用户名与通用反代来源名称识别及 Agent 升级观看历史会话去重，并完成全项目安全与稳定性加固。数据库维持 schema 65（兼容增量补全用户与来源展示列）。完整变化见 [v1.11.22 发布说明](docs/releases/v1.11.22.md)。
 
