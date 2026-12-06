@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -61,6 +62,7 @@ type AgentWatchBanRule struct {
 type AgentWatchBanPolicy struct {
 	Version  int                 `json:"version"`
 	Revision int64               `json:"revision"`
+	TokenKey string              `json:"token_key,omitempty"`
 	Hash     string              `json:"hash,omitempty"`
 	Rules    []AgentWatchBanRule `json:"rules,omitempty"`
 }
@@ -82,10 +84,12 @@ type watchBanHostBucket struct {
 }
 
 type watchBanSnapshot struct {
-	revision int64
-	hash     string
-	byHost   map[string]*watchBanHostBucket
-	rules    []AgentWatchBanRule
+	revision    int64
+	tokenKey    []byte
+	tokenKeyHex string
+	hash        string
+	byHost      map[string]*watchBanHostBucket
+	rules       []AgentWatchBanRule
 }
 
 type WatchHistoryStatsFilter struct {
@@ -237,16 +241,39 @@ func watchBanHostFromURL(target *url.URL) string {
 	return normalizeWatchBanBackendHost(target.Hostname())
 }
 
-// watchBanTokenHash hashes an Emby/Jellyfin access token with a fixed domain
-// separator so Controller and Edge Agents produce identical digests without
-// sharing the Controller's JWT secret or storing raw tokens.
-func watchBanTokenHash(token string) string {
+// controllerWatchBanTokenKey derives a dedicated 32-byte HMAC key from the
+// Controller's jwtSecret so watch-ban token digests are keyed without ever
+// sharing jwtSecret directly with Edge Agents.
+func controllerWatchBanTokenKey() []byte {
+	mac := hmac.New(sha256.New, jwtSecret)
+	_, _ = mac.Write([]byte("meridian-watch-ban-token-key-v1"))
+	return mac.Sum(nil)
+}
+
+func decodeWatchBanTokenKey(raw string) ([]byte, string) {
+	normalized := normalizeWatchBanTokenHash(raw)
+	if normalized == "" {
+		return nil, ""
+	}
+	decoded, err := hex.DecodeString(normalized)
+	if err != nil || len(decoded) != sha256.Size {
+		return nil, ""
+	}
+	return decoded, normalized
+}
+
+// watchBanTokenHashWithKey computes a keyed HMAC-SHA256 digest of an
+// Emby/Jellyfin access token so Controller and Edge Agents produce identical
+// digests without storing raw tokens or exposing the Controller's JWT secret.
+func watchBanTokenHashWithKey(key []byte, token string) string {
 	token = strings.TrimSpace(token)
-	if token == "" || len(token) > watchHistoryMaxTokenBytes || strings.ContainsAny(token, "\r\n") {
+	if len(key) == 0 || token == "" || len(token) > watchHistoryMaxTokenBytes || strings.ContainsAny(token, "\r\n") {
 		return ""
 	}
-	sum := sha256.Sum256([]byte("meridian-watch-ban-token-v1\x00" + token))
-	return hex.EncodeToString(sum[:])
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte("meridian-watch-ban-token-v1\x00"))
+	_, _ = mac.Write([]byte(token))
+	return hex.EncodeToString(mac.Sum(nil))
 }
 
 func normalizeWatchBanStringList(values []string, maxBytes int, normalize func(string) string) []string {
@@ -317,6 +344,7 @@ func computeWatchBanPolicyHash(policy *AgentWatchBanPolicy) string {
 	canonical := AgentWatchBanPolicy{
 		Version:  policy.Version,
 		Revision: policy.Revision,
+		TokenKey: policy.TokenKey,
 		Rules:    policy.Rules,
 	}
 	encoded, err := json.Marshal(canonical)
@@ -327,9 +355,15 @@ func computeWatchBanPolicyHash(policy *AgentWatchBanPolicy) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func buildWatchBanSnapshot(revision int64, rules []AgentWatchBanRule, banIDs []int64) *watchBanSnapshot {
+func buildWatchBanSnapshot(revision int64, tokenKey []byte, rules []AgentWatchBanRule, banIDs []int64) *watchBanSnapshot {
 	if revision < 0 {
 		revision = 0
+	}
+	var keyCopy []byte
+	var keyHex string
+	if len(tokenKey) == sha256.Size {
+		keyCopy = append([]byte(nil), tokenKey...)
+		keyHex = hex.EncodeToString(keyCopy)
 	}
 	cleanRules := make([]AgentWatchBanRule, 0, len(rules))
 	byHost := make(map[string]*watchBanHostBucket)
@@ -399,13 +433,16 @@ func buildWatchBanSnapshot(revision int64, rules []AgentWatchBanRule, banIDs []i
 	policy := &AgentWatchBanPolicy{
 		Version:  1,
 		Revision: revision,
+		TokenKey: keyHex,
 		Rules:    cleanRules,
 	}
 	return &watchBanSnapshot{
-		revision: revision,
-		hash:     computeWatchBanPolicyHash(policy),
-		byHost:   byHost,
-		rules:    cleanRules,
+		revision:    revision,
+		tokenKey:    keyCopy,
+		tokenKeyHex: keyHex,
+		hash:        computeWatchBanPolicyHash(policy),
+		byHost:      byHost,
+		rules:       cleanRules,
 	}
 }
 
@@ -456,7 +493,7 @@ func (d *DB) reloadWatchBanSnapshotLocked(bumpRevision bool) error {
 		rev++
 	}
 	d.watchBanRevision.Store(rev)
-	d.watchBans.Store(buildWatchBanSnapshot(rev, rules, banIDs))
+	d.watchBans.Store(buildWatchBanSnapshot(rev, controllerWatchBanTokenKey(), rules, banIDs))
 	return nil
 }
 
@@ -466,7 +503,11 @@ func (d *DB) currentAgentWatchBanPolicy() *AgentWatchBanPolicy {
 	}
 	snap := d.watchBans.Load()
 	if snap == nil {
-		policy := &AgentWatchBanPolicy{Version: 1, Revision: 1}
+		var keyHex string
+		if !d.edgeEphemeral {
+			keyHex = hex.EncodeToString(controllerWatchBanTokenKey())
+		}
+		policy := &AgentWatchBanPolicy{Version: 1, Revision: 1, TokenKey: keyHex}
 		policy.Hash = computeWatchBanPolicyHash(policy)
 		return policy
 	}
@@ -475,6 +516,7 @@ func (d *DB) currentAgentWatchBanPolicy() *AgentWatchBanPolicy {
 	return &AgentWatchBanPolicy{
 		Version:  1,
 		Revision: snap.revision,
+		TokenKey: snap.tokenKeyHex,
 		Hash:     snap.hash,
 		Rules:    rulesCopy,
 	}
@@ -494,8 +536,9 @@ func applyAgentWatchBanPolicy(database *DB, policy *AgentWatchBanPolicy) {
 	if current != nil && current.revision == policy.Revision && current.hash == policy.Hash {
 		return
 	}
+	tokenKey, _ := decodeWatchBanTokenKey(policy.TokenKey)
 	database.watchBanRevision.Store(policy.Revision)
-	database.watchBans.Store(buildWatchBanSnapshot(policy.Revision, policy.Rules, nil))
+	database.watchBans.Store(buildWatchBanSnapshot(policy.Revision, tokenKey, policy.Rules, nil))
 }
 
 func (d *DB) watchBanPolicyNeedsRefresh(report NodeReport) bool {
@@ -628,7 +671,7 @@ func (d *DB) CreateWatchBan(req WatchBanCreateRequest) (WatchBanEntry, error) {
 		}
 		if sTokenCipher != "" {
 			if plain, decErr := decryptWatchHistoryToken(sTokenCipher); decErr == nil {
-				if h := watchBanTokenHash(plain); h != "" {
+				if h := watchBanTokenHashWithKey(controllerWatchBanTokenKey(), plain); h != "" {
 					seedTokenHashes = append(seedTokenHashes, h)
 				}
 			}
@@ -685,7 +728,7 @@ func (d *DB) CreateWatchBan(req WatchBanCreateRequest) (WatchBanEntry, error) {
 			}
 			if rowTokenCipher != "" {
 				if plain, decErr := decryptWatchHistoryToken(rowTokenCipher); decErr == nil {
-					if h := watchBanTokenHash(plain); h != "" {
+					if h := watchBanTokenHashWithKey(controllerWatchBanTokenKey(), plain); h != "" {
 						seedTokenHashes = append(seedTokenHashes, h)
 					}
 				}
@@ -972,7 +1015,7 @@ func (d *DB) matchWatchBanRequest(siteID int64, sourceKey string, backendHosts [
 	}
 	userID = normalizeEmbyUserID(userID)
 	deviceID := normalizeWatchBanDeviceID(creds.deviceID)
-	tokenHash := watchBanTokenHash(creds.token)
+	tokenHash := watchBanTokenHashWithKey(snap.tokenKey, creds.token)
 
 	for _, bucket := range buckets {
 		var matched *watchBanRuleIndex
