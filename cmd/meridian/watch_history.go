@@ -2408,6 +2408,9 @@ func (d *DB) clearWatchHistoryRows(siteID int64) error {
 		)`); err != nil {
 			return err
 		}
+		if err := pruneOrphanedSiteUserIdentitiesTx(tx, siteID); err != nil {
+			return err
+		}
 	} else {
 		if _, err := tx.Exec("DELETE FROM watch_history_inbox"); err != nil {
 			return err
@@ -2434,8 +2437,30 @@ func (d *DB) clearWatchHistoryRows(siteID int64) error {
 		if _, err := tx.Exec("DELETE FROM tmdb_cache"); err != nil {
 			return err
 		}
+		if err := pruneOrphanedSiteUserIdentitiesTx(tx, 0); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
+}
+
+func pruneOrphanedSiteUserIdentitiesTx(tx *sql.Tx, siteID int64) error {
+	if tx == nil {
+		return nil
+	}
+	const orphanCondition = `NOT EXISTS (
+		SELECT 1 FROM watch_sessions ws WHERE ws.site_id=site_user_identities.site_id
+			AND CASE WHEN length(ws.user_id) IN (32, 36) AND length(replace(ws.user_id,'-',''))=32 THEN lower(replace(ws.user_id,'-','')) ELSE ws.user_id END=site_user_identities.user_id
+	) AND NOT EXISTS (
+		SELECT 1 FROM request_logs rl WHERE rl.site_id=site_user_identities.site_id
+			AND rl.source_key=site_user_identities.source_key AND rl.user_id=site_user_identities.user_id
+	)`
+	if siteID > 0 {
+		_, err := tx.Exec(`DELETE FROM site_user_identities WHERE site_id=? AND `+orphanCondition, siteID)
+		return err
+	}
+	_, err := tx.Exec(`DELETE FROM site_user_identities WHERE ` + orphanCondition)
+	return err
 }
 
 func (d *DB) deleteWatchHistoryRow(historyID int64) error {

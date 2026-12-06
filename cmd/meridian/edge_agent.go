@@ -1276,6 +1276,9 @@ func (runtime *edgeAgentRuntime) syncSiteTrafficLimits(config AgentRuntimeConfig
 			inst.trafficAckedCumulativeIn = acked.CumulativeBytesIn
 			inst.trafficAckedCumulativeOut = acked.CumulativeBytesOut
 			inst.trafficMu.Unlock()
+			if bundle.manager.accountRetention != nil {
+				bundle.manager.accountRetention.SyncSiteCycle(localID, route.Site.AccountRetentionStartedMS, route.Site.AccountRetentionCompletedMS)
+			}
 		}
 	}
 }
@@ -2108,10 +2111,13 @@ func validateAgentConfigEnvelope(config AgentRuntimeConfig) error {
 		return err
 	}
 	if !hmac.Equal([]byte(expectedHash), []byte(config.ConfigHash)) {
-		// During rolling upgrades a controller may deliberately use the
-		// v1.9.29 hash for an Agent that has not advertised its version yet.
+		// During rolling upgrades an older Controller may still include
+		// volatile telemetry fields (pre-v1.11.23) or the v1.9.29 hash for an
+		// Agent that has not advertised its version yet.
+		compatHash, compatErr := hashAgentConfigPayloadForContract(config, false, true, false)
 		legacyHash, legacyErr := agentConfigLegacyHash(config)
-		if legacyErr != nil || !hmac.Equal([]byte(legacyHash), []byte(config.ConfigHash)) {
+		if (compatErr != nil || !hmac.Equal([]byte(compatHash), []byte(config.ConfigHash))) &&
+			(legacyErr != nil || !hmac.Equal([]byte(legacyHash), []byte(config.ConfigHash))) {
 			return errors.New("Agent configuration checksum mismatch")
 		}
 	}

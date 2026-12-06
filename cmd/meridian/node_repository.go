@@ -2685,7 +2685,7 @@ func (d *DB) recordNodeReportCommit(agentToken string, report NodeReport, now ti
 			appendUniqueNodeSiteID(&result.discardedRetentionSiteIDs, status.SiteID)
 			continue
 		}
-		if _, err := tx.Exec(`UPDATE sites SET account_retention_started_at_ms=?,account_retention_last_completed_at_ms=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND account_retention_days>0 AND account_retention_started_at_ms=?`, status.CompletedAtMS, status.CompletedAtMS, status.SiteID, status.ExpectedStartedAtMS); err != nil {
+		if _, err := tx.Exec(`UPDATE sites SET account_retention_started_at_ms=?,account_retention_last_completed_at_ms=? WHERE id=? AND account_retention_days>0 AND account_retention_started_at_ms=?`, status.CompletedAtMS, status.CompletedAtMS, status.SiteID, status.ExpectedStartedAtMS); err != nil {
 			return nodeReportCommitResult{}, err
 		}
 		appendUniqueNodeSiteID(&result.acceptedRetentionSiteIDs, status.SiteID)

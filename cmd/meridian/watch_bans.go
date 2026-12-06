@@ -1376,31 +1376,10 @@ func (d *DB) ListWatchBanCandidates() (WatchBanCandidates, error) {
 		_ = sessionRows.Close()
 	}
 
-	// 4. Observed login identities (even if no playback session completed yet).
-	if rows, err := d.db.Query(`SELECT su.user_name, s.name, s.target_url, COALESCE(whs.source_address,''), COALESCE(whs.source_name,''), su.updated_at_ms
-		FROM site_user_identities su
-		JOIN sites s ON s.id=su.site_id
-		LEFT JOIN watch_history_sources whs ON whs.site_id=su.site_id AND whs.source_key=su.source_key
-		ORDER BY su.updated_at_ms DESC LIMIT 500`); err == nil {
-		for rows.Next() {
-			var userName, siteName, targetURL, sourceAddr, sourceName string
-			var updatedMS int64
-			if rows.Scan(&userName, &siteName, &targetURL, &sourceAddr, &sourceName, &updatedMS) == nil {
-				rawHost := sourceAddr
-				label := sourceName
-				if strings.TrimSpace(rawHost) == "" {
-					rawHost = targetURL
-					label = siteName
-				} else if label == "" {
-					label = siteName
-				}
-				addUser(userName, rawHost, label, updatedMS)
-			}
-		}
-		_ = rows.Close()
-	}
-
-	// 5. Existing watch bans (so previously banned accounts/hosts remain easy to pick).
+	// 4. Existing watch bans (so active ban rules remain easy to inspect/update).
+	// Intentionally do NOT pull stale usernames from site_user_identities: once
+	// the user clears watch history and request logs, cleared accounts should
+	// not reappear in the ban picker.
 	if rows, err := d.db.Query(`SELECT user_name, backend_host, site_name, updated_at_ms FROM watch_bans ORDER BY updated_at_ms DESC LIMIT 500`); err == nil {
 		for rows.Next() {
 			var userName, host, siteName string

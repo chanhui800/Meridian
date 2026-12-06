@@ -4228,14 +4228,19 @@ html[data-theme="dark"] body.console-shell #page-watch-history .history-console 
 }
 
 body.console-shell #page-watch-history .history-console .watch-history-detail-dialog.watch-ban-dialog {
-  width: min(540px, calc(100vw - 32px));
+  width: min(500px, calc(100vw - 32px));
   max-height: calc(100dvh - 48px);
+  overflow: visible;
+}
+
+html[data-theme="dark"] body.console-shell #page-watch-history .history-console .watch-ban-combo-menu {
+  background: rgba(15, 23, 42, 0.96);
+  border-color: rgba(255, 255, 255, 0.14);
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.45);
 }
 
 html[data-theme="dark"] body.console-shell #page-watch-history .history-console .history-host-code,
-html[data-theme="dark"] body.console-shell #page-watch-history .history-console .history-stat-chip,
-html[data-theme="dark"] body.console-shell #page-watch-history .history-console .watch-ban-quick-chip:not(.is-selected),
-html[data-theme="dark"] body.console-shell #page-watch-history .history-console .watch-ban-select {
+html[data-theme="dark"] body.console-shell #page-watch-history .history-console .history-stat-chip {
   background: rgba(255, 255, 255, 0.06);
   border-color: rgba(255, 255, 255, 0.13);
 }

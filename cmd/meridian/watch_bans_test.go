@@ -344,6 +344,21 @@ func TestWatchHistoryStatsPeriodsAndAccountSearch(t *testing.T) {
 	if recDel.Code != http.StatusOK {
 		t.Fatalf("ban delete HTTP status = %d body=%s", recDel.Code, recDel.Body.String())
 	}
+
+	// After clearing watch history and request logs, stale user identities must not reappear in ban candidates.
+	if err := app.db.ClearWatchHistory(0); err != nil {
+		t.Fatalf("clear watch history: %v", err)
+	}
+	if err := app.db.ClearRequestLogs(); err != nil {
+		t.Fatalf("clear request logs: %v", err)
+	}
+	afterClear, err := app.db.ListWatchBanCandidates()
+	if err != nil {
+		t.Fatalf("list candidates after clear: %v", err)
+	}
+	if len(afterClear.Users) != 0 {
+		t.Fatalf("expected 0 user candidates after clearing history/logs/bans, got %+v", afterClear.Users)
+	}
 }
 
 func TestSystemUpdateForceRefreshBypassesCache(t *testing.T) {
