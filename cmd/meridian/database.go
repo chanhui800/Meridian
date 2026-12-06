@@ -61,6 +61,9 @@ type DB struct {
 	watchHistoryMetadata        map[watchHistoryMetadataKey]watchHistoryMetadataEntry
 	userIdentities              *userIdentityCache
 	sourceNames                 *pathTargetSourceNameCache
+	watchBans                   atomic.Pointer[watchBanSnapshot]
+	watchBanRevision            atomic.Int64
+	watchBanMu                  sync.Mutex
 	watchHistoryStops           *watchHistoryStopState
 	watchHistoryWriteMu         sync.RWMutex
 	onWatchHistoryWritten       func()
@@ -84,6 +87,7 @@ func openDB(path string) (*DB, error) {
 	}
 	d.loadUserIdentityCache()
 	d.loadPathTargetSourceNameCache()
+	d.loadWatchBanCache()
 	admission, err := readControllerNodeAdmission(sqlDB)
 	if err != nil {
 		sqlDB.Close()

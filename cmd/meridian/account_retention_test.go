@@ -277,3 +277,120 @@ func TestAccountRetentionStatusUsesConfiguredReportTimezone(t *testing.T) {
 		t.Fatalf("retention status = %+v", status)
 	}
 }
+
+func TestAccountRetentionAndMediaCountsDoNotChurnAgentConfigHash(t *testing.T) {
+	base := AgentRuntimeConfig{
+		SchemaVersion: agentConfigSchemaVersion,
+		NodeGUID:      "node-retention-stable",
+		EntryMode:     "shared-host",
+		HTTPSPort:     9090,
+		Routes: []AgentSiteRoute{{
+			SiteID:    1,
+			Host:      "media.example.test",
+			TargetURL: "https://origin.example.test",
+			Site: Site{
+				ID:                          1,
+				Name:                        "Retention Site",
+				AccountRetentionDays:        30,
+				AccountRetentionStartedMS:   1700000000000,
+				AccountRetentionCompletedMS: 1700000000000,
+				MediaMovieCount:             100,
+				MediaSeriesCount:            20,
+				MediaEpisodeCount:           500,
+				MediaCountUpdatedMS:         1700000000000,
+				UpdatedAt:                   "2026-12-06 01:00:00",
+			},
+		}},
+	}
+	mutated := base
+	mutated.Routes = append([]AgentSiteRoute(nil), base.Routes...)
+	mutated.Routes[0].Site.AccountRetentionStartedMS = 1700000060000
+	mutated.Routes[0].Site.AccountRetentionCompletedMS = 1700000060000
+	mutated.Routes[0].Site.MediaMovieCount = 105
+	mutated.Routes[0].Site.MediaSeriesCount = 21
+	mutated.Routes[0].Site.MediaEpisodeCount = 520
+	mutated.Routes[0].Site.MediaCountUpdatedMS = 1700000060000
+	mutated.Routes[0].Site.UpdatedAt = "2026-12-06 01:01:00"
+
+	for _, version := range []string{"v1.11.23-pre3", "v1.11.23", "v1.12.0"} {
+		beforeHash, err := agentConfigHashForVersion(base, version)
+		if err != nil {
+			t.Fatalf("hash before (%s): %v", version, err)
+		}
+		afterHash, err := agentConfigHashForVersion(mutated, version)
+		if err != nil {
+			t.Fatalf("hash after (%s): %v", version, err)
+		}
+		if beforeHash != afterHash {
+			t.Fatalf("volatile telemetry changed config hash for %s: before=%s after=%s", version, beforeHash, afterHash)
+		}
+	}
+
+	// Changing AccountRetentionDays IS a real configuration edit and must still update the hash.
+	changedDays := base
+	changedDays.Routes = append([]AgentSiteRoute(nil), base.Routes...)
+	changedDays.Routes[0].Site.AccountRetentionDays = 45
+	h1, _ := agentConfigHash(base)
+	h2, _ := agentConfigHash(changedDays)
+	if h1 == h2 {
+		t.Fatalf("changing AccountRetentionDays must change runtime config hash")
+	}
+
+	// Current Agent must still accept a pre-v1.11.23 Controller hash during rolling upgrades.
+	compat := base
+	var err error
+	compat.ConfigHash, err = agentConfigHashForVersion(compat, "v1.11.22")
+	if err != nil {
+		t.Fatalf("legacy v1.11.22 hash: %v", err)
+	}
+	if err := validateAgentConfigEnvelope(compat); err != nil {
+		t.Fatalf("current Agent rejected v1.11.22 Controller config hash: %v", err)
+	}
+}
+
+func TestAccountRetentionCooldownPreventsRepeatedWritesDuringPlayback(t *testing.T) {
+	database := openAccountRetentionTestDB(t)
+	site := createAccountRetentionTestSite(t, database, "cooldown", 30)
+	tracker := newAccountRetentionTracker(database)
+	base := time.UnixMilli(site.AccountRetentionStartedMS).Add(time.Second)
+
+	req := httptest.NewRequest(http.MethodPost, "http://media.example/Sessions/Playing/Progress", nil)
+	req.RemoteAddr = "203.0.113.11:42000"
+	req.Header.Set("User-Agent", "SenPlayer")
+	req.Header.Set("X-Emby-Token", "tok-cooldown")
+
+	// Simulate 20 progress syncs every 10s (200s continuous playback).
+	for i := 0; i < 20; i++ {
+		ts := base.Add(time.Duration(i*10) * time.Second)
+		tracker.Observe(*site, req, nil, requestLogCategoryPlaybackSync, http.StatusNoContent, ts, ts)
+		if err := database.flushDynamicObservations(); err != nil {
+			t.Fatalf("flush %d: %v", i, err)
+		}
+	}
+	afterBurst, err := database.GetSite(site.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstCompletedMS := base.Add(40 * time.Second).UnixMilli()
+	if afterBurst.AccountRetentionCompletedMS != firstCompletedMS {
+		t.Fatalf("expected single completion at %d during 1h cooldown, got %d", firstCompletedMS, afterBurst.AccountRetentionCompletedMS)
+	}
+
+	// After the 1-hour cooldown passes, 5 new syncs should advance retention once again.
+	laterBase := base.Add(accountRetentionRecompletionCooldown + 2*time.Minute)
+	for i := 0; i < accountRetentionRequiredPlaybackSyncs; i++ {
+		ts := laterBase.Add(time.Duration(i*10) * time.Second)
+		tracker.Observe(*afterBurst, req, nil, requestLogCategoryPlaybackSync, http.StatusNoContent, ts, ts)
+	}
+	if err := database.flushDynamicObservations(); err != nil {
+		t.Fatalf("flush after cooldown: %v", err)
+	}
+	afterCooldown, err := database.GetSite(site.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantLaterMS := laterBase.Add(40 * time.Second).UnixMilli()
+	if afterCooldown.AccountRetentionCompletedMS != wantLaterMS {
+		t.Fatalf("expected completion after cooldown at %d, got %d", wantLaterMS, afterCooldown.AccountRetentionCompletedMS)
+	}
+}

@@ -71,10 +71,14 @@ type watchHistoryEvent struct {
 	SessionHash     string
 	UpstreamItemID  string
 	EventType       string
-	ObservedAtMS    int64
-	PositionTicks   int64
-	RunTimeTicks    int64
-	PlayMethod      string
+	ObservedAtMS        int64
+	PositionTicks       int64
+	RunTimeTicks        int64
+	IsPaused            bool `json:"is_paused,omitempty"`
+	firstObservedAtMS   int64
+	firstObservedPaused bool
+	coalescedWatchedMS  int64
+	PlayMethod          string
 	MediaType       string
 	Title           string
 	OriginalTitle   string
@@ -105,14 +109,16 @@ type watchHistoryEvent struct {
 }
 
 type WatchHistoryFilter struct {
-	SiteID    int64
-	MediaType string
-	Query     string
-	FromMS    int64
-	ToMS      int64
-	BeforeMS  int64
-	BeforeID  int64
-	Limit     int
+	SiteID      int64
+	MediaType   string
+	Query       string
+	UserName    string
+	BackendHost string
+	FromMS      int64
+	ToMS        int64
+	BeforeMS    int64
+	BeforeID    int64
+	Limit       int
 }
 
 type WatchHistoryEntry struct {
@@ -122,6 +128,8 @@ type WatchHistoryEntry struct {
 	SourceKey               string                   `json:"source_key,omitempty"`
 	SourceAddress           string                   `json:"source_address,omitempty"`
 	SourceName              string                   `json:"source_name,omitempty"`
+	BackendHost             string                   `json:"backend_host,omitempty"`
+	IsBanned                bool                     `json:"is_banned,omitempty"`
 	MediaItemID             int64                    `json:"media_item_id"`
 	UpstreamItemID          string                   `json:"upstream_item_id"`
 	MediaType               string                   `json:"media_type"`
@@ -464,6 +472,7 @@ type watchHistoryPlaybackPayload struct {
 	MediaSourceID  string                    `json:"MediaSourceId"`
 	PositionTicks  int64                     `json:"PositionTicks"`
 	RunTimeTicks   int64                     `json:"RunTimeTicks"`
+	IsPaused       bool                      `json:"IsPaused"`
 	PlayMethod     string                    `json:"PlayMethod"`
 	Item           *watchHistoryPlaybackItem `json:"Item"`
 	NowPlayingItem *watchHistoryPlaybackItem `json:"NowPlayingItem"`
@@ -1267,6 +1276,7 @@ func watchHistoryPlaybackEventFromCapture(capture *watchHistoryBodyCapture, site
 		ObservedAtMS:   observedAt.UnixMilli(),
 		PositionTicks:  payload.PositionTicks,
 		RunTimeTicks:   payload.RunTimeTicks,
+		IsPaused:       payload.IsPaused,
 		PlayMethod:     requestLogSafeText(payload.PlayMethod, 64),
 		SeasonNumber:   -1,
 		EpisodeNumber:  -1,
@@ -1370,6 +1380,7 @@ func decodeWatchHistoryPlaybackPayload(payloadBytes []byte) (watchHistoryPlaybac
 	var positionOK, runtimeOK bool
 	payload.PositionTicks, positionOK = parseTicks("PositionTicks")
 	payload.RunTimeTicks, runtimeOK = parseTicks("RunTimeTicks")
+	payload.IsPaused = isTruthyQueryParam(value("IsPaused"))
 	payload.PlayMethod = value("PlayMethod")
 	return payload, payload.ItemID != "" && positionOK && runtimeOK
 }
@@ -1477,6 +1488,7 @@ func watchHistoryLegacyProgressEvent(site Site, request *http.Request, trustedPr
 		ObservedAtMS:   observedAt.UnixMilli(),
 		PositionTicks:  positionTicks,
 		RunTimeTicks:   runtimeTicks,
+		IsPaused:       isTruthyQueryParam(watchHistoryQueryValue(request, "IsPaused")),
 		PlayMethod:     requestLogSafeText(watchHistoryQueryValue(request, "PlayMethod"), 64),
 		SeasonNumber:   -1,
 		EpisodeNumber:  -1,
@@ -1706,7 +1718,20 @@ func (d *DB) DroppedWatchHistory() uint64 {
 	return d.droppedWatchHistory.Load()
 }
 
+const watchHistoryMaxActiveStepMS = int64(120 * 1000)
+
 func mergeWatchHistoryEvents(current, candidate watchHistoryEvent) watchHistoryEvent {
+	if current.firstObservedAtMS == 0 {
+		current.firstObservedAtMS = current.ObservedAtMS
+		current.firstObservedPaused = current.IsPaused
+	}
+	candFirstObs := candidate.firstObservedAtMS
+	candFirstPaused := candidate.firstObservedPaused
+	if candFirstObs == 0 {
+		candFirstObs = candidate.ObservedAtMS
+		candFirstPaused = candidate.IsPaused
+	}
+	current.coalescedWatchedMS += candidate.coalescedWatchedMS
 	newer := candidate.ObservedAtMS > current.ObservedAtMS
 	identityNewer := candidate.ObservedAtMS >= current.ObservedAtMS
 	if candidate.SourceAddress != "" && (identityNewer || candidate.SourceKey == current.SourceKey) {
@@ -1715,13 +1740,23 @@ func mergeWatchHistoryEvents(current, candidate watchHistoryEvent) watchHistoryE
 		current.SourceAddress = ""
 	}
 	if newer {
+		if delta := candFirstObs - current.ObservedAtMS; !candFirstPaused && delta > 0 && delta <= watchHistoryMaxActiveStepMS {
+			current.coalescedWatchedMS += delta
+		}
 		current.EventType = candidate.EventType
 		current.ObservedAtMS = candidate.ObservedAtMS
 		current.PositionTicks = candidate.PositionTicks
 		current.RunTimeTicks = candidate.RunTimeTicks
+		current.IsPaused = candidate.IsPaused
 		if candidate.PlayMethod != "" {
 			current.PlayMethod = candidate.PlayMethod
 		}
+	} else if candidate.ObservedAtMS < current.firstObservedAtMS {
+		if delta := current.firstObservedAtMS - candidate.ObservedAtMS; !current.firstObservedPaused && delta > 0 && delta <= watchHistoryMaxActiveStepMS {
+			current.coalescedWatchedMS += delta
+		}
+		current.firstObservedAtMS = candFirstObs
+		current.firstObservedPaused = candFirstPaused
 	} else if candidate.ObservedAtMS == current.ObservedAtMS {
 		if candidate.EventType == "stopped" {
 			current.EventType = "stopped"
@@ -1927,6 +1962,16 @@ func (d *DB) writeWatchHistoryBatch(batch []watchHistoryEvent) (int, error) {
 		}
 		completed := sqliteBool(watchHistoryCompleted(event.PositionTicks, event.RunTimeTicks))
 		startedAtMS := event.ObservedAtMS
+		initialWatchedMS := event.coalescedWatchedMS
+		if event.firstObservedAtMS > 0 && event.firstObservedAtMS < startedAtMS {
+			startedAtMS = event.firstObservedAtMS
+		}
+		firstObsMS := event.firstObservedAtMS
+		firstObsPaused := event.firstObservedPaused
+		if firstObsMS == 0 {
+			firstObsMS = event.ObservedAtMS
+			firstObsPaused = event.IsPaused
+		}
 		if event.PlaySessionID != "" {
 			// A prior Agent binary (before stable watch-history digest keys or
 			// Controller canonicalization) may have inserted an active row for
@@ -1940,18 +1985,21 @@ func (d *DB) writeWatchHistoryBatch(batch []watchHistoryEvent) (int, error) {
 			if activeFloorMS < 0 {
 				activeFloorMS = 0
 			}
-			var legacyStarted sql.NullInt64
-			if err := tx.QueryRow(`SELECT MIN(started_at_ms) FROM watch_sessions
+			var legacyStarted, legacyWatched sql.NullInt64
+			if err := tx.QueryRow(`SELECT MIN(started_at_ms), SUM(watched_ms) FROM watch_sessions
 				WHERE site_id=? AND media_item_id=? AND play_session_id=? AND session_hash<>?
 					AND stopped_at_ms=0 AND completed=0
 					AND (client_stop_requested_at_ms=0 OR client_stop_requested_at_ms<?)
 					AND last_seen_at_ms>=? AND last_seen_at_ms<=?`,
 				event.SiteID, mediaItemID, event.PlaySessionID, event.SessionHash,
-				event.ObservedAtMS, activeFloorMS, event.ObservedAtMS).Scan(&legacyStarted); err != nil {
+				event.ObservedAtMS, activeFloorMS, event.ObservedAtMS).Scan(&legacyStarted, &legacyWatched); err != nil {
 				return 0, err
 			}
 			if legacyStarted.Valid && legacyStarted.Int64 > 0 && legacyStarted.Int64 < startedAtMS {
 				startedAtMS = legacyStarted.Int64
+			}
+			if legacyWatched.Valid && legacyWatched.Int64 > 0 {
+				initialWatchedMS += legacyWatched.Int64
 			}
 			if _, err := tx.Exec(`DELETE FROM watch_sessions
 				WHERE site_id=? AND media_item_id=? AND play_session_id=? AND session_hash<>?
@@ -1965,11 +2013,16 @@ func (d *DB) writeWatchHistoryBatch(batch []watchHistoryEvent) (int, error) {
 		}
 		_, err = tx.Exec(`INSERT INTO watch_sessions (
 			site_id, media_item_id, session_hash, started_at_ms, last_seen_at_ms, stopped_at_ms,
-			position_ticks, runtime_ticks, play_method, completed, user_name, user_id, client_name, device_id, device_name, play_session_id, token_ciphertext
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			position_ticks, runtime_ticks, watched_ms, play_method, completed, user_name, user_id, client_name, device_id, device_name, play_session_id, token_ciphertext
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(site_id, session_hash) DO UPDATE SET
 			media_item_id=excluded.media_item_id,
 			started_at_ms=MIN(watch_sessions.started_at_ms, excluded.started_at_ms),
+			watched_ms=watch_sessions.watched_ms + excluded.watched_ms + CASE
+				WHEN ?=0 AND ?>watch_sessions.last_seen_at_ms AND (?-watch_sessions.last_seen_at_ms)<=?
+				THEN (?-watch_sessions.last_seen_at_ms)
+				ELSE 0
+			END,
 			last_seen_at_ms=MAX(watch_sessions.last_seen_at_ms, excluded.last_seen_at_ms),
 			stopped_at_ms=CASE WHEN excluded.last_seen_at_ms>watch_sessions.last_seen_at_ms AND excluded.last_seen_at_ms>watch_sessions.client_stop_requested_at_ms THEN excluded.stopped_at_ms WHEN excluded.stopped_at_ms>0 AND excluded.last_seen_at_ms>=watch_sessions.last_seen_at_ms AND excluded.last_seen_at_ms>=watch_sessions.client_stop_requested_at_ms THEN MAX(watch_sessions.stopped_at_ms, excluded.stopped_at_ms) ELSE watch_sessions.stopped_at_ms END,
 			client_stop_requested_at_ms=CASE WHEN excluded.stopped_at_ms=0 AND excluded.last_seen_at_ms>watch_sessions.last_seen_at_ms AND excluded.last_seen_at_ms>watch_sessions.client_stop_requested_at_ms THEN 0 ELSE watch_sessions.client_stop_requested_at_ms END,
@@ -1986,7 +2039,8 @@ func (d *DB) writeWatchHistoryBatch(batch []watchHistoryEvent) (int, error) {
 			play_session_id=CASE WHEN excluded.last_seen_at_ms>=watch_sessions.last_seen_at_ms AND excluded.play_session_id<>'' THEN excluded.play_session_id ELSE watch_sessions.play_session_id END,
 			token_ciphertext=CASE WHEN excluded.last_seen_at_ms>=watch_sessions.last_seen_at_ms AND excluded.token_ciphertext<>'' THEN excluded.token_ciphertext ELSE watch_sessions.token_ciphertext END`,
 			event.SiteID, mediaItemID, event.SessionHash, startedAtMS, event.ObservedAtMS, stoppedAtMS,
-			event.PositionTicks, event.RunTimeTicks, event.PlayMethod, completed, event.UserName, event.UserID, event.ClientName, event.DeviceID, event.DeviceName, event.PlaySessionID, event.TokenCiphertext)
+			event.PositionTicks, event.RunTimeTicks, initialWatchedMS, event.PlayMethod, completed, event.UserName, event.UserID, event.ClientName, event.DeviceID, event.DeviceName, event.PlaySessionID, event.TokenCiphertext,
+			sqliteBool(firstObsPaused), firstObsMS, firstObsMS, watchHistoryMaxActiveStepMS, firstObsMS)
 		if err != nil {
 			return 0, err
 		}
@@ -2119,8 +2173,16 @@ func (d *DB) ListWatchHistory(filter WatchHistoryFilter) ([]WatchHistoryEntry, e
 		args = append(args, filter.MediaType)
 	}
 	if filter.Query != "" {
-		conditions = append(conditions, "(instr(lower(mi.title), lower(?))>0 OR instr(lower(mi.original_title), lower(?))>0 OR instr(lower(mi.series_name), lower(?))>0 OR instr(lower(COALESCE(NULLIF(ws.user_name, ''), su.user_name, '')), lower(?))>0 OR instr(lower(COALESCE(whs.source_name, '')), lower(?))>0)")
-		args = append(args, filter.Query, filter.Query, filter.Query, filter.Query, filter.Query)
+		conditions = append(conditions, "(instr(lower(mi.title), lower(?))>0 OR instr(lower(mi.original_title), lower(?))>0 OR instr(lower(mi.series_name), lower(?))>0 OR instr(lower(COALESCE(NULLIF(ws.user_name, ''), su.user_name, '')), lower(?))>0 OR instr(lower(COALESCE(whs.source_name, '')), lower(?))>0 OR instr(lower(COALESCE(whs.source_address, '')), lower(?))>0 OR instr(lower(s.name), lower(?))>0 OR instr(lower(s.target_url), lower(?))>0 OR instr(lower(ws.device_name), lower(?))>0)")
+		args = append(args, filter.Query, filter.Query, filter.Query, filter.Query, filter.Query, filter.Query, filter.Query, filter.Query, filter.Query)
+	}
+	if _, userNorm := normalizeWatchBanUserName(filter.UserName); userNorm != "" {
+		conditions = append(conditions, "lower(COALESCE(NULLIF(ws.user_name, ''), su.user_name, ''))=?")
+		args = append(args, userNorm)
+	}
+	if hostFilter := normalizeWatchBanBackendHost(filter.BackendHost); hostFilter != "" {
+		conditions = append(conditions, "(instr(lower(COALESCE(NULLIF(whs.source_address,''), s.target_url)), ?)>0)")
+		args = append(args, hostFilter)
 	}
 	if filter.FromMS > 0 {
 		conditions = append(conditions, "ws.last_seen_at_ms>=?")
@@ -2174,7 +2236,7 @@ func (d *DB) ListWatchHistory(filter WatchHistoryFilter) ([]WatchHistoryEntry, e
 		WHERE `+strings.Join(outerConditions, " AND ")+`
 		ORDER BY last_seen_at_ms DESC, history_id DESC LIMIT ?
 	)
-	SELECT ws.id, ws.site_id, s.name, COALESCE(whs.source_address,''), COALESCE(whs.source_name,''), mi.id, mi.upstream_item_id, mi.media_type,
+	SELECT ws.id, ws.site_id, s.name, s.target_url, COALESCE(whs.source_address,''), COALESCE(whs.source_name,''), mi.id, mi.upstream_item_id, mi.media_type,
 		mi.title, mi.original_title, mi.production_year, mi.series_name, mi.season_number, mi.episode_number,
 		mi.tmdb_type, mi.tmdb_id, mi.overview, mi.poster_path, mi.backdrop_path, mi.release_date, mi.vote_average,
 		mi.genres_json, mi.status, mi.last_air_date, mi.next_air_date, mi.next_season_number, mi.next_episode_number,
@@ -2196,9 +2258,9 @@ func (d *DB) ListWatchHistory(filter WatchHistoryFilter) ([]WatchHistoryEntry, e
 	entries := make([]WatchHistoryEntry, 0)
 	for rows.Next() {
 		var entry WatchHistoryEntry
-		var castJSON, genresJSON, stillsJSON string
+		var siteTargetURL, castJSON, genresJSON, stillsJSON string
 		var completed, tokenStored int
-		if err := rows.Scan(&entry.ID, &entry.SiteID, &entry.SiteName, &entry.SourceAddress, &entry.SourceName, &entry.MediaItemID, &entry.UpstreamItemID, &entry.MediaType,
+		if err := rows.Scan(&entry.ID, &entry.SiteID, &entry.SiteName, &siteTargetURL, &entry.SourceAddress, &entry.SourceName, &entry.MediaItemID, &entry.UpstreamItemID, &entry.MediaType,
 			&entry.Title, &entry.OriginalTitle, &entry.ProductionYear, &entry.SeriesName, &entry.SeasonNumber, &entry.EpisodeNumber,
 			&entry.TMDBType, &entry.TMDBID, &entry.Overview, &entry.PosterPath, &entry.BackdropPath, &entry.ReleaseDate, &entry.VoteAverage,
 			&genresJSON, &entry.Status, &entry.LastAirDate, &entry.NextAirDate, &entry.NextSeasonNumber, &entry.NextEpisodeNumber,
@@ -2208,12 +2270,21 @@ func (d *DB) ListWatchHistory(filter WatchHistoryFilter) ([]WatchHistoryEntry, e
 			return nil, err
 		}
 		entry.SourceKey, entry.UpstreamItemID = splitWatchHistoryStoredItemID(entry.UpstreamItemID)
+		rawSourceAddr := entry.SourceAddress
 		entry.SourceAddress = watchHistoryDisplaySourceAddress(entry.SourceKey, entry.SourceAddress)
 		if entry.SourceKey == "" {
 			entry.SourceName = ""
-		} else if entry.SourceName == "" {
-			entry.SourceName = d.resolvePathTargetSourceName(entry.SiteID, entry.SourceKey, entry.SourceAddress)
+			entry.BackendHost = normalizeWatchBanBackendHost(siteTargetURL)
+		} else {
+			entry.BackendHost = normalizeWatchBanBackendHost(rawSourceAddr)
+			if entry.BackendHost == "" {
+				entry.BackendHost = normalizeWatchBanBackendHost(siteTargetURL)
+			}
+			if entry.SourceName == "" {
+				entry.SourceName = d.resolvePathTargetSourceName(entry.SiteID, entry.SourceKey, entry.SourceAddress)
+			}
 		}
+		entry.IsBanned = d.isUserHostBanned(entry.UserName, entry.BackendHost)
 		entry.Genres = decodeWatchHistoryGenres(genresJSON)
 		entry.Stills = decodeWatchHistoryStills(stillsJSON)
 		entry.Cast = decodeWatchHistoryCast(castJSON)
@@ -2252,15 +2323,23 @@ func (d *DB) listActiveWatchHistoryAt(filter WatchHistoryFilter, now time.Time) 
 		args = append(args, filter.MediaType)
 	}
 	if filter.Query != "" {
-		conditions = append(conditions, "(instr(lower(mi.title), lower(?))>0 OR instr(lower(mi.original_title), lower(?))>0 OR instr(lower(mi.series_name), lower(?))>0 OR instr(lower(COALESCE(NULLIF(ws.user_name, ''), su.user_name, '')), lower(?))>0 OR instr(lower(COALESCE(whs.source_name, '')), lower(?))>0)")
-		args = append(args, filter.Query, filter.Query, filter.Query, filter.Query, filter.Query)
+		conditions = append(conditions, "(instr(lower(mi.title), lower(?))>0 OR instr(lower(mi.original_title), lower(?))>0 OR instr(lower(mi.series_name), lower(?))>0 OR instr(lower(COALESCE(NULLIF(ws.user_name, ''), su.user_name, '')), lower(?))>0 OR instr(lower(COALESCE(whs.source_name, '')), lower(?))>0 OR instr(lower(COALESCE(whs.source_address, '')), lower(?))>0 OR instr(lower(s.name), lower(?))>0 OR instr(lower(s.target_url), lower(?))>0 OR instr(lower(ws.device_name), lower(?))>0)")
+		args = append(args, filter.Query, filter.Query, filter.Query, filter.Query, filter.Query, filter.Query, filter.Query, filter.Query, filter.Query)
+	}
+	if _, userNorm := normalizeWatchBanUserName(filter.UserName); userNorm != "" {
+		conditions = append(conditions, "lower(COALESCE(NULLIF(ws.user_name, ''), su.user_name, ''))=?")
+		args = append(args, userNorm)
+	}
+	if hostFilter := normalizeWatchBanBackendHost(filter.BackendHost); hostFilter != "" {
+		conditions = append(conditions, "(instr(lower(COALESCE(NULLIF(whs.source_address,''), s.target_url)), ?)>0)")
+		args = append(args, hostFilter)
 	}
 	// Read a bounded superset so pending stops can be overlaid immediately and
 	// a denied result can restore activity before its asynchronous write lands.
 	args = append(args, watchHistoryGlobalRowLimit)
 	// #nosec G202 -- conditions contains only fixed SQL fragments selected by
 	// validated filters; every caller-supplied value remains a bound parameter.
-	rows, err := d.db.Query(`SELECT ws.id, ws.site_id, s.name, COALESCE(whs.source_address,''), COALESCE(whs.source_name,''), mi.id, mi.upstream_item_id, mi.media_type,
+	rows, err := d.db.Query(`SELECT ws.id, ws.site_id, s.name, s.target_url, COALESCE(whs.source_address,''), COALESCE(whs.source_name,''), mi.id, mi.upstream_item_id, mi.media_type,
 		mi.title, mi.original_title, mi.production_year, mi.series_name, mi.season_number, mi.episode_number,
 		mi.tmdb_type, mi.tmdb_id, mi.overview, mi.poster_path, mi.backdrop_path, mi.release_date, mi.vote_average,
 		mi.genres_json, mi.status, mi.last_air_date, mi.next_air_date, mi.next_season_number, mi.next_episode_number,
@@ -2284,9 +2363,9 @@ func (d *DB) listActiveWatchHistoryAt(filter WatchHistoryFilter, now time.Time) 
 	entries := make([]WatchHistoryEntry, 0)
 	for rows.Next() {
 		var entry WatchHistoryEntry
-		var castJSON, genresJSON, stillsJSON string
+		var siteTargetURL, castJSON, genresJSON, stillsJSON string
 		var completed, tokenStored int
-		if err := rows.Scan(&entry.ID, &entry.SiteID, &entry.SiteName, &entry.SourceAddress, &entry.SourceName, &entry.MediaItemID, &entry.UpstreamItemID, &entry.MediaType,
+		if err := rows.Scan(&entry.ID, &entry.SiteID, &entry.SiteName, &siteTargetURL, &entry.SourceAddress, &entry.SourceName, &entry.MediaItemID, &entry.UpstreamItemID, &entry.MediaType,
 			&entry.Title, &entry.OriginalTitle, &entry.ProductionYear, &entry.SeriesName, &entry.SeasonNumber, &entry.EpisodeNumber,
 			&entry.TMDBType, &entry.TMDBID, &entry.Overview, &entry.PosterPath, &entry.BackdropPath, &entry.ReleaseDate, &entry.VoteAverage,
 			&genresJSON, &entry.Status, &entry.LastAirDate, &entry.NextAirDate, &entry.NextSeasonNumber, &entry.NextEpisodeNumber,
@@ -2296,12 +2375,21 @@ func (d *DB) listActiveWatchHistoryAt(filter WatchHistoryFilter, now time.Time) 
 			return nil, err
 		}
 		entry.SourceKey, entry.UpstreamItemID = splitWatchHistoryStoredItemID(entry.UpstreamItemID)
+		rawSourceAddr := entry.SourceAddress
 		entry.SourceAddress = watchHistoryDisplaySourceAddress(entry.SourceKey, entry.SourceAddress)
 		if entry.SourceKey == "" {
 			entry.SourceName = ""
-		} else if entry.SourceName == "" {
-			entry.SourceName = d.resolvePathTargetSourceName(entry.SiteID, entry.SourceKey, entry.SourceAddress)
+			entry.BackendHost = normalizeWatchBanBackendHost(siteTargetURL)
+		} else {
+			entry.BackendHost = normalizeWatchBanBackendHost(rawSourceAddr)
+			if entry.BackendHost == "" {
+				entry.BackendHost = normalizeWatchBanBackendHost(siteTargetURL)
+			}
+			if entry.SourceName == "" {
+				entry.SourceName = d.resolvePathTargetSourceName(entry.SiteID, entry.SourceKey, entry.SourceAddress)
+			}
 		}
+		entry.IsBanned = d.isUserHostBanned(entry.UserName, entry.BackendHost)
 		entry.Completed = completed == 1
 		entry.TokenStored = tokenStored == 1
 		d.watchHistoryStops.overlay(&entry)
@@ -2370,6 +2458,9 @@ func (d *DB) clearWatchHistoryRows(siteID int64) error {
 		)`); err != nil {
 			return err
 		}
+		if err := pruneOrphanedSiteUserIdentitiesTx(tx, siteID); err != nil {
+			return err
+		}
 	} else {
 		if _, err := tx.Exec("DELETE FROM watch_history_inbox"); err != nil {
 			return err
@@ -2396,8 +2487,30 @@ func (d *DB) clearWatchHistoryRows(siteID int64) error {
 		if _, err := tx.Exec("DELETE FROM tmdb_cache"); err != nil {
 			return err
 		}
+		if err := pruneOrphanedSiteUserIdentitiesTx(tx, 0); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
+}
+
+func pruneOrphanedSiteUserIdentitiesTx(tx *sql.Tx, siteID int64) error {
+	if tx == nil {
+		return nil
+	}
+	const orphanCondition = `NOT EXISTS (
+		SELECT 1 FROM watch_sessions ws WHERE ws.site_id=site_user_identities.site_id
+			AND CASE WHEN length(ws.user_id) IN (32, 36) AND length(replace(ws.user_id,'-',''))=32 THEN lower(replace(ws.user_id,'-','')) ELSE ws.user_id END=site_user_identities.user_id
+	) AND NOT EXISTS (
+		SELECT 1 FROM request_logs rl WHERE rl.site_id=site_user_identities.site_id
+			AND rl.source_key=site_user_identities.source_key AND rl.user_id=site_user_identities.user_id
+	)`
+	if siteID > 0 {
+		_, err := tx.Exec(`DELETE FROM site_user_identities WHERE site_id=? AND `+orphanCondition, siteID)
+		return err
+	}
+	_, err := tx.Exec(`DELETE FROM site_user_identities WHERE ` + orphanCondition)
+	return err
 }
 
 func (d *DB) deleteWatchHistoryRow(historyID int64) error {

@@ -1385,6 +1385,9 @@ func (d *DB) migrateOnce() error {
 	if err := ensureClientAccessPolicySyncSchema(ctx, conn); err != nil {
 		return err
 	}
+	if err := ensureWatchBanSchema(ctx, conn); err != nil {
+		return err
+	}
 	if err := ensureScheduleDNSGraceSchema(ctx, conn); err != nil {
 		return err
 	}

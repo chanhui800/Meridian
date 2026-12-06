@@ -217,6 +217,7 @@ function requestLogTerminationLabel(value) {
     upstream_error: '上游处理失败', downstream_error: '正文写入失败',
     proxy_aborted: '传输中断', site_stopping: '站点停止',
     client_country_denied: '地区不在允许范围', client_country_unknown: '无法确认客户端地区',
+    watch_banned: '观看已封禁',
   });
 }
 

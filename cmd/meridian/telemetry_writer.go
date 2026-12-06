@@ -244,8 +244,7 @@ func (d *DB) runDynamicObservationWriter() {
 			updated := false
 			result, err := d.db.Exec(`UPDATE sites SET
 				account_retention_started_at_ms=?,
-				account_retention_last_completed_at_ms=?,
-				updated_at=CURRENT_TIMESTAMP
+				account_retention_last_completed_at_ms=?
 				WHERE id=? AND account_retention_days>0 AND account_retention_started_at_ms=?`,
 				command.retention.CompletedAtMS,
 				command.retention.CompletedAtMS,
@@ -310,6 +309,7 @@ func (d *DB) runDynamicObservationWriter() {
 			if err == nil {
 				if pruneTx, txErr := d.db.Begin(); txErr == nil {
 					if pruneErr := pruneWatchHistorySourcesTx(pruneTx); pruneErr == nil {
+						_ = pruneOrphanedSiteUserIdentitiesTx(pruneTx, 0)
 						_ = pruneTx.Commit()
 					} else {
 						_ = pruneTx.Rollback()

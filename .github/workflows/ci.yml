@@ -6,13 +6,17 @@ on:
   pull_request:
     branches: ['main']
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
 jobs:
-  checks:
+  lint-and-static:
     runs-on: ubuntu-22.04
-    timeout-minutes: 30
+    timeout-minutes: 15
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -21,23 +25,19 @@ jobs:
         with:
           node-version: 22.16.0
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - id: setup-go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
 
+      - name: Cache Go security tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/bin
+          key: ${{ runner.os }}-go-${{ steps.setup-go.outputs.go-version }}-sec-tools-govulncheck-v1.6.0-gosec-v2.28.0
+
       - name: Verify modules
         run: go mod verify
-
-      - name: Install and upgrade a native Linux build
-        env:
-          SMOKE_VERSION: v999.0.0
-          CGO_ENABLED: 0
-        run: |
-          binary="$RUNNER_TEMP/meridian-linux-amd64-smoke"
-          go build -trimpath -buildvcs=false \
-            -ldflags="-s -w -X main.appVersion=${SMOKE_VERSION} -X main.buildMode=controller" \
-            -o "$binary" ./cmd/meridian
-          bash tests/release_install_smoke_test.sh "$SMOKE_VERSION" "$binary" v1.11.9
 
       - name: Vet
         run: go vet ./...
@@ -51,18 +51,24 @@ jobs:
 
       - name: Vulnerability scan
         run: |
-          go install golang.org/x/vuln/cmd/govulncheck@v1.6.0
+          if ! command -v govulncheck >/dev/null 2>&1; then
+            go install golang.org/x/vuln/cmd/govulncheck@v1.6.0
+          fi
           govulncheck ./...
 
       - name: Security lint
         run: |
-          go install github.com/securego/gosec/v2/cmd/gosec@v2.28.0
+          if ! command -v gosec >/dev/null 2>&1; then
+            go install github.com/securego/gosec/v2/cmd/gosec@v2.28.0
+          fi
           gosec -quiet -severity medium -confidence medium ./...
 
       - name: Validate frontend and installer syntax
         run: |
           find web/static/js -name '*.js' -print0 | xargs -0 -n1 node --check
           node --check tests/fixtures/nginx_http2_backend.js
+          node --check scripts/go-test-shard.mjs
+          node --check scripts/release-ci-gate.mjs
           node --test tests/*.test.js
           bash -n install.sh
           bash -n scripts/agent-install.sh
@@ -103,6 +109,35 @@ jobs:
           bash tests/agent_install_test.sh
           bash tests/release_policy_test.sh
 
+      - name: Build
+        run: go build -trimpath -buildvcs=false -o meridian ./cmd/meridian
+
+  install-and-integration:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22.16.0
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+
+      - name: Install and upgrade a native Linux build
+        env:
+          SMOKE_VERSION: v999.0.0
+          CGO_ENABLED: 0
+        run: |
+          binary="$RUNNER_TEMP/meridian-linux-amd64-smoke"
+          go build -trimpath -buildvcs=false \
+            -ldflags="-s -w -X main.appVersion=${SMOKE_VERSION} -X main.buildMode=controller" \
+            -o "$binary" ./cmd/meridian
+          bash tests/release_install_smoke_test.sh "$SMOKE_VERSION" "$binary" v1.11.9
+
       # Runs the real Agent installer inside a real Alpine (musl/OpenRC)
       # container. Alpine uses OpenRC instead of systemd, which is the platform
       # this coverage exists for; the script skips itself when no daemon is
@@ -110,11 +145,15 @@ jobs:
       - name: Agent installer works under OpenRC
         run: bash tests/agent_install_container_test.sh
 
-      - name: Test Docker entrypoint
-        run: bash tests/docker_entrypoint_test.sh
+      - name: Test managed Nginx HTTP/2, SSE and WebSocket
+        run: bash tests/nginx_http2_integration.sh
 
-      - name: Build
-        run: go build -trimpath -buildvcs=false -o meridian ./cmd/meridian
+  docker-ci:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
 
@@ -123,35 +162,53 @@ jobs:
         with:
           context: .
           push: false
+          load: true
           platforms: linux/amd64
           tags: meridian:ci
-          build-args: VERSION=ci
+          build-args: VERSION=v1.8.26
           cache-from: type=gha,scope=meridian-ci
           cache-to: type=gha,scope=meridian-ci,mode=max,ignore-error=true,timeout=2m
 
-      - name: Test managed Nginx HTTP/2, SSE and WebSocket
-        run: bash tests/nginx_http2_integration.sh
+      - name: Test Docker entrypoint
+        env:
+          MERIDIAN_ENTRYPOINT_TEST_IMAGE: meridian:ci
+        run: bash tests/docker_entrypoint_test.sh
 
   race:
     runs-on: ubuntu-22.04
-    timeout-minutes: 45
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22.16.0
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
-      - name: Test with race detector
-        run: go test -race -timeout=40m ./...
+      - name: Test with race detector (shard ${{ matrix.shard }}/8)
+        env:
+          TEST_SHARD: ${{ matrix.shard }}
+        run: node scripts/go-test-shard.mjs --shard "$TEST_SHARD" --total 8 --race --timeout 15m ./...
 
-  # Keep the existing required check name while both jobs run in parallel.
+  # Keep the existing required check name while all jobs run in parallel.
   test-and-build:
     if: always()
-    needs: [checks, race]
+    needs: [lint-and-static, install-and-integration, docker-ci, race]
     runs-on: ubuntu-22.04
     timeout-minutes: 2
     steps:
       - name: Require every CI check
         env:
-          CHECKS_RESULT: ${{ needs.checks.result }}
+          LINT_RESULT: ${{ needs.lint-and-static.result }}
+          INTEGRATION_RESULT: ${{ needs.install-and-integration.result }}
+          DOCKER_RESULT: ${{ needs.docker-ci.result }}
           RACE_RESULT: ${{ needs.race.result }}
-        run: test "$CHECKS_RESULT" = success && test "$RACE_RESULT" = success
+        run: >-
+          test "$LINT_RESULT" = success &&
+          test "$INTEGRATION_RESULT" = success &&
+          test "$DOCKER_RESULT" = success &&
+          test "$RACE_RESULT" = success

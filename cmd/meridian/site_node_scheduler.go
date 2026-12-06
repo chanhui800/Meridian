@@ -315,6 +315,7 @@ type AgentRuntimeConfig struct {
 	// routes or disrupting admitted playback. Older Agents ignore this field.
 	RequestLogPolicy       *AgentRequestLogPolicy   `json:"request_log_policy,omitempty"`
 	ClientAccessPolicy     *AgentClientAccessPolicy `json:"client_access_policy,omitempty"`
+	WatchBanPolicy         *AgentWatchBanPolicy     `json:"watch_ban_policy,omitempty"`
 	RequestProtocolVersion int                      `json:"request_protocol_version,omitempty"`
 	Routes                 []AgentSiteRoute         `json:"routes"`
 }
@@ -1003,7 +1004,7 @@ type agentRuntimeConfigHash struct {
 }
 
 func agentConfigHashPayload(config AgentRuntimeConfig, legacy bool) agentRuntimeConfigHash {
-	return agentConfigHashPayloadForVersion(config, legacy, true)
+	return agentConfigHashPayloadForContract(config, legacy, true, !legacy)
 }
 
 // agentConfigHashPayloadForVersion preserves the wire/hash contract used by
@@ -1014,6 +1015,10 @@ func agentConfigHashPayload(config AgentRuntimeConfig, legacy bool) agentRuntime
 // config, reach edgeMaybeUpdate, and upgrade itself instead of rejecting the
 // config before the update path runs.
 func agentConfigHashPayloadForVersion(config AgentRuntimeConfig, legacy, zeroLiveTraffic bool) agentRuntimeConfigHash {
+	return agentConfigHashPayloadForContract(config, legacy, zeroLiveTraffic, !legacy && zeroLiveTraffic)
+}
+
+func agentConfigHashPayloadForContract(config AgentRuntimeConfig, legacy, zeroLiveTraffic, zeroVolatileTelemetry bool) agentRuntimeConfigHash {
 	config.ConfigHash = ""
 	if !legacy {
 		config.AgentVersion = ""
@@ -1051,6 +1056,20 @@ func agentConfigHashPayloadForVersion(config AgentRuntimeConfig, legacy, zeroLiv
 			hashSite.TrafficUsed = 0
 			hashSite.TrafficUsedIn = 0
 			hashSite.TrafficUsedOut = 0
+		}
+		if zeroVolatileTelemetry {
+			// Retention timestamps, media library counts, and updated_at are
+			// mutable telemetry/accounting metadata rather than proxy routing
+			// behavior. Excluding them prevents background playback syncs and
+			// /Items/Counts updates from changing desired_config_hash and
+			// tearing down active Agent proxy instances and origin pools.
+			hashSite.AccountRetentionStartedMS = 0
+			hashSite.AccountRetentionCompletedMS = 0
+			hashSite.MediaMovieCount = 0
+			hashSite.MediaSeriesCount = 0
+			hashSite.MediaEpisodeCount = 0
+			hashSite.MediaCountUpdatedMS = 0
+			hashSite.UpdatedAt = ""
 		}
 		routes[i] = agentSiteRouteHash{
 			SiteID:            route.SiteID,
@@ -1090,11 +1109,15 @@ func agentConfigHashPayloadForVersion(config AgentRuntimeConfig, legacy, zeroLiv
 }
 
 func hashAgentConfigPayload(config AgentRuntimeConfig, legacy bool) (string, error) {
-	return hashAgentConfigPayloadForVersion(config, legacy, true)
+	return hashAgentConfigPayloadForContract(config, legacy, true, !legacy)
 }
 
 func hashAgentConfigPayloadForVersion(config AgentRuntimeConfig, legacy, zeroLiveTraffic bool) (string, error) {
-	data, err := json.Marshal(agentConfigHashPayloadForVersion(config, legacy, zeroLiveTraffic))
+	return hashAgentConfigPayloadForContract(config, legacy, zeroLiveTraffic, !legacy && zeroLiveTraffic)
+}
+
+func hashAgentConfigPayloadForContract(config AgentRuntimeConfig, legacy, zeroLiveTraffic, zeroVolatileTelemetry bool) (string, error) {
+	data, err := json.Marshal(agentConfigHashPayloadForContract(config, legacy, zeroLiveTraffic, zeroVolatileTelemetry))
 	if err != nil {
 		return "", err
 	}
@@ -1318,7 +1341,36 @@ func agentConfigHashForVersion(config AgentRuntimeConfig, version string) (strin
 	if !agentSupportsDynamicPolicyRemoval(version) {
 		return hashAgentConfigPayloadLegacyDynamic(config, legacy, zeroLiveTraffic)
 	}
-	return hashAgentConfigPayloadForVersion(config, legacy, zeroLiveTraffic)
+	zeroVolatileTelemetry := agentSupportsStableTelemetryHash(version)
+	return hashAgentConfigPayloadForContract(config, legacy, zeroLiveTraffic, zeroVolatileTelemetry)
+}
+
+// agentSupportsStableTelemetryHash reports whether the Agent excludes volatile
+// site telemetry fields (account retention timestamps, media library counts,
+// and updated_at) from its runtime config hash. Older Agents keep those fields
+// in their compatibility hash during rolling upgrades so they can validate and
+// self-update cleanly.
+func agentSupportsStableTelemetryHash(version string) bool {
+	trimmed := strings.SplitN(strings.TrimSpace(version), "+", 2)[0]
+	major, minor, patch, ok := parseAgentVersion(trimmed)
+	if !ok {
+		return false
+	}
+	if major != 1 {
+		return major > 1
+	}
+	if minor != 11 {
+		return minor > 11
+	}
+	if patch != 23 {
+		return patch > 23
+	}
+	_, prerelease, hasPrerelease := strings.Cut(trimmed, "-")
+	if !hasPrerelease {
+		return true
+	}
+	lowerPre := strings.ToLower(strings.TrimSpace(prerelease))
+	return lowerPre != "pre1" && lowerPre != "pre2"
 }
 
 func agentSupportsListenerFamily(version string) bool {
@@ -1613,7 +1665,7 @@ func (a *App) buildAgentConfigForRequest(ctx context.Context, token string, now 
 		HTTPPort: 0, HTTPSPort: node.Port, ListenFamily: listenFamily,
 		DynamicKey: encodeRuntimeKey(dynamicKey), ProbeSecret: probeSecretText, AgentLeaseID: leaseID,
 		RequestProtocolVersion: agentRequestProtocolVersion,
-		CacheClearGeneration:   node.CacheClearGeneration, RequestLogPolicy: newAgentRequestLogPolicy(settings), ClientAccessPolicy: newAgentClientAccessPolicy(settings), Routes: routes}
+		CacheClearGeneration:   node.CacheClearGeneration, RequestLogPolicy: newAgentRequestLogPolicy(settings), ClientAccessPolicy: newAgentClientAccessPolicy(settings), WatchBanPolicy: a.db.currentAgentWatchBanPolicy(), Routes: routes}
 	if agentSupportsDNSGrace(clientVersion) {
 		config.DNSGraceDeadlines, err = siteNodeDNSGraceDeadlinesTx(tx, node.ID, now)
 		if err != nil {

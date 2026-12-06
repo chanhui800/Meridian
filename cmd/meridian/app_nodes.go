@@ -798,7 +798,7 @@ func (a *App) handleAgentReport(w http.ResponseWriter, r *http.Request) {
 		a.jsonErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	configChanged := nodeReportConfigChanged(result.Node, report.AppliedConfigHash, report.AppliedConfigRevision) || a.db.clientAccessPolicyNeedsRefresh(report)
+	configChanged := nodeReportConfigChanged(result.Node, report.AppliedConfigHash, report.AppliedConfigRevision) || a.db.clientAccessPolicyNeedsRefresh(report) || a.db.watchBanPolicyNeedsRefresh(report)
 	a.jsonOK(w, map[string]interface{}{
 		"accepted": true, "node_id": result.Node.ID, "next_report_seconds": int(agentFullReportInterval / time.Second),
 		"accepted_site_ids": result.AcceptedSiteIDs, "discarded_site_ids": result.DiscardedSiteIDs,
@@ -1065,7 +1065,7 @@ func (a *App) handleAgentWebSocket(ws *websocket.Conn) {
 			"accepted_event_ids": result.AcceptedEventIDs, "accepted_event_uids": result.AcceptedEventUIDs,
 			"discarded_event_ids": result.DiscardedEventIDs, "discarded_event_uids": result.DiscardedEventUIDs,
 			"config_hash":    result.Node.DesiredConfigHash,
-			"config_changed": nodeReportConfigChanged(result.Node, report.AppliedConfigHash, report.AppliedConfigRevision) || a.db.clientAccessPolicyNeedsRefresh(report),
+			"config_changed": nodeReportConfigChanged(result.Node, report.AppliedConfigHash, report.AppliedConfigRevision) || a.db.clientAccessPolicyNeedsRefresh(report) || a.db.watchBanPolicyNeedsRefresh(report),
 		}
 		if err := ws.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
 			return

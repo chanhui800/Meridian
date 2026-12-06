@@ -2,11 +2,20 @@
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-image="meridian-entrypoint-test-$$"
+prebuilt_image=${MERIDIAN_ENTRYPOINT_TEST_IMAGE:-}
+if [ -n "$prebuilt_image" ]; then
+    image="$prebuilt_image"
+    owns_image=0
+else
+    image="meridian-entrypoint-test-$$"
+    owns_image=1
+fi
 test_root=$(mktemp -d)
 
 cleanup() {
-    docker image rm -f "$image" >/dev/null 2>&1 || true
+    if [ "$owns_image" -eq 1 ]; then
+        docker image rm -f "$image" >/dev/null 2>&1 || true
+    fi
     if [ -d "$test_root" ]; then
         docker run --rm -v "$test_root:/cleanup" alpine:3.24 \
             sh -c 'chmod -R 0777 /cleanup' >/dev/null 2>&1 || true
@@ -27,7 +36,9 @@ read_secret() {
         sh "$name"
 }
 
-docker build --build-arg VERSION=v1.8.26 -t "$image" "$repo_root" >/dev/null
+if [ "$owns_image" -eq 1 ]; then
+    docker build --build-arg VERSION=v1.8.26 -t "$image" "$repo_root" >/dev/null
+fi
 
 binary_capability=$(docker run --rm --entrypoint sh "$image" -c 'getcap /app/meridian')
 printf '%s\n' "$binary_capability" | grep -Fq 'cap_net_bind_service=ep' \

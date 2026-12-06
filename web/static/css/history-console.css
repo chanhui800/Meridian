@@ -213,3 +213,834 @@ body.console-shell #watch-history-image-modal .watch-history-image-close { width
 @media (prefers-reduced-motion: reduce) {
   body.console-shell #page-watch-history .history-console * { animation: none !important; transition: none !important; }
 }
+
+/* Watch bans, account stats & search (Apple-Glass unified styling) */
+body.console-shell #page-watch-history .history-console .watch-history-host-pill {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 8px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: var(--console-muted);
+  background: var(--glass-surface-subtle, rgba(15, 23, 42, 0.04));
+  border: 1px solid var(--console-line);
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+body.console-shell #page-watch-history .history-console .watch-history-banned-badge {
+  display: inline-flex;
+  align-items: center;
+  min-height: 20px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--console-danger);
+  background: rgba(225, 29, 72, 0.12);
+  border: 1px solid rgba(225, 29, 72, 0.28);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+body.console-shell #page-watch-history .history-console .watch-history-card-ban {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 30px;
+  padding: 4px 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(225, 29, 72, 0.34);
+  background: rgba(225, 29, 72, 0.08);
+  color: var(--console-danger);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.16s ease, border-color 0.16s ease, transform 0.14s ease;
+}
+body.console-shell #page-watch-history .history-console .watch-history-card-ban:hover,
+body.console-shell #page-watch-history .history-console .watch-history-card-ban:focus-visible {
+  background: rgba(225, 29, 72, 0.16);
+  border-color: rgba(225, 29, 72, 0.56);
+  transform: translateY(-1px);
+}
+body.console-shell #page-watch-history .history-console .history-workspace-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px;
+  border-radius: 999px;
+  border: 1px solid var(--console-line);
+  background: var(--glass-surface-subtle, rgba(15, 23, 42, 0.04));
+  width: fit-content;
+  max-width: 100%;
+  overflow-x: auto;
+}
+body.console-shell #page-watch-history .history-console .history-workspace-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 36px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--console-muted);
+  font-size: 13.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
+}
+body.console-shell #page-watch-history .history-console .history-workspace-tab:hover {
+  color: var(--console-ink);
+}
+body.console-shell #page-watch-history .history-console .history-workspace-tab.is-active,
+body.console-shell #page-watch-history .history-console .history-workspace-tab[aria-selected="true"] {
+  color: #ffffff;
+  background: var(--glass-cta-gradient, linear-gradient(135deg, #4f46e5 0%, #2563eb 56%, #0d9488 100%));
+  box-shadow: 0 5px 14px rgba(79, 70, 229, 0.28);
+}
+body.console-shell #page-watch-history .history-console .history-tab-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.5;
+  background: rgba(15, 23, 42, 0.08);
+  color: var(--console-ink);
+  font-variant-numeric: tabular-nums;
+}
+body.console-shell #page-watch-history .history-console .history-tab-badge.is-live {
+  background: rgba(16, 185, 129, 0.16);
+  color: #059669;
+}
+body.console-shell #page-watch-history .history-console .history-tab-badge.is-danger {
+  background: rgba(225, 29, 72, 0.14);
+  color: var(--console-danger);
+}
+body.console-shell #page-watch-history .history-console .history-workspace-tab.is-active .history-tab-badge {
+  background: rgba(255, 255, 255, 0.22);
+  color: #ffffff;
+}
+body.console-shell #page-watch-history .history-console .history-tab-panel {
+  display: grid;
+  gap: 18px;
+}
+body.console-shell #page-watch-history .history-console .history-tab-panel[hidden] {
+  display: none;
+}
+body.console-shell #page-watch-history .history-console .history-live-pulse {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 8px;
+  border-radius: 50%;
+  background: #10b981;
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.22);
+  vertical-align: middle;
+}
+body.console-shell #page-watch-history .history-console .history-panel-body {
+  padding: 18px 22px 22px;
+}
+body.console-shell #page-watch-history .history-console .watch-history-compact-empty {
+  min-height: 78px;
+  padding: 18px 20px;
+}
+body.console-shell #page-watch-history .history-console .history-stats-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px 18px;
+}
+body.console-shell #page-watch-history .history-console .history-stats-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-left: auto;
+}
+body.console-shell #page-watch-history .history-console .history-period-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 999px;
+  background: var(--glass-surface-subtle, rgba(15, 23, 42, 0.04));
+  border: 1px solid var(--console-line);
+}
+body.console-shell #page-watch-history .history-console .history-period-tab {
+  min-width: 48px;
+  min-height: 32px;
+  padding: 5px 13px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--console-muted);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
+}
+body.console-shell #page-watch-history .history-console .history-period-tab:hover {
+  color: var(--console-ink);
+}
+body.console-shell #page-watch-history .history-console .history-period-tab[aria-selected="true"],
+body.console-shell #page-watch-history .history-console .history-period-tab.is-active {
+  color: #ffffff;
+  background: var(--glass-cta-gradient, linear-gradient(135deg, #4f46e5 0%, #2563eb 56%, #0d9488 100%));
+  box-shadow: 0 4px 12px rgba(79, 70, 229, 0.24);
+}
+body.console-shell #page-watch-history .history-console .history-stats-kpi-bar {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  padding: 18px 22px 0;
+}
+body.console-shell #page-watch-history .history-console .history-kpi-pill {
+  padding: 14px 16px;
+  border-radius: 16px;
+  background: var(--glass-surface-subtle, rgba(15, 23, 42, 0.03));
+  border: 1px solid var(--console-line);
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  min-width: 0;
+}
+body.console-shell #page-watch-history .history-console .history-kpi-icon {
+  width: 38px;
+  height: 38px;
+  border-radius: 12px;
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+body.console-shell #page-watch-history .history-console .history-kpi-icon svg {
+  width: 18px;
+  height: 18px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+body.console-shell #page-watch-history .history-console .history-kpi-pill.is-indigo .history-kpi-icon {
+  color: #4f46e5;
+  background: rgba(79, 70, 229, 0.12);
+}
+body.console-shell #page-watch-history .history-console .history-kpi-pill.is-blue .history-kpi-icon {
+  color: #2563eb;
+  background: rgba(37, 99, 235, 0.12);
+}
+body.console-shell #page-watch-history .history-console .history-kpi-pill.is-teal .history-kpi-icon {
+  color: #0d9488;
+  background: rgba(13, 148, 136, 0.12);
+}
+body.console-shell #page-watch-history .history-console .history-kpi-pill.is-rose .history-kpi-icon {
+  color: #e11d48;
+  background: rgba(225, 29, 72, 0.12);
+}
+body.console-shell #page-watch-history .history-console .history-kpi-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+body.console-shell #page-watch-history .history-console .history-kpi-pill span {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--console-muted);
+}
+body.console-shell #page-watch-history .history-console .history-kpi-pill strong {
+  font-size: 20px;
+  line-height: 1.25;
+  font-weight: 700;
+  color: var(--console-ink);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+body.console-shell #page-watch-history .history-console .history-search-field {
+  width: 240px;
+  max-width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 38px;
+  padding: 0 13px;
+  border-radius: 999px;
+  background: var(--glass-field-bg, var(--console-surface));
+  border: 1px solid var(--console-line);
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, width 0.18s ease;
+}
+body.console-shell #page-watch-history .history-console .history-search-field:focus-within {
+  width: 280px;
+  border-color: var(--console-accent);
+  box-shadow: 0 0 0 3px var(--console-accent-soft);
+}
+body.console-shell #page-watch-history .history-console .history-search-field svg {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: var(--console-muted);
+  stroke-width: 1.9;
+  flex-shrink: 0;
+}
+body.console-shell #page-watch-history .history-console .history-search-field input {
+  width: 100%;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--console-ink);
+  font-size: 13px;
+}
+body.console-shell #page-watch-history .history-console .history-active-filter-row {
+  padding: 12px 22px 0;
+}
+body.console-shell #page-watch-history .history-console .history-active-user-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: var(--console-accent-soft);
+  border: 1px solid rgba(99, 102, 241, 0.28);
+  color: var(--console-ink);
+  font-size: 12.5px;
+}
+body.console-shell #page-watch-history .history-console .history-chip-clear {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 0;
+  background: rgba(99, 102, 241, 0.16);
+  color: var(--console-ink);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-grid;
+  place-items: center;
+}
+body.console-shell #page-watch-history .history-console .history-stats-grid,
+body.console-shell #page-watch-history .history-console .history-bans-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(420px, 1fr));
+  gap: 14px;
+}
+body.console-shell #page-watch-history .history-console .history-account-card,
+body.console-shell #page-watch-history .history-console .history-ban-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 18px;
+  border-radius: 18px;
+  border: 1px solid var(--console-line);
+  background: var(--glass-surface, rgba(255, 255, 255, 0.72));
+  transition: transform 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease;
+}
+body.console-shell #page-watch-history .history-console .history-account-card:hover,
+body.console-shell #page-watch-history .history-console .history-ban-card:hover {
+  transform: translateY(-1px);
+  border-color: rgba(79, 70, 229, 0.28);
+  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.08);
+}
+body.console-shell #page-watch-history .history-console .history-account-card.is-selected-card {
+  border-color: rgba(79, 70, 229, 0.48);
+  box-shadow: 0 0 0 2px rgba(79, 70, 229, 0.14);
+}
+body.console-shell #page-watch-history .history-console .history-account-card.has-ban,
+body.console-shell #page-watch-history .history-console .history-ban-card {
+  border-color: rgba(225, 29, 72, 0.22);
+}
+body.console-shell #page-watch-history .history-console .history-account-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+body.console-shell #page-watch-history .history-console .history-account-identity {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+body.console-shell #page-watch-history .history-console .history-account-name-block {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+body.console-shell #page-watch-history .history-console .history-account-name {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--console-ink);
+  text-transform: none;
+  letter-spacing: -0.01em;
+}
+body.console-shell #page-watch-history .history-console .history-account-seen {
+  font-size: 11.5px;
+  color: var(--console-muted);
+  font-variant-numeric: tabular-nums;
+}
+body.console-shell #page-watch-history .history-console .history-user-copy {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 6px;
+  white-space: nowrap;
+}
+body.console-shell #page-watch-history .history-console .history-user-avatar {
+  position: relative;
+  width: 38px;
+  height: 38px;
+  border-radius: 13px;
+  display: inline-grid;
+  place-items: center;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--console-accent);
+  background: linear-gradient(135deg, rgba(79, 70, 229, 0.16), rgba(37, 99, 235, 0.1));
+  border: 1px solid rgba(79, 70, 229, 0.2);
+  flex-shrink: 0;
+}
+body.console-shell #page-watch-history .history-console .history-user-avatar.is-danger {
+  color: var(--console-danger);
+  background: linear-gradient(135deg, rgba(225, 29, 72, 0.16), rgba(244, 63, 94, 0.08));
+  border-color: rgba(225, 29, 72, 0.24);
+}
+body.console-shell #page-watch-history .history-console .history-rank-dot {
+  position: absolute;
+  right: -5px;
+  bottom: -5px;
+  padding: 0 5px;
+  min-width: 18px;
+  height: 16px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+  color: #ffffff;
+  background: linear-gradient(135deg, #4f46e5, #2563eb);
+  box-shadow: 0 2px 6px rgba(37, 99, 235, 0.35);
+}
+body.console-shell #page-watch-history .history-console .history-account-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 13px;
+  background: var(--glass-surface-subtle, rgba(15, 23, 42, 0.032));
+  border: 1px solid var(--console-line);
+}
+body.console-shell #page-watch-history .history-console .history-metric-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+body.console-shell #page-watch-history .history-console .history-metric-cell span {
+  font-size: 11px;
+  color: var(--console-muted);
+}
+body.console-shell #page-watch-history .history-console .history-metric-cell strong {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--console-ink);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+body.console-shell #page-watch-history .history-console .history-account-bar {
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.07);
+  overflow: hidden;
+}
+body.console-shell #page-watch-history .history-console .history-account-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--glass-cta-gradient, linear-gradient(90deg, #4f46e5 0%, #2563eb 55%, #0d9488 100%));
+}
+body.console-shell #page-watch-history .history-console .history-account-hosts {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+body.console-shell #page-watch-history .history-console .history-account-hosts-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--console-muted);
+  white-space: nowrap;
+}
+body.console-shell #page-watch-history .history-console .history-ban-card-main {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+body.console-shell #page-watch-history .history-console .history-ban-card-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+body.console-shell #page-watch-history .history-console .history-ban-card-identity {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+body.console-shell #page-watch-history .history-console .history-ban-card-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+body.console-shell #page-watch-history .history-console .history-ban-card-title strong {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--console-ink);
+  text-transform: none;
+}
+body.console-shell #page-watch-history .history-console .history-ban-card-note {
+  margin: 0;
+  font-size: 12px;
+  color: var(--console-muted);
+  overflow-wrap: anywhere;
+}
+body.console-shell #page-watch-history .history-console .history-ban-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--console-line);
+}
+body.console-shell #page-watch-history .history-console .history-host-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  padding: 2px 8px;
+  border-radius: 7px;
+  background: var(--glass-surface-subtle, rgba(15, 23, 42, 0.04));
+  border: 1px solid var(--console-line);
+  color: var(--console-ink);
+  white-space: nowrap;
+}
+body.console-shell #page-watch-history .history-console .history-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+body.console-shell #page-watch-history .history-console .history-stat-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--console-ink);
+  background: var(--glass-surface-subtle, rgba(15, 23, 42, 0.04));
+  border: 1px solid var(--console-line);
+  white-space: nowrap;
+}
+body.console-shell #page-watch-history .history-console .history-stat-chip.is-banned {
+  color: var(--console-danger);
+  background: rgba(225, 29, 72, 0.1);
+  border-color: rgba(225, 29, 72, 0.28);
+}
+body.console-shell #page-watch-history .history-console .history-muted-cell {
+  color: var(--console-muted);
+  font-size: 12px;
+}
+body.console-shell #page-watch-history .history-console .history-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex-shrink: 0;
+}
+body.console-shell #page-watch-history .history-console .history-inline-action {
+  min-height: 30px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+body.console-shell #page-watch-history .history-console .history-inline-action.is-active {
+  color: #ffffff;
+  background: var(--glass-cta-gradient, linear-gradient(135deg, #4f46e5, #2563eb));
+  border-color: transparent;
+}
+body.console-shell #page-watch-history .history-console .watch-ban-dialog {
+  width: min(540px, calc(100vw - 32px));
+  padding: 0;
+  border-radius: 22px;
+}
+body.console-shell #page-watch-history .history-console .watch-ban-dialog-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 18px 22px 14px;
+  border-bottom: 1px solid var(--console-line);
+}
+body.console-shell #page-watch-history .history-console .watch-ban-dialog-header h2 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--console-ink);
+}
+body.console-shell #page-watch-history .history-console .watch-ban-dialog-header .watch-history-detail-close {
+  position: static;
+}
+body.console-shell #page-watch-history .history-console .watch-ban-form {
+  display: grid;
+  gap: 16px;
+  padding: 20px 22px 22px;
+}
+body.console-shell #page-watch-history .history-console .watch-ban-field {
+  display: grid;
+  gap: 7px;
+}
+body.console-shell #page-watch-history .history-console .watch-ban-field label {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--console-ink);
+}
+body.console-shell #page-watch-history .history-console .watch-ban-field b {
+  color: var(--console-danger);
+}
+body.console-shell #page-watch-history .history-console .watch-ban-combobox {
+  position: relative;
+}
+body.console-shell #page-watch-history .history-console .watch-ban-field input {
+  width: 100%;
+  min-height: 42px;
+  padding: 8px 13px;
+  border-radius: 12px;
+  border: 1px solid var(--console-line);
+  background: var(--glass-field-bg, var(--console-surface));
+  color: var(--console-ink);
+  font-size: 13.5px;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+body.console-shell #page-watch-history .history-console .watch-ban-combobox input {
+  padding-right: 38px;
+}
+body.console-shell #page-watch-history .history-console .watch-ban-field input:focus {
+  outline: none;
+  border-color: var(--console-accent);
+  box-shadow: 0 0 0 3px var(--console-accent-soft);
+}
+body.console-shell #page-watch-history .history-console .watch-ban-field input[readonly] {
+  opacity: 0.78;
+}
+body.console-shell #page-watch-history .history-console .watch-ban-combo-toggle {
+  position: absolute;
+  top: 50%;
+  right: 6px;
+  transform: translateY(-50%);
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--console-muted);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+body.console-shell #page-watch-history .history-console .watch-ban-combo-toggle:hover {
+  background: var(--glass-surface-subtle, rgba(15, 23, 42, 0.06));
+  color: var(--console-ink);
+}
+body.console-shell #page-watch-history .history-console .watch-ban-combo-toggle svg {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+body.console-shell #page-watch-history .history-console .watch-ban-combo-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  right: 0;
+  z-index: 40;
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 6px;
+  border-radius: 14px;
+  border: 1px solid var(--console-line);
+  background: var(--glass-surface-strong, #ffffff);
+  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.16);
+  backdrop-filter: blur(22px) saturate(180%);
+  -webkit-backdrop-filter: blur(22px) saturate(180%);
+  display: grid;
+  gap: 2px;
+}
+body.console-shell #page-watch-history .history-console .watch-ban-combo-menu[hidden] {
+  display: none;
+}
+body.console-shell #page-watch-history .history-console .watch-ban-combo-group {
+  padding: 6px 10px 4px;
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--console-muted);
+}
+body.console-shell #page-watch-history .history-console .watch-ban-combo-option {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--console-ink);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+body.console-shell #page-watch-history .history-console .watch-ban-combo-option:hover {
+  background: var(--console-accent-soft);
+}
+body.console-shell #page-watch-history .history-console .watch-ban-combo-option.is-selected {
+  color: #ffffff;
+  background: var(--glass-cta-gradient, linear-gradient(135deg, #4f46e5, #2563eb));
+}
+body.console-shell #page-watch-history .history-console .watch-ban-combo-option.is-selected .watch-ban-combo-meta {
+  color: rgba(255, 255, 255, 0.85);
+}
+body.console-shell #page-watch-history .history-console .watch-ban-combo-option.is-banned:not(.is-selected) .watch-ban-combo-meta {
+  color: var(--console-danger);
+}
+body.console-shell #page-watch-history .history-console .watch-ban-combo-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 550;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+body.console-shell #page-watch-history .history-console .watch-ban-combo-meta {
+  font-size: 11.5px;
+  color: var(--console-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+body.console-shell #page-watch-history .history-console .watch-ban-combo-empty {
+  padding: 12px 10px;
+  font-size: 12px;
+  color: var(--console-muted);
+  text-align: center;
+}
+body.console-shell #page-watch-history .history-console .watch-ban-dot.is-live {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #10b981;
+  flex-shrink: 0;
+}
+body.console-shell #page-watch-history .history-console .watch-ban-combo-option.is-selected .watch-ban-dot.is-live {
+  background: #34d399;
+  box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.9);
+}
+body.console-shell #page-watch-history .history-console .watch-ban-linked-meta {
+  margin: 0;
+  padding: 10px 13px;
+  border-radius: 12px;
+  background: var(--console-accent-soft);
+  color: var(--console-muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+body.console-shell #page-watch-history .history-console .watch-ban-linked-meta.is-warning {
+  background: rgba(245, 158, 11, 0.12);
+  color: var(--console-ink);
+  border: 1px solid rgba(245, 158, 11, 0.28);
+}
+body.console-shell #page-watch-history .history-console .watch-ban-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  padding-top: 4px;
+}
+body.console-shell #page-watch-history .history-console .console-button.is-danger {
+  color: #ffffff;
+  background: var(--console-danger);
+  border-color: var(--console-danger);
+}
+@media (max-width: 768px) {
+  body.console-shell #page-watch-history .history-console .history-workspace-nav {
+    width: 100%;
+    justify-content: space-between;
+  }
+  body.console-shell #page-watch-history .history-console .history-workspace-tab {
+    flex: 1 1 auto;
+    justify-content: center;
+    padding: 0 10px;
+    font-size: 13px;
+  }
+  body.console-shell #page-watch-history .history-console .history-panel-body {
+    padding: 14px 16px 18px;
+  }
+  body.console-shell #page-watch-history .history-console .history-stats-controls {
+    width: 100%;
+    margin-left: 0;
+  }
+  body.console-shell #page-watch-history .history-console .history-search-field,
+  body.console-shell #page-watch-history .history-console .history-search-field:focus-within {
+    width: 100%;
+  }
+  body.console-shell #page-watch-history .history-console .history-stats-kpi-bar {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    padding: 14px 16px 0;
+  }
+  body.console-shell #page-watch-history .history-console .history-kpi-pill {
+    padding: 11px 12px;
+    gap: 9px;
+  }
+  body.console-shell #page-watch-history .history-console .history-kpi-icon {
+    width: 30px;
+    height: 30px;
+    border-radius: 9px;
+  }
+  body.console-shell #page-watch-history .history-console .history-kpi-icon svg {
+    width: 15px;
+    height: 15px;
+  }
+  body.console-shell #page-watch-history .history-console .history-kpi-pill strong {
+    font-size: 16px;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+  }
+  body.console-shell #page-watch-history .history-console .history-stats-grid,
+  body.console-shell #page-watch-history .history-console .history-bans-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  body.console-shell #page-watch-history .history-console .history-account-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  body.console-shell #page-watch-history .history-console .watch-ban-select {
+    max-width: 100%;
+    width: 100%;
+  }
+}

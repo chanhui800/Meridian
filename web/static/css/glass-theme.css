@@ -3723,10 +3723,28 @@ body.console-shell #page-watch-history .history-console .history-library > .cons
   -webkit-backdrop-filter: var(--glass-blur);
 }
 
+body.console-shell #page-watch-history .history-console .history-workspace-nav {
+  background: var(--glass-card-bg);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-shadow);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+}
+
+html[data-theme="dark"] body.console-shell #page-watch-history .history-console .history-tab-badge:not(.is-live):not(.is-danger) {
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--console-ink);
+}
+
+html[data-theme="dark"] body.console-shell #page-watch-history .history-console .history-tab-badge.is-live {
+  background: rgba(16, 185, 129, 0.22);
+  color: #34d399;
+}
+
 body.console-shell #page-watch-history .history-console .history-live-panel > .console-panel-heading {
-  border-color: rgba(var(--glass-success-rgb), 0.34);
+  border-color: var(--glass-border);
   background:
-    linear-gradient(135deg, rgba(var(--glass-success-rgb), 0.11), rgba(var(--glass-secondary-rgb), 0.04) 56%, transparent),
+    linear-gradient(135deg, rgba(var(--glass-success-rgb), 0.08), rgba(var(--glass-primary-rgb), 0.04) 56%, transparent),
     var(--glass-card-bg);
 }
 
@@ -4132,6 +4150,117 @@ html[data-theme="dark"] body.console-shell #page-watch-history .history-console 
     radial-gradient(circle at 92% 4%, rgba(var(--glass-secondary-rgb), 0.14), transparent 34%),
     rgba(11, 18, 34, 0.92);
   box-shadow: var(--glass-shadow-dialog), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+body.console-shell #page-watch-history .history-console .history-bans-panel,
+body.console-shell #page-watch-history .history-console .history-stats-panel {
+  border-radius: var(--glass-radius-xl);
+  border: 1px solid var(--glass-border);
+  background: var(--glass-card-bg);
+  box-shadow: var(--glass-shadow);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  overflow: hidden;
+}
+
+body.console-shell #page-watch-history .history-console .history-bans-panel > .console-panel-heading {
+  padding: 16px 22px;
+  border-bottom: 1px solid var(--glass-border);
+  background: linear-gradient(135deg, rgba(244, 63, 94, 0.09), rgba(var(--glass-secondary-rgb), 0.03) 56%, transparent);
+}
+
+body.console-shell #page-watch-history .history-console .history-stats-panel > .console-panel-heading {
+  padding: 16px 22px;
+  border-bottom: 1px solid var(--glass-border);
+  background: linear-gradient(135deg, rgba(var(--glass-primary-rgb), 0.08), rgba(var(--glass-secondary-rgb), 0.04) 56%, transparent);
+}
+
+body.console-shell #page-watch-history .history-console .history-period-tabs {
+  background: var(--glass-surface-subtle);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--glass-radius-pill);
+  padding: 3px;
+}
+
+body.console-shell #page-watch-history .history-console .history-period-tab {
+  border-radius: var(--glass-radius-pill);
+}
+
+body.console-shell #page-watch-history .history-console .history-period-tab[aria-selected="true"],
+body.console-shell #page-watch-history .history-console .history-period-tab.is-active {
+  color: #ffffff;
+  background: var(--glass-cta-gradient);
+  box-shadow: 0 4px 12px rgba(var(--glass-primary-rgb), 0.28);
+}
+
+body.console-shell #page-watch-history .history-console .history-kpi-pill {
+  border-radius: var(--glass-radius-lg);
+  border: 1px solid var(--glass-border);
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.52), rgba(255, 255, 255, 0.14)),
+    var(--glass-surface-subtle);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45);
+}
+
+html[data-theme="dark"] body.console-shell #page-watch-history .history-console .history-kpi-pill {
+  background: rgba(15, 23, 42, 0.56);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+body.console-shell #page-watch-history .history-console .history-search-field {
+  border-radius: var(--glass-radius-pill);
+  border: 1px solid var(--glass-border);
+  background: var(--glass-surface);
+}
+
+body.console-shell #page-watch-history .history-console .history-search-field:focus-within {
+  border-color: rgba(var(--glass-primary-rgb), 0.55);
+  box-shadow: 0 0 0 3px rgba(var(--glass-primary-rgb), 0.14);
+}
+
+body.console-shell #page-watch-history .history-console .history-account-card,
+body.console-shell #page-watch-history .history-console .history-ban-card {
+  border-radius: var(--glass-radius-xl);
+  border: 1px solid var(--glass-border);
+  background:
+    linear-gradient(145deg, rgba(255, 255, 255, 0.68), rgba(255, 255, 255, 0.34)),
+    var(--glass-surface);
+  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.05), inset 0 1px 0 rgba(255, 255, 255, 0.55);
+}
+
+html[data-theme="dark"] body.console-shell #page-watch-history .history-console .history-account-card,
+html[data-theme="dark"] body.console-shell #page-watch-history .history-console .history-ban-card {
+  background:
+    linear-gradient(145deg, rgba(30, 41, 59, 0.72), rgba(15, 23, 42, 0.64));
+  border-color: rgba(255, 255, 255, 0.1);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+}
+
+html[data-theme="dark"] body.console-shell #page-watch-history .history-console .history-account-metrics {
+  background: rgba(15, 23, 42, 0.55);
+  border-color: rgba(255, 255, 255, 0.08);
+}
+
+html[data-theme="dark"] body.console-shell #page-watch-history .history-console .history-account-bar {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+body.console-shell #page-watch-history .history-console .watch-history-detail-dialog.watch-ban-dialog {
+  width: min(500px, calc(100vw - 32px));
+  max-height: calc(100dvh - 48px);
+  overflow: visible;
+}
+
+html[data-theme="dark"] body.console-shell #page-watch-history .history-console .watch-ban-combo-menu {
+  background: rgba(15, 23, 42, 0.96);
+  border-color: rgba(255, 255, 255, 0.14);
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.45);
+}
+
+html[data-theme="dark"] body.console-shell #page-watch-history .history-console .history-host-code,
+html[data-theme="dark"] body.console-shell #page-watch-history .history-console .history-stat-chip {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.13);
 }
 
 body.console-shell #page-watch-history .history-console #watch-history-detail-content {

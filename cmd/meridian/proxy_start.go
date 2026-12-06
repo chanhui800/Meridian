@@ -642,6 +642,14 @@ func (pm *ProxyManager) StartSite(site Site) error {
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": countryDenialReason})
 			return
 		}
+		if pm.watchBanAdmission(site, target, requestPathTarget, routedUpstream(r), r) {
+			countryDenialReason = "watch_banned"
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "watch_banned", "message": "该账号在此后端已被限制观看"})
+			return
+		}
 		watchHistoryCapture = startWatchHistoryCapture(site, r, requestLogEntry.ResourceCategory, pm.database)
 		attachWatchHistoryStopIntentCapture(watchHistoryCapture, pm.database, site, r, inst.trustedProxies, requestStartedAt)
 

@@ -18,6 +18,7 @@ const (
 	accountRetentionMaxDays               = 3650
 	accountRetentionRequiredPlaybackSyncs = 5
 	accountRetentionSessionTTL            = 6 * time.Hour
+	accountRetentionRecompletionCooldown  = time.Hour
 	mediaLibraryCountBodyLimit            = 64 << 10
 	mediaLibraryCountMaxValue             = int64(1_000_000_000_000)
 )
@@ -134,11 +135,12 @@ type accountRetentionSession struct {
 }
 
 type accountRetentionTracker struct {
-	mu             sync.Mutex
-	database       *DB
-	sessions       map[string]*accountRetentionSession
-	cycleOverrides map[int64]int64
-	lastSweep      time.Time
+	mu                sync.Mutex
+	database          *DB
+	sessions          map[string]*accountRetentionSession
+	cycleOverrides    map[int64]int64
+	lastCompletedAtMS map[int64]int64
+	lastSweep         time.Time
 }
 
 // accountRetentionSessionLimit bounds the tracker's memory; identities
@@ -152,9 +154,24 @@ const accountRetentionSweepInterval = time.Minute
 
 func newAccountRetentionTracker(database *DB) *accountRetentionTracker {
 	return &accountRetentionTracker{
-		database:       database,
-		sessions:       make(map[string]*accountRetentionSession),
-		cycleOverrides: make(map[int64]int64),
+		database:          database,
+		sessions:          make(map[string]*accountRetentionSession),
+		cycleOverrides:    make(map[int64]int64),
+		lastCompletedAtMS: make(map[int64]int64),
+	}
+}
+
+func (tracker *accountRetentionTracker) SyncSiteCycle(siteID int64, startedAtMS, completedAtMS int64) {
+	if tracker == nil || siteID <= 0 {
+		return
+	}
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	if startedAtMS > tracker.cycleOverrides[siteID] {
+		tracker.cycleOverrides[siteID] = startedAtMS
+	}
+	if completedAtMS > tracker.lastCompletedAtMS[siteID] {
+		tracker.lastCompletedAtMS[siteID] = completedAtMS
 	}
 }
 
@@ -307,6 +324,19 @@ func (tracker *accountRetentionTracker) Observe(site Site, request *http.Request
 	} else if site.AccountRetentionStartedMS > override {
 		tracker.cycleOverrides[site.ID] = site.AccountRetentionStartedMS
 	}
+	lastCompletedAtMS := site.AccountRetentionCompletedMS
+	if recorded := tracker.lastCompletedAtMS[site.ID]; recorded > lastCompletedAtMS {
+		lastCompletedAtMS = recorded
+	} else if site.AccountRetentionCompletedMS > recorded {
+		tracker.lastCompletedAtMS[site.ID] = site.AccountRetentionCompletedMS
+	}
+	// A retention window is measured in days (1..3650). Once retention has
+	// already completed within the cooldown window, skip redundant playback
+	// sync completions so continuous streaming does not hammer SQLite or churn
+	// legacy Agent config hashes every ~50 seconds.
+	if lastCompletedAtMS > 0 && endedAt.UnixMilli()-lastCompletedAtMS < accountRetentionRecompletionCooldown.Milliseconds() {
+		return
+	}
 	session := tracker.sessions[key]
 	if session == nil || session.SiteID != site.ID || session.CycleStartedAtMS != cycleStartedAtMS {
 		if session == nil {
@@ -346,6 +376,9 @@ func (tracker *accountRetentionTracker) Observe(site Site, request *http.Request
 			defer tracker.mu.Unlock()
 			if updated {
 				tracker.cycleOverrides[site.ID] = completedAtMS
+				if completedAtMS > tracker.lastCompletedAtMS[site.ID] {
+					tracker.lastCompletedAtMS[site.ID] = completedAtMS
+				}
 				for sessionKey, current := range tracker.sessions {
 					if current.SiteID == site.ID {
 						delete(tracker.sessions, sessionKey)
