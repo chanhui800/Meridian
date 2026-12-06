@@ -15,10 +15,23 @@ let watchHistoryImageViewerState = { items: [], index: 0 };
 let watchHistorySitesCache = [];
 let watchHistoryRenderedItemsSignature = '';
 let watchHistoryRenderedLiveSignature = '';
+let watchHistoryRenderedStatsSignature = '';
+let watchHistoryRenderedBansSignature = '';
+let watchHistorySearchDebounceTimer = 0;
+let watchHistoryBanModalPreviousFocus = null;
 let watchHistoryState = {
   siteId: 'all',
   mediaType: 'all',
   range: 'all',
+  query: '',
+  selectedUser: '',
+  statsPeriod: 'all',
+  stats: null,
+  statsLoadError: '',
+  bans: [],
+  bansLoadError: '',
+  banModalOpen: false,
+  banModalTarget: null,
   items: [],
   liveItems: [],
   nextCursor: '',
@@ -239,6 +252,32 @@ function watchHistoryClientStopDetailsHTML(item) {
   return `<div><dt>停止确认</dt><dd>${esc(stop.label)}</dd></div>${stop.requestedAt ? timestamp('客户端停止请求', stop.requestedAt) : ''}${stop.stoppedAt ? timestamp(stop.state === 'confirmed' ? '源站确认停止' : '记录停止时间', stop.stoppedAt) : ''}`;
 }
 
+function watchHistoryBackendHostLabel(item) {
+  const explicit = String((item && item.backend_host) || '').trim().toLowerCase();
+  if (explicit && !/[\s/?#\\:@<>'"`]/.test(explicit)) return explicit;
+  const addr = String((item && item.source_address) || '').trim();
+  if (addr && /^https?:\/\/[^/?#\\\s]+(?:[/?#]|$)/i.test(addr)) {
+    try {
+      const target = new URL(addr);
+      const port = Number(target.port || (target.protocol === 'https:' ? 443 : 80));
+      if (!target.hostname || !Number.isInteger(port) || port < 1 || port > 65535) return '';
+      return target.hostname.toLowerCase();
+    } catch (_) {
+      return '';
+    }
+  }
+  return '';
+}
+
+function watchHistoryFormatWatchedDuration(seconds) {
+  const total = Math.max(0, Math.floor(Number(seconds) || 0));
+  if (total < 60) return total > 0 ? `${total} 秒` : '0 分钟';
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  if (hours > 0) return minutes > 0 ? `${hours} 小时 ${minutes} 分` : `${hours} 小时`;
+  return `${minutes} 分钟`;
+}
+
 function watchHistoryCardHTML(item, index, context = {}) {
   const title = String((item && (item.title || item.name)) || '').trim() || '未知媒体';
   const mediaType = String((item && (item.media_type || item.item_type)) || '').toLowerCase();
@@ -248,6 +287,7 @@ function watchHistoryCardHTML(item, index, context = {}) {
   const siteName = String((item && item.site_name) || '').trim() || '未知站点';
   const sourceName = watchHistorySourceNameLabel(item);
   const sourceAddress = watchHistorySourceAddressLabel(item);
+  const backendHost = watchHistoryBackendHostLabel(item);
   const sourceDisplayLabel = sourceName ? '目标站点' : '服务器地址';
   const sourceDisplayValue = sourceName || sourceAddress;
   const watchedAt = Number(item && (item.last_watched_at_ms || item.last_seen_at_ms || item.started_at_ms));
@@ -267,8 +307,11 @@ function watchHistoryCardHTML(item, index, context = {}) {
   const safeIndex = Number.isSafeInteger(Number(index)) ? Number(index) : 0;
   const titleID = `watch-history-title-${source}-${safeIndex}`;
   const identity = watchHistoryIdentityLabel(item);
+  const userName = String((item && item.user_name) || '').trim();
+  const isBanned = !!(item && item.is_banned === true);
+  const canBanLive = !!(live && userName && backendHost && !isBanned);
 
-  return `<article class="watch-history-card history-record${live ? ' is-live' : ''}" role="button" tabindex="0" data-history-index="${safeIndex}" data-history-source="${source}" aria-labelledby="${titleID}" aria-haspopup="dialog">
+  return `<article class="watch-history-card history-record${live ? ' is-live' : ''}${isBanned ? ' is-banned' : ''}" role="button" tabindex="0" data-history-index="${safeIndex}" data-history-source="${source}" aria-labelledby="${titleID}" aria-haspopup="dialog">
     <div class="watch-history-poster">
       ${posterURL ? `<img src="${posterURL}"${imageFallbacks.length ? ` data-watch-history-card-fallbacks="${esc(JSON.stringify(imageFallbacks))}"` : ''} alt="" loading="lazy" decoding="async">` : ''}
       <span class="watch-history-poster-fallback" aria-hidden="true">
@@ -279,15 +322,16 @@ function watchHistoryCardHTML(item, index, context = {}) {
       <div class="watch-history-card-heading">
         <h3 id="${titleID}">${esc(title)}</h3>
         ${live ? '<span class="watch-history-live-badge"><i></i>正在观看</span>' : (pending ? '<span class="watch-history-pending">补全中</span>' : '')}
+        ${isBanned ? '<span class="watch-history-banned-badge">已封禁</span>' : ''}
       </div>
       ${secondary ? `<p class="watch-history-secondary">${esc(secondary)}</p>` : ''}
-      <p class="watch-history-site"><span>${esc(siteName)}</span></p>
+      <p class="watch-history-site">${esc(siteName)}</p>
       ${sourceDisplayValue ? `<p class="watch-history-source-address"><span class="watch-history-source-address-label">${sourceDisplayLabel}</span><span class="watch-history-source-address-value">${esc(sourceDisplayValue)}</span></p>` : ''}
       ${identity ? `<p class="watch-history-identity">${esc(identity)}</p>` : ''}
       ${clientStop.state !== 'unknown' ? `<p class="watch-history-stop-note${clientStop.state === 'confirmed' ? ' is-confirmed' : ''}" data-client-stop-outcome="${esc(clientStop.state)}">${esc(clientStop.label)}</p>` : ''}
       ${progress > 0 ? `<div class="history-progress-line"><div class="watch-history-progress" role="progressbar" aria-label="观看进度 ${progressRounded}%" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${progressRounded}"><span style="width:${progress}%"></span></div><span>${progressRounded}%</span>${elapsedLabel ? `<span class="watch-history-progress-time">${esc(elapsedLabel)}</span>` : ''}</div>` : ''}
     </div>
-    <div class="history-record-meta"><span class="watch-history-type">${esc(watchHistoryTypeLabel(mediaType))}</span><time class="watch-history-time" ${isoTime ? `datetime="${isoTime}"` : ''}>${live ? `同步于 ${esc(timeText)}` : esc(timeText)}</time>${Number.isInteger(playCount) && playCount > 1 ? `<span class="history-play-count">播放 ${playCount} 次</span>` : ''}</div>
+    <div class="history-record-meta"><span class="watch-history-type">${esc(watchHistoryTypeLabel(mediaType))}</span><time class="watch-history-time" ${isoTime ? `datetime="${isoTime}"` : ''}>${live ? `同步于 ${esc(timeText)}` : esc(timeText)}</time>${Number.isInteger(playCount) && playCount > 1 ? `<span class="history-play-count">播放 ${playCount} 次</span>` : ''}${canBanLive ? `<button class="watch-history-card-ban" type="button" data-ban-session-index="${safeIndex}" aria-label="封禁 ${esc(userName)} 在 ${esc(backendHost)} 的观看">封禁观看</button>` : ''}</div>
     <button class="watch-history-card-delete history-delete-button" type="button" aria-label="删除${esc(title)}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5"/></svg></button>
   </article>`;
 }
@@ -802,7 +846,28 @@ function watchHistoryBindCards(grid) {
         watchHistoryDeleteItem(item);
       });
     }
+    const banButton = card.querySelector('.watch-history-card-ban');
+    if (banButton && banButton !== deleteButton) {
+      banButton.addEventListener('pointerdown', event => event.stopPropagation(), { passive: true });
+      banButton.addEventListener('click', event => {
+        event.preventDefault();
+        event.stopPropagation();
+        const index = Number(card.dataset.historyIndex);
+        const item = watchHistoryItemsForSource(card.dataset.historySource)[index];
+        if (!item) return;
+        watchHistoryOpenBanModal({
+          sessionId: Number(item.id) || 0,
+          userName: String(item.user_name || '').trim(),
+          backendHost: watchHistoryBackendHostLabel(item),
+          deviceId: String(item.device_id || '').trim(),
+          deviceName: String(item.device_name || item.client_name || '').trim(),
+          tokenStored: item.token_stored === true,
+          title: String(item.title || item.name || '').trim(),
+        });
+      });
+    }
     card.addEventListener('click', event => {
+      if (event.target?.closest?.('.watch-history-card-ban')) return;
       if (watchHistoryLongPressTriggered) {
         watchHistoryLongPressTriggered = false;
         event.preventDefault();
@@ -817,7 +882,7 @@ function watchHistoryBindCards(grid) {
       open();
     });
     card.addEventListener('keydown', event => {
-      if (event.target?.closest?.('.watch-history-card-delete')) return;
+      if (event.target?.closest?.('.watch-history-card-delete, .watch-history-card-ban')) return;
       if (event.key === 'Enter' || event.key === ' ') {
         event.preventDefault();
         open();
@@ -952,6 +1017,7 @@ function watchHistoryItemsRenderSignature(items, context = '') {
   const source = Array.isArray(items) ? items : [];
   return JSON.stringify([context, source.map(item => [
     item && item.id, item && item.site_id, item && item.source_key, item && item.source_address, item && item.source_name,
+    item && item.backend_host, item && item.is_banned,
     item && item.media_item_id, item && item.upstream_item_id,
     item && item.media_type, item && item.title, item && item.series_name,
     item && item.last_seen_at_ms, item && item.position_ticks, item && item.runtime_ticks,
@@ -959,6 +1025,310 @@ function watchHistoryItemsRenderSignature(items, context = '') {
     item && item.match_status, item && item.user_name, item && item.client_name,
     item && item.stopped_at_ms, item && item.client_stop_requested_at_ms, item && item.client_stop_outcome,
   ])]);
+}
+
+function watchHistoryOpenBanModal(target = {}) {
+  const modal = document.getElementById('watch-history-ban-modal');
+  const userInput = document.getElementById('watch-ban-username');
+  const hostInput = document.getElementById('watch-ban-host');
+  const reasonInput = document.getElementById('watch-ban-reason');
+  const metaBox = document.getElementById('watch-ban-linked-meta');
+  const cancelBtn = document.getElementById('watch-ban-cancel');
+  if (!modal || !userInput || !hostInput) return;
+  watchHistoryBanModalPreviousFocus = document.activeElement;
+  watchHistoryState.banModalOpen = true;
+  watchHistoryState.banModalTarget = {
+    sessionId: Number(target.sessionId) || 0,
+    deviceId: String(target.deviceId || '').trim(),
+  };
+  userInput.value = String(target.userName || '').trim();
+  hostInput.value = String(target.backendHost || '').trim();
+  if (reasonInput) reasonInput.value = '';
+  const fromSession = Number(target.sessionId) > 0;
+  userInput.readOnly = fromSession && !!userInput.value;
+  hostInput.readOnly = fromSession && !!hostInput.value;
+  if (metaBox) {
+    const hints = [];
+    if (target.deviceName || target.deviceId) {
+      hints.push(`将关联阻断设备：${target.deviceName || target.deviceId}`);
+    }
+    if (target.tokenStored) {
+      hints.push('已捕获会话 Token 摘要（服务端哈希比对，不展示原文）');
+    }
+    hints.push('规则将同步至主控与全部在线边缘 Agent，按“用户名 + 后端域名”及关联设备/Token 即时阻断。');
+    metaBox.textContent = hints.join(' · ');
+  }
+  modal.hidden = false;
+  if (typeof document !== 'undefined' && document.body && document.body.classList) {
+    document.body.classList.add('watch-history-modal-open');
+  }
+  const focusTarget = (fromSession && cancelBtn) ? cancelBtn : (userInput.value ? (hostInput.value ? reasonInput || cancelBtn : hostInput) : userInput);
+  if (focusTarget && typeof focusTarget.focus === 'function') focusTarget.focus();
+}
+
+function watchHistoryCloseBanModal() {
+  const modal = document.getElementById('watch-history-ban-modal');
+  if (!modal || modal.hidden) return false;
+  modal.hidden = true;
+  watchHistoryState.banModalOpen = false;
+  watchHistoryState.banModalTarget = null;
+  if (typeof document !== 'undefined' && document.body && document.body.classList) {
+    const detailModal = document.getElementById('watch-history-detail-modal');
+    if (!detailModal || detailModal.hidden) document.body.classList.remove('watch-history-modal-open');
+  }
+  if (watchHistoryBanModalPreviousFocus && typeof watchHistoryBanModalPreviousFocus.focus === 'function') {
+    watchHistoryBanModalPreviousFocus.focus();
+  }
+  watchHistoryBanModalPreviousFocus = null;
+  return true;
+}
+
+async function watchHistorySubmitBanForm(event) {
+  if (event && typeof event.preventDefault === 'function') event.preventDefault();
+  const userInput = document.getElementById('watch-ban-username');
+  const hostInput = document.getElementById('watch-ban-host');
+  const reasonInput = document.getElementById('watch-ban-reason');
+  const submitBtn = document.getElementById('watch-ban-submit');
+  const userName = String((userInput && userInput.value) || '').trim();
+  const backendHost = String((hostInput && hostInput.value) || '').trim();
+  const reason = String((reasonInput && reasonInput.value) || '').trim();
+  if (!userName) {
+    Toast.error('请输入要封禁的用户名');
+    if (userInput && typeof userInput.focus === 'function') userInput.focus();
+    return;
+  }
+  if (!backendHost) {
+    Toast.error('请输入目标后端域名');
+    if (hostInput && typeof hostInput.focus === 'function') hostInput.focus();
+    return;
+  }
+  if (submitBtn) submitBtn.disabled = true;
+  try {
+    const target = watchHistoryState.banModalTarget || {};
+    await API.createWatchBan({
+      session_id: Number(target.sessionId) || 0,
+      user_name: userName,
+      backend_host: backendHost,
+      device_id: String(target.deviceId || '').trim(),
+      reason,
+    });
+    watchHistoryCloseBanModal();
+    Toast.success(`已封禁 ${userName} @ ${backendHost}`);
+    await loadWatchHistory(true);
+  } catch (error) {
+    Toast.error((error && error.message) || '创建观看封禁失败');
+  } finally {
+    if (submitBtn && submitBtn.isConnected) submitBtn.disabled = false;
+  }
+}
+
+async function watchHistoryUnban(ban) {
+  const banID = Number(ban && ban.id);
+  if (!Number.isSafeInteger(banID) || banID <= 0) return;
+  if (!confirm(`确认解除“${String(ban.user_name || '')} @ ${String(ban.backend_host || '')}”的观看封禁？`)) return;
+  try {
+    await API.deleteWatchBan(banID);
+    Toast.success(`已解除 ${ban.user_name} @ ${ban.backend_host} 封禁`);
+    await loadWatchHistory(true);
+  } catch (error) {
+    Toast.error((error && error.message) || '解除观看封禁失败');
+  }
+}
+
+function watchHistoryRenderBans() {
+  const section = document.getElementById('watch-history-bans-section');
+  const countBadge = document.getElementById('watch-history-bans-count');
+  const body = document.getElementById('watch-history-bans-body');
+  if (!section || !body) return;
+  const bans = Array.isArray(watchHistoryState.bans) ? watchHistoryState.bans : [];
+  if (countBadge) countBadge.textContent = String(bans.length);
+  const signature = JSON.stringify([watchHistoryState.bansLoadError, bans]);
+  if (signature === watchHistoryRenderedBansSignature) return;
+  watchHistoryRenderedBansSignature = signature;
+
+  if (watchHistoryState.bansLoadError) {
+    body.innerHTML = `<div class="watch-history-empty"><span>观看封禁读取失败：${esc(watchHistoryState.bansLoadError)}</span></div>`;
+    return;
+  }
+  if (bans.length === 0) {
+    body.innerHTML = '<div class="watch-history-empty watch-history-compact-empty"><span>暂无生效中的观看封禁。可在“正在观看”卡片、用户统计行或点击右上角“添加封禁”按“用户名 + 后端域名”维度阻断播放。</span></div>';
+    return;
+  }
+  body.innerHTML = `<div class="history-table-wrapper" tabindex="0" role="region" aria-label="观看封禁列表">
+    <table class="history-data-table watch-bans-table">
+      <thead>
+        <tr>
+          <th scope="col">用户名</th>
+          <th scope="col">后端域名</th>
+          <th scope="col">关联阻断</th>
+          <th scope="col">备注 / 来源</th>
+          <th scope="col">更新时间</th>
+          <th scope="col">操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${bans.map((ban, idx) => {
+          const devCount = Number(ban.linked_device_count) || 0;
+          const tokCount = Number(ban.linked_token_count) || 0;
+          const uidCount = Number(ban.linked_user_id_count) || 0;
+          const linkedChips = [
+            `<span class="history-stat-chip">${devCount} 设备</span>`,
+            `<span class="history-stat-chip">${tokCount} Token</span>`,
+            uidCount > 0 ? `<span class="history-stat-chip">${uidCount} UID</span>` : '',
+          ].filter(Boolean).join('');
+          const note = [ban.reason, ban.site_name].filter(Boolean).join(' · ') || '—';
+          return `<tr>
+            <th scope="row"><span class="history-user-cell"><span class="history-user-avatar is-danger" aria-hidden="true">${esc(watchHistoryCastInitial(ban.user_name))}</span><strong>${esc(ban.user_name)}</strong></span></th>
+            <td><code class="history-host-code">${esc(ban.backend_host)}</code></td>
+            <td><div class="history-chip-list">${linkedChips}</div></td>
+            <td class="history-muted-cell">${esc(note)}</td>
+            <td class="history-num-cell">${esc(watchHistoryFormatTime(ban.updated_at_ms || ban.created_at_ms))}</td>
+            <td><button type="button" class="console-button history-inline-action" data-unban-index="${idx}">解封</button></td>
+          </tr>`;
+        }).join('')}
+      </tbody>
+    </table>
+  </div>`;
+  body.querySelectorAll('[data-unban-index]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const ban = bans[Number(btn.dataset.unbanIndex)];
+      if (ban) watchHistoryUnban(ban);
+    });
+  });
+}
+
+function watchHistoryRenderStats() {
+  const section = document.getElementById('watch-history-stats-section');
+  const summaryEl = document.getElementById('watch-history-stats-summary');
+  const bodyEl = document.getElementById('watch-history-stats-body');
+  if (!section || !bodyEl) return;
+
+  section.querySelectorAll('[data-stats-period]').forEach(tab => {
+    const active = tab.dataset.statsPeriod === watchHistoryState.statsPeriod;
+    tab.setAttribute('aria-selected', active ? 'true' : 'false');
+    tab.classList.toggle('is-active', active);
+  });
+
+  const stats = watchHistoryState.stats;
+  const users = Array.isArray(stats && stats.users) ? stats.users : [];
+  const summary = (stats && stats.summary) || { total_users: 0, total_plays: 0, total_watched_seconds: 0, active_sessions: 0, active_bans: (watchHistoryState.bans || []).length };
+  const signature = JSON.stringify([watchHistoryState.statsPeriod, watchHistoryState.selectedUser, watchHistoryState.statsLoadError, summary, users]);
+  if (signature === watchHistoryRenderedStatsSignature) return;
+  watchHistoryRenderedStatsSignature = signature;
+
+  if (summaryEl) {
+    summaryEl.innerHTML = `
+      <div class="history-kpi-pill"><span>统计账号</span><strong>${esc(String(summary.total_users || 0))}</strong></div>
+      <div class="history-kpi-pill"><span>播放次数</span><strong>${esc(String(summary.total_plays || 0))}</strong></div>
+      <div class="history-kpi-pill"><span>累计时长</span><strong>${esc(watchHistoryFormatWatchedDuration(summary.total_watched_seconds))}</strong></div>
+      <div class="history-kpi-pill"><span>生效封禁</span><strong>${esc(String(summary.active_bans || 0))}</strong></div>
+    `;
+  }
+
+  if (watchHistoryState.statsLoadError) {
+    bodyEl.innerHTML = `<div class="watch-history-empty"><span>用户统计读取失败：${esc(watchHistoryState.statsLoadError)}</span></div>`;
+    return;
+  }
+  if (users.length === 0) {
+    bodyEl.innerHTML = '<div class="watch-history-empty watch-history-compact-empty"><span>当前周期与搜索条件下暂无账号播放统计。</span></div>';
+    return;
+  }
+
+  bodyEl.innerHTML = `<div class="history-table-wrapper" tabindex="0" role="region" aria-label="账号观看统计表">
+    <table class="history-data-table watch-stats-table">
+      <thead>
+        <tr>
+          <th scope="col">账号</th>
+          <th scope="col">播放次数</th>
+          <th scope="col">影片数</th>
+          <th scope="col">累计时长</th>
+          <th scope="col">设备数</th>
+          <th scope="col">后端域名</th>
+          <th scope="col">最近观看</th>
+          <th scope="col">操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${users.map((user, idx) => {
+          const hosts = Array.isArray(user.backend_hosts) ? user.backend_hosts : [];
+          const bannedSet = new Set(Array.isArray(user.banned_hosts) ? user.banned_hosts : []);
+          const selected = watchHistoryState.selectedUser && watchHistoryState.selectedUser.toLowerCase() === String(user.user_name || '').toLowerCase();
+          const hostChips = hosts.length
+            ? hosts.map(h => `<span class="history-stat-chip${bannedSet.has(h) ? ' is-banned' : ''}">${esc(h)}${bannedSet.has(h) ? ' · 已封' : ''}</span>`).join('')
+            : '<span class="history-muted-cell">—</span>';
+          const canBanHost = hosts.find(h => !bannedSet.has(h)) || hosts[0] || '';
+          return `<tr class="${selected ? 'is-selected-row' : ''}">
+            <th scope="row">
+              <span class="history-user-cell">
+                <span class="history-user-avatar" aria-hidden="true">${esc(watchHistoryCastInitial(user.user_name))}</span>
+                <span class="history-user-copy">
+                  <strong>${esc(user.user_name)}</strong>
+                  ${user.active_count > 0 ? `<span class="watch-history-live-badge"><i></i>在看 ${user.active_count}</span>` : ''}
+                  ${bannedSet.size > 0 ? '<span class="watch-history-banned-badge">已封禁</span>' : ''}
+                </span>
+              </span>
+            </th>
+            <td class="history-num-cell">${esc(String(user.play_count || 0))}</td>
+            <td class="history-num-cell">${esc(String(user.unique_media_count || 0))}</td>
+            <td class="history-num-cell">${esc(watchHistoryFormatWatchedDuration(user.watched_seconds))}</td>
+            <td class="history-num-cell">${esc(String(user.device_count || 0))}</td>
+            <td><div class="history-chip-list">${hostChips}</div></td>
+            <td class="history-num-cell">${esc(watchHistoryFormatTime(user.last_seen_at_ms))}</td>
+            <td>
+              <div class="history-row-actions">
+                ${user.can_ban ? `<button type="button" class="console-button history-inline-action" data-filter-user-index="${idx}">${selected ? '取消筛选' : '查看记录'}</button>` : ''}
+                ${user.can_ban && canBanHost ? `<button type="button" class="watch-history-card-ban history-inline-action" data-ban-user-index="${idx}" data-ban-host="${esc(canBanHost)}">封禁</button>` : ''}
+              </div>
+            </td>
+          </tr>`;
+        }).join('')}
+      </tbody>
+    </table>
+  </div>`;
+
+  bodyEl.querySelectorAll('[data-filter-user-index]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const user = users[Number(btn.dataset.filterUserIndex)];
+      if (!user) return;
+      const next = watchHistoryState.selectedUser && watchHistoryState.selectedUser.toLowerCase() === String(user.user_name || '').toLowerCase()
+        ? ''
+        : String(user.user_name || '').trim();
+      watchHistoryState.selectedUser = next;
+      watchHistoryRenderActiveUserChip();
+      loadWatchHistory(true);
+    });
+  });
+  bodyEl.querySelectorAll('[data-ban-user-index]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const user = users[Number(btn.dataset.banUserIndex)];
+      if (!user) return;
+      watchHistoryOpenBanModal({
+        userName: String(user.user_name || '').trim(),
+        backendHost: String(btn.dataset.banHost || '').trim(),
+      });
+    });
+  });
+}
+
+function watchHistoryRenderActiveUserChip() {
+  const chip = document.getElementById('watch-history-active-user-chip');
+  if (!chip) return;
+  const user = String(watchHistoryState.selectedUser || '').trim();
+  if (!user) {
+    chip.hidden = true;
+    chip.innerHTML = '';
+    return;
+  }
+  chip.hidden = false;
+  chip.innerHTML = `<span>已筛选账号：<strong>${esc(user)}</strong></span><button type="button" class="history-chip-clear" id="watch-history-clear-user" aria-label="清除账号筛选">×</button>`;
+  const clearBtn = document.getElementById('watch-history-clear-user');
+  if (clearBtn) {
+    clearBtn.onclick = () => {
+      watchHistoryState.selectedUser = '';
+      watchHistoryRenderActiveUserChip();
+      loadWatchHistory(true);
+    };
+  }
 }
 
 function watchHistoryRenderLive() {
@@ -1040,6 +1410,8 @@ function watchHistoryFilters(reset = false) {
   const filters = { limit: WATCH_HISTORY_PAGE_SIZE };
   if (watchHistoryState.siteId !== 'all') filters.site_id = watchHistoryState.siteId;
   if (watchHistoryState.mediaType !== 'all') filters.media_type = watchHistoryState.mediaType;
+  if (watchHistoryState.query) filters.q = watchHistoryState.query;
+  if (watchHistoryState.selectedUser) filters.user_name = watchHistoryState.selectedUser;
   const fromMS = watchHistoryRangeStart(watchHistoryState.range);
   if (fromMS > 0) filters.from_ms = Math.trunc(fromMS);
   if (!reset && watchHistoryState.nextCursor) filters.cursor = watchHistoryState.nextCursor;
@@ -1050,6 +1422,15 @@ function watchHistoryLiveFilters() {
   const filters = {};
   if (watchHistoryState.siteId !== 'all') filters.site_id = watchHistoryState.siteId;
   if (watchHistoryState.mediaType !== 'all') filters.media_type = watchHistoryState.mediaType;
+  if (watchHistoryState.query) filters.q = watchHistoryState.query;
+  if (watchHistoryState.selectedUser) filters.user_name = watchHistoryState.selectedUser;
+  return filters;
+}
+
+function watchHistoryStatsFilters() {
+  const filters = { period: watchHistoryState.statsPeriod || 'all' };
+  if (watchHistoryState.siteId !== 'all') filters.site_id = watchHistoryState.siteId;
+  if (watchHistoryState.query) filters.q = watchHistoryState.query;
   return filters;
 }
 
@@ -1117,11 +1498,23 @@ async function loadWatchHistory(reset, options = {}) {
     const liveRequest = API.getActiveWatchHistory(watchHistoryLiveFilters())
       .then(response => ({ response, error: '' }))
       .catch(error => ({ response: null, error: watchHistoryAuxiliaryError(error, '请求失败') }));
-    const [siteResult, response, tmdbResult, liveResult] = await Promise.all([
+    const statsRequest = typeof API.getWatchHistoryStats === 'function'
+      ? API.getWatchHistoryStats(watchHistoryStatsFilters())
+        .then(response => ({ response, error: '' }))
+        .catch(error => ({ response: null, error: watchHistoryAuxiliaryError(error, '请求失败') }))
+      : Promise.resolve({ response: null, error: '' });
+    const bansRequest = typeof API.listWatchBans === 'function'
+      ? API.listWatchBans()
+        .then(response => ({ items: Array.isArray(response && response.items) ? response.items : [], error: '' }))
+        .catch(error => ({ items: watchHistoryState.bans, error: watchHistoryAuxiliaryError(error, '请求失败') }))
+      : Promise.resolve({ items: watchHistoryState.bans, error: '' });
+    const [siteResult, response, tmdbResult, liveResult, statsResult, bansResult] = await Promise.all([
       siteRequest,
       API.getWatchHistory(watchHistoryFilters(reset)),
       tmdbRequest,
       liveRequest,
+      statsRequest,
+      bansRequest,
     ]);
     if (generation !== watchHistoryLoadGeneration || Router.current !== 'watch-history' || !page.isConnected) return;
     // siteResult.sites is already normalized by the request promise. A second
@@ -1153,8 +1546,14 @@ async function loadWatchHistory(reset, options = {}) {
     watchHistoryState.tmdbLoadError = tmdbResult.error;
     watchHistoryState.liveLoadError = liveResult.error;
     if (liveResult.response) watchHistoryState.liveItems = watchHistoryNormalizeItems(liveResult.response).filter(watchHistoryItemIsActive);
+    if (statsResult.response) watchHistoryState.stats = statsResult.response;
+    watchHistoryState.statsLoadError = statsResult.error;
+    watchHistoryState.bans = Array.isArray(bansResult.items) ? bansResult.items : [];
+    watchHistoryState.bansLoadError = bansResult.error;
     watchHistoryState.loading = false;
     watchHistoryRenderLive();
+    watchHistoryRenderBans();
+    watchHistoryRenderStats();
     watchHistoryRenderItems();
     scheduleWatchHistoryRefresh();
   } catch (error) {
@@ -1187,14 +1586,20 @@ async function clearVisibleWatchHistory() {
 function stopWatchHistoryRefresh() {
   if (watchHistoryRefreshTimer) clearTimeout(watchHistoryRefreshTimer);
   watchHistoryRefreshTimer = 0;
+  if (watchHistorySearchDebounceTimer) clearTimeout(watchHistorySearchDebounceTimer);
+  watchHistorySearchDebounceTimer = 0;
   watchHistoryLoadGeneration += 1;
   watchHistoryState.loading = false;
   watchHistoryRenderedItemsSignature = '';
   watchHistoryRenderedLiveSignature = '';
+  watchHistoryRenderedStatsSignature = '';
+  watchHistoryRenderedBansSignature = '';
   watchHistoryCancelLongPress();
   watchHistoryLongPressTriggered = false;
   watchHistoryDetailPreviousFocus = null;
   watchHistoryImagePreviousFocus = null;
+  watchHistoryBanModalPreviousFocus = null;
+  watchHistoryCloseBanModal();
   watchHistoryCloseDetails();
   watchHistoryCloseImageViewer();
   if (watchHistoryKeydownHandler && typeof document !== 'undefined' && document.removeEventListener) {
@@ -1216,17 +1621,48 @@ function renderWatchHistory() {
   watchHistoryState.sitesLoadError = '';
   watchHistoryState.tmdbLoadError = '';
   watchHistoryState.liveLoadError = '';
+  watchHistoryState.statsLoadError = '';
+  watchHistoryState.bansLoadError = '';
   watchHistoryRenderedItemsSignature = '';
   watchHistoryRenderedLiveSignature = '';
+  watchHistoryRenderedStatsSignature = '';
+  watchHistoryRenderedBansSignature = '';
   page.innerHTML = `<div class="console-page history-console watch-history-page">
     <header class="console-heading">
-      <div><p class="console-eyebrow">Meridian / playback</p><h1>观看历史</h1><p class="console-lead">查看当前播放、观看进度与已经保存的记录。</p></div>
-      <div class="console-heading-actions"><span class="console-status is-online">${WATCH_HISTORY_REFRESH_INTERVAL_MS / 1000} 秒自动刷新</span><button type="button" class="console-button" id="watch-history-refresh">刷新</button></div>
+      <div><p class="console-eyebrow">Meridian / playback</p><h1>观看历史</h1><p class="console-lead">查看当前播放、封禁管控、账号统计与历史观看记录。</p></div>
+      <div class="console-heading-actions"><span class="console-status is-online">${WATCH_HISTORY_REFRESH_INTERVAL_MS / 1000} 秒自动刷新</span><button type="button" class="console-button" id="watch-history-add-ban">添加封禁</button><button type="button" class="console-button" id="watch-history-refresh">刷新</button></div>
     </header>
     <div class="watch-history-notice history-notice" id="watch-history-notice" role="status" aria-live="polite" aria-atomic="true" hidden></div>
     <section class="console-panel history-live-panel" id="watch-history-live-section" aria-labelledby="watch-history-live-title" hidden>
       <header class="console-panel-heading"><div><h2 id="watch-history-live-title">正在观看 <b class="history-count" id="watch-history-live-count">0</b></h2><p id="watch-history-live-description">正在读取播放会话…</p></div><span class="console-status is-online">正在同步</span></header>
       <div class="watch-history-live-grid history-record-list" id="watch-history-live-grid" aria-label="正在观看列表"></div>
+    </section>
+    <section class="console-panel history-bans-panel" id="watch-history-bans-section" aria-labelledby="watch-history-bans-title">
+      <header class="console-panel-heading">
+        <div><h2 id="watch-history-bans-title">观看封禁 <b class="history-count" id="watch-history-bans-count" role="status" aria-atomic="true">0</b></h2><p>按“用户名 + 后端域名”维度阻断播放，并自动关联封禁对应设备 ID 与会话 Token。</p></div>
+        <button type="button" class="console-button" id="watch-history-bans-add">+ 添加封禁</button>
+      </header>
+      <div class="history-panel-body" id="watch-history-bans-body"></div>
+    </section>
+    <section class="console-panel history-stats-panel" id="watch-history-stats-section" aria-labelledby="watch-history-stats-title">
+      <header class="console-panel-heading history-stats-heading">
+        <div><h2 id="watch-history-stats-title">账号观看统计</h2><p>按日 / 周 / 月 / 全量统计各账号播放次数、观看时长与后端分布。</p></div>
+        <div class="history-period-tabs" role="tablist" aria-label="统计周期">
+          <button type="button" role="tab" class="history-period-tab" data-stats-period="day" aria-selected="false">日</button>
+          <button type="button" role="tab" class="history-period-tab" data-stats-period="week" aria-selected="false">周</button>
+          <button type="button" role="tab" class="history-period-tab" data-stats-period="month" aria-selected="false">月</button>
+          <button type="button" role="tab" class="history-period-tab" data-stats-period="all" aria-selected="true">全量</button>
+        </div>
+      </header>
+      <div class="history-stats-kpi-bar" id="watch-history-stats-summary" aria-label="观看统计摘要"></div>
+      <div class="history-account-search-bar">
+        <label class="history-search-field" for="watch-history-account-search">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <input type="search" id="watch-history-account-search" placeholder="搜索账号用户名、后端域名或影片名称…" autocomplete="off" spellcheck="false" value="${esc(watchHistoryState.query || '')}">
+        </label>
+        <div class="history-active-user-chip" id="watch-history-active-user-chip" hidden></div>
+      </div>
+      <div class="history-panel-body" id="watch-history-stats-body"></div>
     </section>
     <section class="console-panel history-library" aria-labelledby="watch-history-library-title">
       <header class="console-panel-heading"><div><h2 id="watch-history-library-title">观看记录</h2><p id="watch-history-status" role="status" aria-live="polite">正在读取观看历史…</p></div><button type="button" class="console-button history-clear-button" id="watch-history-clear">清空记录</button></header>
@@ -1244,6 +1680,25 @@ function renderWatchHistory() {
         <button type="button" class="watch-history-detail-close" data-watch-history-close aria-label="关闭详情">×</button><div id="watch-history-detail-content"></div>
       </div>
     </div>
+    <div class="watch-history-detail-modal watch-ban-modal" id="watch-history-ban-modal" hidden>
+      <div class="watch-history-detail-backdrop" data-watch-ban-close></div>
+      <div class="watch-history-detail-dialog watch-ban-dialog" role="dialog" aria-modal="true" aria-labelledby="watch-ban-dialog-title" tabindex="-1">
+        <header class="watch-ban-dialog-header">
+          <h2 id="watch-ban-dialog-title">添加观看封禁</h2>
+          <button type="button" class="watch-history-detail-close" data-watch-ban-close aria-label="关闭封禁弹窗">×</button>
+        </header>
+        <form class="watch-ban-form" id="watch-ban-form">
+          <label class="watch-ban-field" for="watch-ban-username"><span>用户名 <b>*</b></span><input type="text" id="watch-ban-username" maxlength="128" placeholder="例如：alice" required autocomplete="off"></label>
+          <label class="watch-ban-field" for="watch-ban-host"><span>后端域名 <b>*</b></span><input type="text" id="watch-ban-host" maxlength="255" placeholder="例如：origin.example.com" required autocomplete="off"></label>
+          <label class="watch-ban-field" for="watch-ban-reason"><span>封禁原因（可选）</span><input type="text" id="watch-ban-reason" maxlength="256" placeholder="例如：多设备异常共享" autocomplete="off"></label>
+          <p class="watch-ban-linked-meta" id="watch-ban-linked-meta"></p>
+          <div class="watch-ban-actions">
+            <button type="button" class="console-button" id="watch-ban-cancel" data-watch-ban-close>取消</button>
+            <button type="submit" class="console-button is-danger" id="watch-ban-submit">确认封禁</button>
+          </div>
+        </form>
+      </div>
+    </div>
     <footer class="watch-history-attribution">This product uses the TMDB API but is not endorsed or certified by TMDB. <a href="https://www.themoviedb.org/" target="_blank" rel="noopener noreferrer">了解 TMDB</a></footer>
   </div>`;
   watchHistoryEnsureImageViewer();
@@ -1251,6 +1706,7 @@ function renderWatchHistory() {
   const siteSelect = document.getElementById('watch-history-site');
   const typeSelect = document.getElementById('watch-history-type');
   const rangeSelect = document.getElementById('watch-history-range');
+  const searchInput = document.getElementById('watch-history-account-search');
   siteSelect.value = watchHistoryState.siteId;
   typeSelect.value = watchHistoryState.mediaType;
   rangeSelect.value = watchHistoryState.range;
@@ -1266,6 +1722,52 @@ function renderWatchHistory() {
     watchHistoryState.range = rangeSelect.value;
     loadWatchHistory(true);
   };
+  if (searchInput) {
+    const triggerSearch = () => {
+      const next = String(searchInput.value || '').trim();
+      if (next === watchHistoryState.query) return;
+      watchHistoryState.query = next;
+      loadWatchHistory(true);
+    };
+    searchInput.addEventListener('input', () => {
+      if (watchHistorySearchDebounceTimer) clearTimeout(watchHistorySearchDebounceTimer);
+      watchHistorySearchDebounceTimer = setTimeout(() => {
+        watchHistorySearchDebounceTimer = 0;
+        triggerSearch();
+      }, 250);
+    });
+    searchInput.addEventListener('keydown', event => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        if (watchHistorySearchDebounceTimer) clearTimeout(watchHistorySearchDebounceTimer);
+        watchHistorySearchDebounceTimer = 0;
+        triggerSearch();
+      }
+    });
+  }
+  const statsSection = document.getElementById('watch-history-stats-section');
+  if (statsSection) {
+    statsSection.querySelectorAll('[data-stats-period]').forEach(tab => {
+      tab.addEventListener('click', () => {
+        const period = tab.dataset.statsPeriod || 'all';
+        if (period === watchHistoryState.statsPeriod) return;
+        watchHistoryState.statsPeriod = period;
+        watchHistoryRenderStats();
+        loadWatchHistory(true);
+      });
+    });
+  }
+  const openManualBan = () => watchHistoryOpenBanModal({});
+  const topAddBan = document.getElementById('watch-history-add-ban');
+  const sectionAddBan = document.getElementById('watch-history-bans-add');
+  if (topAddBan) topAddBan.onclick = openManualBan;
+  if (sectionAddBan) sectionAddBan.onclick = openManualBan;
+  const banForm = document.getElementById('watch-ban-form');
+  if (banForm) banForm.addEventListener('submit', watchHistorySubmitBanForm);
+  document.querySelectorAll('[data-watch-ban-close]').forEach(element => {
+    element.addEventListener('click', watchHistoryCloseBanModal);
+  });
+  watchHistoryRenderActiveUserChip();
   document.getElementById('watch-history-refresh').onclick = () => loadWatchHistory(true);
   document.getElementById('watch-history-clear').onclick = clearVisibleWatchHistory;
   document.getElementById('watch-history-more').onclick = () => loadWatchHistory(false);
@@ -1273,7 +1775,10 @@ function renderWatchHistory() {
     element.addEventListener('click', watchHistoryCloseDetails);
   });
   watchHistoryKeydownHandler = event => {
-    if (event.key === 'Escape' && !watchHistoryCloseImageViewer()) watchHistoryCloseDetails();
+    if (event.key === 'Escape') {
+      if (watchHistoryCloseBanModal()) return;
+      if (!watchHistoryCloseImageViewer()) watchHistoryCloseDetails();
+    }
     watchHistoryTrapDialogFocus(event);
   };
   if (typeof document.addEventListener === 'function') document.addEventListener('keydown', watchHistoryKeydownHandler);

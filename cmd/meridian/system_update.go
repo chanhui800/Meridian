@@ -217,16 +217,31 @@ type systemUpdateRelease struct {
 	Notes   string
 }
 
+func isTruthyQueryParam(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
 // Keep the version and release notes in one snapshot so cached status cannot
 // accidentally describe a different update from the one offered for install.
 func fetchSystemUpdateLatestRelease(ctx context.Context) (systemUpdateRelease, error) {
-	systemUpdateLatestCache.Lock()
-	if systemUpdateLatestCache.version != "" && time.Since(systemUpdateLatestCache.fetchedAt) < systemUpdateLatestCacheTTL {
-		release := systemUpdateRelease{Version: systemUpdateLatestCache.version, Notes: systemUpdateLatestCache.notes}
+	return fetchSystemUpdateLatestReleaseWithOptions(ctx, false)
+}
+
+func fetchSystemUpdateLatestReleaseWithOptions(ctx context.Context, forceRefresh bool) (systemUpdateRelease, error) {
+	if !forceRefresh {
+		systemUpdateLatestCache.Lock()
+		if systemUpdateLatestCache.version != "" && time.Since(systemUpdateLatestCache.fetchedAt) < systemUpdateLatestCacheTTL {
+			release := systemUpdateRelease{Version: systemUpdateLatestCache.version, Notes: systemUpdateLatestCache.notes}
+			systemUpdateLatestCache.Unlock()
+			return release, nil
+		}
 		systemUpdateLatestCache.Unlock()
-		return release, nil
 	}
-	systemUpdateLatestCache.Unlock()
 
 	requestCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -237,6 +252,9 @@ func fetchSystemUpdateLatestRelease(ctx context.Context) (systemUpdateRelease, e
 	}
 	request.Header.Set("Accept", "application/vnd.github+json")
 	request.Header.Set("User-Agent", "Meridian/"+strings.TrimPrefix(appVersion, "v"))
+	if forceRefresh {
+		request.Header.Set("Cache-Control", "no-cache")
+	}
 	client := &http.Client{Timeout: 15 * time.Second}
 	response, err := client.Do(request)
 	if err != nil {
@@ -317,7 +335,10 @@ func (a *App) handleSystemUpdateStatus(w http.ResponseWriter, r *http.Request) {
 		a.jsonErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	release, err := fetchSystemUpdateLatestRelease(r.Context())
+	w.Header().Set("Cache-Control", "no-store")
+	query := r.URL.Query()
+	forceRefresh := isTruthyQueryParam(query.Get("refresh")) || isTruthyQueryParam(query.Get("force"))
+	release, err := fetchSystemUpdateLatestReleaseWithOptions(r.Context(), forceRefresh)
 	if err != nil {
 		a.jsonErr(w, http.StatusBadGateway, "failed to check for updates")
 		return

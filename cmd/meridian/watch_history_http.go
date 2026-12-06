@@ -119,7 +119,7 @@ func (a *App) handleWatchHistory(w http.ResponseWriter, r *http.Request) {
 			readLimit = 101
 		}
 		entries, err := a.db.ListWatchHistory(WatchHistoryFilter{
-			SiteID: siteID, MediaType: mediaType, Query: query.Get("q"), FromMS: fromMS, ToMS: toMS,
+			SiteID: siteID, MediaType: mediaType, Query: query.Get("q"), UserName: query.Get("user_name"), BackendHost: query.Get("backend_host"), FromMS: fromMS, ToMS: toMS,
 			BeforeMS: beforeMS, BeforeID: beforeID, Limit: readLimit,
 		})
 		if err != nil {
@@ -171,6 +171,18 @@ func (a *App) handleWatchHistoryItem(w http.ResponseWriter, r *http.Request) {
 		a.handleActiveWatchHistory(w, r)
 		return
 	}
+	if rawID == "stats" {
+		a.handleWatchHistoryStats(w, r)
+		return
+	}
+	if rawID == "bans" {
+		a.handleWatchBans(w, r)
+		return
+	}
+	if strings.HasPrefix(rawID, "bans/") {
+		a.handleWatchBanItem(w, r, strings.TrimPrefix(rawID, "bans/"))
+		return
+	}
 	if rawID == "" || strings.Contains(rawID, "/") {
 		http.NotFound(w, r)
 		return
@@ -213,7 +225,7 @@ func (a *App) handleActiveWatchHistory(w http.ResponseWriter, r *http.Request) {
 		a.jsonErr(w, http.StatusBadRequest, "媒体类型无效")
 		return
 	}
-	entries, err := a.db.ListActiveWatchHistory(WatchHistoryFilter{SiteID: siteID, MediaType: mediaType, Query: query.Get("q")})
+	entries, err := a.db.ListActiveWatchHistory(WatchHistoryFilter{SiteID: siteID, MediaType: mediaType, Query: query.Get("q"), UserName: query.Get("user_name"), BackendHost: query.Get("backend_host")})
 	if err != nil {
 		a.jsonErr(w, http.StatusInternalServerError, "读取正在观看失败")
 		return
@@ -230,4 +242,86 @@ func (a *App) handleActiveWatchHistory(w http.ResponseWriter, r *http.Request) {
 		items = append(items, watchHistoryResponseEntry{WatchHistoryEntry: entry, PosterAvailable: validTMDBPosterPath(entry.PosterPath), ProgressPercent: progress})
 	}
 	a.jsonOK(w, watchHistoryActiveResponse{Items: items, ObservedAtMS: time.Now().UnixMilli(), ActiveWindowSeconds: int64(watchHistoryActiveWindow / time.Second)})
+}
+
+func (a *App) handleWatchHistoryStats(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		a.jsonErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	query := r.URL.Query()
+	siteID, err := parseNonNegativeQueryInt64(query.Get("site_id"))
+	if err != nil {
+		a.jsonErr(w, http.StatusBadRequest, "站点筛选无效")
+		return
+	}
+	period, ok := normalizeWatchHistoryStatsPeriod(query.Get("period"))
+	if !ok {
+		a.jsonErr(w, http.StatusBadRequest, "统计周期无效，仅支持 day、week、month、all")
+		return
+	}
+	stats, err := a.db.GetWatchHistoryStats(WatchHistoryStatsFilter{
+		Period: period,
+		SiteID: siteID,
+		Query:  query.Get("q"),
+	})
+	if err != nil {
+		a.jsonErr(w, http.StatusInternalServerError, "读取用户观看统计失败")
+		return
+	}
+	a.jsonOK(w, stats)
+}
+
+func (a *App) handleWatchBans(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		items, err := a.db.ListWatchBans()
+		if err != nil {
+			a.jsonErr(w, http.StatusInternalServerError, "读取观看封禁列表失败")
+			return
+		}
+		a.jsonOK(w, map[string]any{"items": items})
+	case http.MethodPost:
+		var req WatchBanCreateRequest
+		if err := decodeJSONBody(w, r, &req); err != nil {
+			a.jsonErr(w, http.StatusBadRequest, "请求参数无效")
+			return
+		}
+		entry, err := a.db.CreateWatchBan(req)
+		if err != nil {
+			a.jsonErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		a.jsonOK(w, map[string]any{"ban": entry})
+	default:
+		w.Header().Set("Allow", "GET, POST")
+		a.jsonErr(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (a *App) handleWatchBanItem(w http.ResponseWriter, r *http.Request, rawID string) {
+	if rawID == "" || strings.Contains(rawID, "/") {
+		http.NotFound(w, r)
+		return
+	}
+	banID, err := strconv.ParseInt(rawID, 10, 64)
+	if err != nil || banID <= 0 {
+		http.NotFound(w, r)
+		return
+	}
+	if r.Method != http.MethodDelete {
+		w.Header().Set("Allow", "DELETE")
+		a.jsonErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if err := a.db.DeleteWatchBan(banID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			a.jsonErr(w, http.StatusNotFound, "封禁规则不存在")
+			return
+		}
+		a.jsonErr(w, http.StatusInternalServerError, "解除观看封禁失败")
+		return
+	}
+	a.jsonOK(w, map[string]any{"deleted": true, "id": banID})
 }

@@ -175,6 +175,8 @@ type NodeReport struct {
 	ClientAccessHash              string                   `json:"client_access_hash,omitempty"`
 	ClientAccessAttemptedRevision int64                    `json:"client_access_attempted_revision,omitempty"`
 	ClientAccessError             string                   `json:"client_access_error,omitempty"`
+	WatchBanRevision              int64                    `json:"watch_ban_revision,omitempty"`
+	WatchBanHash                  string                   `json:"watch_ban_hash,omitempty"`
 	ApplyError                    string                   `json:"apply_error,omitempty"`
 	ApplyErrorAtMS                int64                    `json:"apply_error_at_ms,omitempty"`
 	ApplyFailures                 int64                    `json:"apply_failures,omitempty"`

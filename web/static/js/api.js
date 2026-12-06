@@ -166,7 +166,10 @@ const API = {
   savePanelSettings(data) { return this.request('POST', '/api/panel-settings', data); },
   requestPanelCertificate(data) { return this.request('POST', '/api/panel-certificate/issue', data); },
   restartSystem() { return this.request('POST', '/api/system/restart', {}); },
-  systemUpdate() { return this.request('GET', '/api/system/update'); },
+  systemUpdate(options) {
+    const refresh = !!(options && (options.refresh === true || options.force === true));
+    return this.request('GET', refresh ? '/api/system/update?refresh=1' : '/api/system/update');
+  },
   applySystemUpdate() { return this.request('POST', '/api/system/update', {}); },
   async exportBackup(password, includeTLS) {
     const res = await fetch('/api/backup/export', {
@@ -260,6 +263,25 @@ const API = {
     });
     const query = params.toString();
     return this.request('GET', '/api/watch-history/active' + (query ? '?' + query : ''));
+  },
+  getWatchHistoryStats(filters) {
+    const params = new URLSearchParams();
+    Object.entries(filters || {}).forEach(([key, value]) => {
+      if (value !== undefined && value !== null && value !== '') params.set(key, String(value));
+    });
+    const query = params.toString();
+    return this.request('GET', '/api/watch-history/stats' + (query ? '?' + query : ''));
+  },
+  listWatchBans() {
+    return this.request('GET', '/api/watch-history/bans');
+  },
+  createWatchBan(data) {
+    return this.request('POST', '/api/watch-history/bans', data || {});
+  },
+  deleteWatchBan(id) {
+    const value = Number(id);
+    if (!Number.isSafeInteger(value) || value <= 0) return Promise.reject(new Error('封禁规则无效'));
+    return this.request('DELETE', '/api/watch-history/bans/' + value);
   },
   clearWatchHistory(siteId) {
     const params = new URLSearchParams();

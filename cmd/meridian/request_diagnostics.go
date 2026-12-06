@@ -794,7 +794,7 @@ func sanitizeRequestDiagnostics(value RequestDiagnostics) RequestDiagnostics {
 	if value.ResponseStatusCode < 100 || value.ResponseStatusCode > 599 {
 		value.ResponseStatusCode = 0
 	}
-	value.TerminationReason = requestDiagnosticsEnum(value.TerminationReason, "completed", "client_canceled", "client_deadline", "upstream_error", "downstream_error", "proxy_aborted", "site_stopping", "client_country_denied", "client_country_unknown")
+	value.TerminationReason = requestDiagnosticsEnum(value.TerminationReason, "completed", "client_canceled", "client_deadline", "upstream_error", "downstream_error", "proxy_aborted", "site_stopping", "client_country_denied", "client_country_unknown", "watch_banned")
 	for _, field := range []**int64{&value.DurationMS, &value.UpstreamFirstByteMS, &value.BodyFirstByteMS, &value.DNSDurationMS, &value.TCPDurationMS, &value.TLSDurationMS} {
 		if *field != nil && (**field < 0 || **field > requestDiagnosticsMaxDurationMS) {
 			*field = nil

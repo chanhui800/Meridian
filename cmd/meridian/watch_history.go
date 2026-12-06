@@ -105,14 +105,16 @@ type watchHistoryEvent struct {
 }
 
 type WatchHistoryFilter struct {
-	SiteID    int64
-	MediaType string
-	Query     string
-	FromMS    int64
-	ToMS      int64
-	BeforeMS  int64
-	BeforeID  int64
-	Limit     int
+	SiteID      int64
+	MediaType   string
+	Query       string
+	UserName    string
+	BackendHost string
+	FromMS      int64
+	ToMS        int64
+	BeforeMS    int64
+	BeforeID    int64
+	Limit       int
 }
 
 type WatchHistoryEntry struct {
@@ -122,6 +124,8 @@ type WatchHistoryEntry struct {
 	SourceKey               string                   `json:"source_key,omitempty"`
 	SourceAddress           string                   `json:"source_address,omitempty"`
 	SourceName              string                   `json:"source_name,omitempty"`
+	BackendHost             string                   `json:"backend_host,omitempty"`
+	IsBanned                bool                     `json:"is_banned,omitempty"`
 	MediaItemID             int64                    `json:"media_item_id"`
 	UpstreamItemID          string                   `json:"upstream_item_id"`
 	MediaType               string                   `json:"media_type"`
@@ -2119,8 +2123,16 @@ func (d *DB) ListWatchHistory(filter WatchHistoryFilter) ([]WatchHistoryEntry, e
 		args = append(args, filter.MediaType)
 	}
 	if filter.Query != "" {
-		conditions = append(conditions, "(instr(lower(mi.title), lower(?))>0 OR instr(lower(mi.original_title), lower(?))>0 OR instr(lower(mi.series_name), lower(?))>0 OR instr(lower(COALESCE(NULLIF(ws.user_name, ''), su.user_name, '')), lower(?))>0 OR instr(lower(COALESCE(whs.source_name, '')), lower(?))>0)")
-		args = append(args, filter.Query, filter.Query, filter.Query, filter.Query, filter.Query)
+		conditions = append(conditions, "(instr(lower(mi.title), lower(?))>0 OR instr(lower(mi.original_title), lower(?))>0 OR instr(lower(mi.series_name), lower(?))>0 OR instr(lower(COALESCE(NULLIF(ws.user_name, ''), su.user_name, '')), lower(?))>0 OR instr(lower(COALESCE(whs.source_name, '')), lower(?))>0 OR instr(lower(COALESCE(whs.source_address, '')), lower(?))>0 OR instr(lower(s.name), lower(?))>0 OR instr(lower(s.target_url), lower(?))>0 OR instr(lower(ws.device_name), lower(?))>0)")
+		args = append(args, filter.Query, filter.Query, filter.Query, filter.Query, filter.Query, filter.Query, filter.Query, filter.Query, filter.Query)
+	}
+	if _, userNorm := normalizeWatchBanUserName(filter.UserName); userNorm != "" {
+		conditions = append(conditions, "lower(COALESCE(NULLIF(ws.user_name, ''), su.user_name, ''))=?")
+		args = append(args, userNorm)
+	}
+	if hostFilter := normalizeWatchBanBackendHost(filter.BackendHost); hostFilter != "" {
+		conditions = append(conditions, "(instr(lower(COALESCE(NULLIF(whs.source_address,''), s.target_url)), ?)>0)")
+		args = append(args, hostFilter)
 	}
 	if filter.FromMS > 0 {
 		conditions = append(conditions, "ws.last_seen_at_ms>=?")
@@ -2174,7 +2186,7 @@ func (d *DB) ListWatchHistory(filter WatchHistoryFilter) ([]WatchHistoryEntry, e
 		WHERE `+strings.Join(outerConditions, " AND ")+`
 		ORDER BY last_seen_at_ms DESC, history_id DESC LIMIT ?
 	)
-	SELECT ws.id, ws.site_id, s.name, COALESCE(whs.source_address,''), COALESCE(whs.source_name,''), mi.id, mi.upstream_item_id, mi.media_type,
+	SELECT ws.id, ws.site_id, s.name, s.target_url, COALESCE(whs.source_address,''), COALESCE(whs.source_name,''), mi.id, mi.upstream_item_id, mi.media_type,
 		mi.title, mi.original_title, mi.production_year, mi.series_name, mi.season_number, mi.episode_number,
 		mi.tmdb_type, mi.tmdb_id, mi.overview, mi.poster_path, mi.backdrop_path, mi.release_date, mi.vote_average,
 		mi.genres_json, mi.status, mi.last_air_date, mi.next_air_date, mi.next_season_number, mi.next_episode_number,
@@ -2196,9 +2208,9 @@ func (d *DB) ListWatchHistory(filter WatchHistoryFilter) ([]WatchHistoryEntry, e
 	entries := make([]WatchHistoryEntry, 0)
 	for rows.Next() {
 		var entry WatchHistoryEntry
-		var castJSON, genresJSON, stillsJSON string
+		var siteTargetURL, castJSON, genresJSON, stillsJSON string
 		var completed, tokenStored int
-		if err := rows.Scan(&entry.ID, &entry.SiteID, &entry.SiteName, &entry.SourceAddress, &entry.SourceName, &entry.MediaItemID, &entry.UpstreamItemID, &entry.MediaType,
+		if err := rows.Scan(&entry.ID, &entry.SiteID, &entry.SiteName, &siteTargetURL, &entry.SourceAddress, &entry.SourceName, &entry.MediaItemID, &entry.UpstreamItemID, &entry.MediaType,
 			&entry.Title, &entry.OriginalTitle, &entry.ProductionYear, &entry.SeriesName, &entry.SeasonNumber, &entry.EpisodeNumber,
 			&entry.TMDBType, &entry.TMDBID, &entry.Overview, &entry.PosterPath, &entry.BackdropPath, &entry.ReleaseDate, &entry.VoteAverage,
 			&genresJSON, &entry.Status, &entry.LastAirDate, &entry.NextAirDate, &entry.NextSeasonNumber, &entry.NextEpisodeNumber,
@@ -2208,12 +2220,21 @@ func (d *DB) ListWatchHistory(filter WatchHistoryFilter) ([]WatchHistoryEntry, e
 			return nil, err
 		}
 		entry.SourceKey, entry.UpstreamItemID = splitWatchHistoryStoredItemID(entry.UpstreamItemID)
+		rawSourceAddr := entry.SourceAddress
 		entry.SourceAddress = watchHistoryDisplaySourceAddress(entry.SourceKey, entry.SourceAddress)
 		if entry.SourceKey == "" {
 			entry.SourceName = ""
-		} else if entry.SourceName == "" {
-			entry.SourceName = d.resolvePathTargetSourceName(entry.SiteID, entry.SourceKey, entry.SourceAddress)
+			entry.BackendHost = normalizeWatchBanBackendHost(siteTargetURL)
+		} else {
+			entry.BackendHost = normalizeWatchBanBackendHost(rawSourceAddr)
+			if entry.BackendHost == "" {
+				entry.BackendHost = normalizeWatchBanBackendHost(siteTargetURL)
+			}
+			if entry.SourceName == "" {
+				entry.SourceName = d.resolvePathTargetSourceName(entry.SiteID, entry.SourceKey, entry.SourceAddress)
+			}
 		}
+		entry.IsBanned = d.isUserHostBanned(entry.UserName, entry.BackendHost)
 		entry.Genres = decodeWatchHistoryGenres(genresJSON)
 		entry.Stills = decodeWatchHistoryStills(stillsJSON)
 		entry.Cast = decodeWatchHistoryCast(castJSON)
@@ -2252,15 +2273,23 @@ func (d *DB) listActiveWatchHistoryAt(filter WatchHistoryFilter, now time.Time) 
 		args = append(args, filter.MediaType)
 	}
 	if filter.Query != "" {
-		conditions = append(conditions, "(instr(lower(mi.title), lower(?))>0 OR instr(lower(mi.original_title), lower(?))>0 OR instr(lower(mi.series_name), lower(?))>0 OR instr(lower(COALESCE(NULLIF(ws.user_name, ''), su.user_name, '')), lower(?))>0 OR instr(lower(COALESCE(whs.source_name, '')), lower(?))>0)")
-		args = append(args, filter.Query, filter.Query, filter.Query, filter.Query, filter.Query)
+		conditions = append(conditions, "(instr(lower(mi.title), lower(?))>0 OR instr(lower(mi.original_title), lower(?))>0 OR instr(lower(mi.series_name), lower(?))>0 OR instr(lower(COALESCE(NULLIF(ws.user_name, ''), su.user_name, '')), lower(?))>0 OR instr(lower(COALESCE(whs.source_name, '')), lower(?))>0 OR instr(lower(COALESCE(whs.source_address, '')), lower(?))>0 OR instr(lower(s.name), lower(?))>0 OR instr(lower(s.target_url), lower(?))>0 OR instr(lower(ws.device_name), lower(?))>0)")
+		args = append(args, filter.Query, filter.Query, filter.Query, filter.Query, filter.Query, filter.Query, filter.Query, filter.Query, filter.Query)
+	}
+	if _, userNorm := normalizeWatchBanUserName(filter.UserName); userNorm != "" {
+		conditions = append(conditions, "lower(COALESCE(NULLIF(ws.user_name, ''), su.user_name, ''))=?")
+		args = append(args, userNorm)
+	}
+	if hostFilter := normalizeWatchBanBackendHost(filter.BackendHost); hostFilter != "" {
+		conditions = append(conditions, "(instr(lower(COALESCE(NULLIF(whs.source_address,''), s.target_url)), ?)>0)")
+		args = append(args, hostFilter)
 	}
 	// Read a bounded superset so pending stops can be overlaid immediately and
 	// a denied result can restore activity before its asynchronous write lands.
 	args = append(args, watchHistoryGlobalRowLimit)
 	// #nosec G202 -- conditions contains only fixed SQL fragments selected by
 	// validated filters; every caller-supplied value remains a bound parameter.
-	rows, err := d.db.Query(`SELECT ws.id, ws.site_id, s.name, COALESCE(whs.source_address,''), COALESCE(whs.source_name,''), mi.id, mi.upstream_item_id, mi.media_type,
+	rows, err := d.db.Query(`SELECT ws.id, ws.site_id, s.name, s.target_url, COALESCE(whs.source_address,''), COALESCE(whs.source_name,''), mi.id, mi.upstream_item_id, mi.media_type,
 		mi.title, mi.original_title, mi.production_year, mi.series_name, mi.season_number, mi.episode_number,
 		mi.tmdb_type, mi.tmdb_id, mi.overview, mi.poster_path, mi.backdrop_path, mi.release_date, mi.vote_average,
 		mi.genres_json, mi.status, mi.last_air_date, mi.next_air_date, mi.next_season_number, mi.next_episode_number,
@@ -2284,9 +2313,9 @@ func (d *DB) listActiveWatchHistoryAt(filter WatchHistoryFilter, now time.Time) 
 	entries := make([]WatchHistoryEntry, 0)
 	for rows.Next() {
 		var entry WatchHistoryEntry
-		var castJSON, genresJSON, stillsJSON string
+		var siteTargetURL, castJSON, genresJSON, stillsJSON string
 		var completed, tokenStored int
-		if err := rows.Scan(&entry.ID, &entry.SiteID, &entry.SiteName, &entry.SourceAddress, &entry.SourceName, &entry.MediaItemID, &entry.UpstreamItemID, &entry.MediaType,
+		if err := rows.Scan(&entry.ID, &entry.SiteID, &entry.SiteName, &siteTargetURL, &entry.SourceAddress, &entry.SourceName, &entry.MediaItemID, &entry.UpstreamItemID, &entry.MediaType,
 			&entry.Title, &entry.OriginalTitle, &entry.ProductionYear, &entry.SeriesName, &entry.SeasonNumber, &entry.EpisodeNumber,
 			&entry.TMDBType, &entry.TMDBID, &entry.Overview, &entry.PosterPath, &entry.BackdropPath, &entry.ReleaseDate, &entry.VoteAverage,
 			&genresJSON, &entry.Status, &entry.LastAirDate, &entry.NextAirDate, &entry.NextSeasonNumber, &entry.NextEpisodeNumber,
@@ -2296,12 +2325,21 @@ func (d *DB) listActiveWatchHistoryAt(filter WatchHistoryFilter, now time.Time) 
 			return nil, err
 		}
 		entry.SourceKey, entry.UpstreamItemID = splitWatchHistoryStoredItemID(entry.UpstreamItemID)
+		rawSourceAddr := entry.SourceAddress
 		entry.SourceAddress = watchHistoryDisplaySourceAddress(entry.SourceKey, entry.SourceAddress)
 		if entry.SourceKey == "" {
 			entry.SourceName = ""
-		} else if entry.SourceName == "" {
-			entry.SourceName = d.resolvePathTargetSourceName(entry.SiteID, entry.SourceKey, entry.SourceAddress)
+			entry.BackendHost = normalizeWatchBanBackendHost(siteTargetURL)
+		} else {
+			entry.BackendHost = normalizeWatchBanBackendHost(rawSourceAddr)
+			if entry.BackendHost == "" {
+				entry.BackendHost = normalizeWatchBanBackendHost(siteTargetURL)
+			}
+			if entry.SourceName == "" {
+				entry.SourceName = d.resolvePathTargetSourceName(entry.SiteID, entry.SourceKey, entry.SourceAddress)
+			}
 		}
+		entry.IsBanned = d.isUserHostBanned(entry.UserName, entry.BackendHost)
 		entry.Completed = completed == 1
 		entry.TokenStored = tokenStored == 1
 		d.watchHistoryStops.overlay(&entry)

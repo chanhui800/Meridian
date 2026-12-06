@@ -4134,6 +4134,89 @@ html[data-theme="dark"] body.console-shell #page-watch-history .history-console 
   box-shadow: var(--glass-shadow-dialog), inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 
+body.console-shell #page-watch-history .history-console .history-bans-panel,
+body.console-shell #page-watch-history .history-console .history-stats-panel {
+  border-radius: var(--glass-radius-xl);
+  border: 1px solid var(--glass-border);
+  background: var(--glass-card-bg);
+  box-shadow: var(--glass-shadow);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  overflow: hidden;
+}
+
+body.console-shell #page-watch-history .history-console .history-bans-panel > .console-panel-heading {
+  padding: 16px 22px;
+  border-bottom: 1px solid var(--glass-border);
+  background: linear-gradient(135deg, rgba(244, 63, 94, 0.09), rgba(var(--glass-secondary-rgb), 0.03) 56%, transparent);
+}
+
+body.console-shell #page-watch-history .history-console .history-stats-panel > .console-panel-heading {
+  padding: 16px 22px;
+  border-bottom: 1px solid var(--glass-border);
+  background: linear-gradient(135deg, rgba(var(--glass-primary-rgb), 0.08), rgba(var(--glass-secondary-rgb), 0.04) 56%, transparent);
+}
+
+body.console-shell #page-watch-history .history-console .history-period-tabs {
+  background: var(--glass-surface-subtle);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--glass-radius-pill);
+  padding: 3px;
+}
+
+body.console-shell #page-watch-history .history-console .history-period-tab {
+  border-radius: var(--glass-radius-pill);
+}
+
+body.console-shell #page-watch-history .history-console .history-period-tab[aria-selected="true"],
+body.console-shell #page-watch-history .history-console .history-period-tab.is-active {
+  color: #ffffff;
+  background: var(--glass-cta-gradient);
+  box-shadow: 0 4px 12px rgba(var(--glass-primary-rgb), 0.28);
+}
+
+body.console-shell #page-watch-history .history-console .history-stats-kpi {
+  border-radius: var(--glass-radius-lg);
+  border: 1px solid var(--glass-border);
+  background: var(--glass-surface-subtle);
+}
+
+body.console-shell #page-watch-history .history-console .history-search-field {
+  border-radius: var(--glass-radius-pill);
+  border: 1px solid var(--glass-border);
+  background: var(--glass-surface);
+}
+
+body.console-shell #page-watch-history .history-console .history-search-field:focus-within {
+  border-color: rgba(var(--glass-primary-rgb), 0.55);
+  box-shadow: 0 0 0 3px rgba(var(--glass-primary-rgb), 0.14);
+}
+
+body.console-shell #page-watch-history .history-console .history-data-table thead th {
+  background: var(--glass-surface-subtle);
+  border-bottom-color: var(--glass-border);
+}
+
+body.console-shell #page-watch-history .history-console .history-data-table tbody th,
+body.console-shell #page-watch-history .history-console .history-data-table tbody td {
+  border-bottom-color: var(--glass-border);
+}
+
+body.console-shell #page-watch-history .history-console .watch-history-detail-dialog.watch-ban-dialog {
+  width: min(500px, calc(100vw - 32px));
+  max-height: calc(100dvh - 48px);
+}
+
+html[data-theme="dark"] body.console-shell #page-watch-history .history-console .history-data-table tbody tr:hover {
+  background: rgba(255, 255, 255, 0.035);
+}
+
+html[data-theme="dark"] body.console-shell #page-watch-history .history-console .history-host-code,
+html[data-theme="dark"] body.console-shell #page-watch-history .history-console .history-stat-chip {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(255, 255, 255, 0.12);
+}
+
 body.console-shell #page-watch-history .history-console #watch-history-detail-content {
   overscroll-behavior: contain;
   scrollbar-gutter: stable;

@@ -1,0 +1,409 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestWatchBanCreateListDeleteAndAutoHarvest(t *testing.T) {
+	app := newTestApp(t)
+	now := time.Now()
+	nowMS := now.UnixMilli()
+
+	site, err := app.db.CreateSite("Cinema Alpha", 19201, "https://emby-a.example.com:8920", "passthrough", "", "", "", 0, 0)
+	if err != nil {
+		t.Fatalf("CreateSite: %v", err)
+	}
+	siteID := site.ID
+
+	rawToken := "secret-emby-token-abcdef1234567890"
+	tokenCipher, err := encryptWatchHistoryToken(rawToken)
+	if err != nil {
+		t.Fatalf("encryptWatchHistoryToken: %v", err)
+	}
+	if _, err := app.db.db.Exec(`INSERT INTO media_items(id,site_id,upstream_item_id,media_type,title,created_at_ms,updated_at_ms) VALUES(101,?,'item-1','Movie','Test Film',?,?)`, siteID, nowMS, nowMS); err != nil {
+		t.Fatalf("insert media_items: %v", err)
+	}
+	if _, err := app.db.db.Exec(`INSERT INTO watch_sessions(id,site_id,media_item_id,session_hash,started_at_ms,last_seen_at_ms,stopped_at_ms,position_ticks,runtime_ticks,play_method,completed,user_name,user_id,device_id,device_name,client_name,play_session_id,token_ciphertext)
+		VALUES(201,?,101,'hash-201',?,?,0,12000000000,36000000000,'DirectPlay',0,'alice','uid-alice-001','dev-appletv-01','Living Room TV','Infuse','ps-201',?)`,
+		siteID, nowMS-60_000, nowMS-5_000, tokenCipher); err != nil {
+		t.Fatalf("insert watch_sessions: %v", err)
+	}
+
+	activeBefore, err := app.db.ListActiveWatchHistory(WatchHistoryFilter{})
+	if err != nil {
+		t.Fatalf("ListActiveWatchHistory before ban: %v", err)
+	}
+	if len(activeBefore) != 1 || activeBefore[0].BackendHost != "emby-a.example.com" || activeBefore[0].IsBanned {
+		t.Fatalf("unexpected active before ban: %+v", activeBefore)
+	}
+
+	// Create ban directly from the active session.
+	ban, err := app.db.CreateWatchBan(WatchBanCreateRequest{
+		SessionID: 201,
+		Reason:    "共享账号异常播放",
+	})
+	if err != nil {
+		t.Fatalf("CreateWatchBan: %v", err)
+	}
+	if ban.UserName != "alice" || ban.BackendHost != "emby-a.example.com" {
+		t.Fatalf("unexpected ban target: %+v", ban)
+	}
+	if ban.LinkedDeviceCount != 1 || ban.LinkedTokenCount != 1 || ban.LinkedUserIDCount != 1 {
+		t.Fatalf("expected harvested device/token/user_id counts = 1/1/1, got %+v", ban)
+	}
+
+	// Ban JSON must never leak the raw token.
+	encoded, _ := json.Marshal(ban)
+	if strings.Contains(string(encoded), rawToken) {
+		t.Fatalf("watch ban JSON leaked raw token")
+	}
+
+	// Active session should immediately be stopped and vanish from 正在观看.
+	activeAfter, err := app.db.ListActiveWatchHistory(WatchHistoryFilter{})
+	if err != nil {
+		t.Fatalf("ListActiveWatchHistory after ban: %v", err)
+	}
+	if len(activeAfter) != 0 {
+		t.Fatalf("expected active session to be stopped after ban, got %d", len(activeAfter))
+	}
+
+	// History entry should reflect is_banned=true and backend_host.
+	history, err := app.db.ListWatchHistory(WatchHistoryFilter{UserName: "ALICE"})
+	if err != nil {
+		t.Fatalf("ListWatchHistory: %v", err)
+	}
+	if len(history) != 1 || !history[0].IsBanned || history[0].BackendHost != "emby-a.example.com" {
+		t.Fatalf("unexpected history entry after ban: %+v", history)
+	}
+
+	// Delete ban restores clean state.
+	if err := app.db.DeleteWatchBan(ban.ID); err != nil {
+		t.Fatalf("DeleteWatchBan: %v", err)
+	}
+	bans, err := app.db.ListWatchBans()
+	if err != nil {
+		t.Fatalf("ListWatchBans: %v", err)
+	}
+	if len(bans) != 0 {
+		t.Fatalf("expected 0 bans after delete, got %d", len(bans))
+	}
+	if app.db.isUserHostBanned("alice", "emby-a.example.com") {
+		t.Fatalf("expected alice@emby-a.example.com to be unbanned")
+	}
+}
+
+func TestWatchBanRequestMatchingAndHostIsolation(t *testing.T) {
+	app := newTestApp(t)
+	nowMS := time.Now().UnixMilli()
+
+	site, err := app.db.CreateSite("Cinema Beta", 19202, "https://origin-one.example.com:8920", "passthrough", "", "", "", 0, 0)
+	if err != nil {
+		t.Fatalf("CreateSite: %v", err)
+	}
+	siteID := site.ID
+	rawToken := "tok-banned-998877665544332211"
+	tokenCipher, err := encryptWatchHistoryToken(rawToken)
+	if err != nil {
+		t.Fatalf("encryptWatchHistoryToken: %v", err)
+	}
+	if _, err := app.db.db.Exec(`INSERT INTO media_items(id,site_id,upstream_item_id,media_type,title,created_at_ms,updated_at_ms) VALUES(102,?,'item-2','Movie','Stream Film',?,?)`, siteID, nowMS, nowMS); err != nil {
+		t.Fatalf("insert media_items: %v", err)
+	}
+	if _, err := app.db.db.Exec(`INSERT INTO watch_sessions(id,site_id,media_item_id,session_hash,started_at_ms,last_seen_at_ms,stopped_at_ms,user_name,user_id,device_id,token_ciphertext)
+		VALUES(202,?,102,'hash-202',?,?,0,'bob','uid-bob-123','dev-ipad-99',?)`,
+		siteID, nowMS-30_000, nowMS-1_000, tokenCipher); err != nil {
+		t.Fatalf("insert watch_sessions: %v", err)
+	}
+
+	if _, err := app.db.CreateWatchBan(WatchBanCreateRequest{SessionID: 202}); err != nil {
+		t.Fatalf("CreateWatchBan: %v", err)
+	}
+
+	// 1. Blocked by linked DeviceId alone (no Username, no Token).
+	reqDeviceOnly := httptest.NewRequest(http.MethodGet, "https://proxy.example.com/emby/videos/102/stream.mkv?DeviceId=dev-ipad-99", nil)
+	if !app.db.matchWatchBanRequest(siteID, "", []string{"origin-one.example.com"}, reqDeviceOnly) {
+		t.Fatalf("expected request with banned linked DeviceId to be blocked")
+	}
+
+	// 2. Blocked by linked Token alone (different device, no Username).
+	reqTokenOnly := httptest.NewRequest(http.MethodGet, "https://proxy.example.com/emby/videos/102/stream.mkv?api_key="+rawToken+"&DeviceId=dev-new-01", nil)
+	if !app.db.matchWatchBanRequest(siteID, "", []string{"origin-one.example.com"}, reqTokenOnly) {
+		t.Fatalf("expected request with banned linked token to be blocked")
+	}
+
+	// 3. Blocked by AuthenticateByName JSON body for banned username on same backend host.
+	loginBody := `{"Username":"Bob","Pw":"irrelevant"}`
+	reqLogin := httptest.NewRequest(http.MethodPost, "https://proxy.example.com/emby/Users/AuthenticateByName", strings.NewReader(loginBody))
+	if !app.db.matchWatchBanRequest(siteID, "", []string{"origin-one.example.com"}, reqLogin) {
+		t.Fatalf("expected AuthenticateByName for banned username to be blocked")
+	}
+	// Body must remain readable after peek.
+	var peekCheck map[string]string
+	if err := json.NewDecoder(reqLogin.Body).Decode(&peekCheck); err != nil || peekCheck["Username"] != "Bob" {
+		t.Fatalf("expected login body to remain intact after peek, got err=%v body=%+v", err, peekCheck)
+	}
+
+	// 4. Same user / device / token on a DIFFERENT backend host is NOT blocked.
+	reqOtherHost := httptest.NewRequest(http.MethodGet, "https://proxy.example.com/emby/videos/102/stream.mkv?DeviceId=dev-ipad-99&api_key="+rawToken, nil)
+	if app.db.matchWatchBanRequest(siteID, "", []string{"origin-two.example.com"}, reqOtherHost) {
+		t.Fatalf("expected ban scoped to origin-one.example.com not to affect origin-two.example.com")
+	}
+
+	// 5. Different user on the SAME backend host is NOT blocked.
+	reqOtherUser := httptest.NewRequest(http.MethodGet, "https://proxy.example.com/emby/Items?DeviceId=dev-charlie&api_key=other-token-xyz", nil)
+	if app.db.matchWatchBanRequest(siteID, "", []string{"origin-one.example.com"}, reqOtherUser) {
+		t.Fatalf("expected unrelated user on same backend host to be allowed")
+	}
+}
+
+func TestWatchBanAgentPolicySyncAndHashIndependence(t *testing.T) {
+	app := newTestApp(t)
+	baseCfg := AgentRuntimeConfig{
+		SchemaVersion: agentConfigSchemaVersion,
+		NodeGUID:      "node-guid-1",
+		EntryMode:     "direct",
+		HTTPSPort:     443,
+		ListenFamily:  "v4",
+		WatchBanPolicy: app.db.currentAgentWatchBanPolicy(),
+	}
+	hashBefore, err := hashAgentConfigPayload(baseCfg, false)
+	if err != nil {
+		t.Fatalf("hashAgentConfigPayload before: %v", err)
+	}
+
+	if _, err := app.db.CreateWatchBan(WatchBanCreateRequest{
+		UserName:    "eve",
+		BackendHost: "https://edge-emby.example.com:8920/emby",
+		DeviceID:    "dev-eve-01",
+		Reason:      "异常并发",
+	}); err != nil {
+		t.Fatalf("CreateWatchBan: %v", err)
+	}
+
+	policy := app.db.currentAgentWatchBanPolicy()
+	if policy == nil || len(policy.Rules) != 1 || policy.Rules[0].BackendHost != "edge-emby.example.com" {
+		t.Fatalf("unexpected agent watch ban policy: %+v", policy)
+	}
+	baseCfg.WatchBanPolicy = policy
+	hashAfter, err := hashAgentConfigPayload(baseCfg, false)
+	if err != nil {
+		t.Fatalf("hashAgentConfigPayload after: %v", err)
+	}
+	if hashBefore != hashAfter {
+		t.Fatalf("watch ban policy change must not change route ConfigHash (%s != %s)", hashBefore, hashAfter)
+	}
+
+	// Apply policy to an ephemeral Edge Agent DB and verify enforcement.
+	edgeDB, err := openDB(":memory:")
+	if err != nil {
+		t.Fatalf("openDB memory: %v", err)
+	}
+	defer edgeDB.Close()
+	edgeDB.edgeEphemeral = true
+	applyAgentWatchBanPolicy(edgeDB, policy)
+
+	req := httptest.NewRequest(http.MethodGet, "https://edge.example.com/emby/videos/9/stream.mkv?DeviceId=dev-eve-01", nil)
+	if !edgeDB.matchWatchBanRequest(1, "", []string{"edge-emby.example.com"}, req) {
+		t.Fatalf("expected Edge Agent DB to block banned device after policy sync")
+	}
+	if !app.db.watchBanPolicyNeedsRefresh(NodeReport{WatchBanRevision: 1, WatchBanHash: "stale"}) {
+		t.Fatalf("expected stale Agent report to trigger watch ban refresh")
+	}
+	if app.db.watchBanPolicyNeedsRefresh(NodeReport{WatchBanRevision: policy.Revision, WatchBanHash: policy.Hash}) {
+		t.Fatalf("expected up-to-date Agent report not to trigger watch ban refresh")
+	}
+}
+
+func TestWatchHistoryStatsPeriodsAndAccountSearch(t *testing.T) {
+	app := newTestApp(t)
+	loc := timezoneLocation(app.db.currentSystemSettings().ScheduleTimezone)
+	now := time.Date(2026, 12, 6, 15, 30, 0, 0, loc) // Sunday
+	todayMS := now.Add(-1 * time.Hour).UnixMilli()
+	thisWeekMS := now.Add(-48 * time.Hour).UnixMilli()  // Friday same week
+	thisMonthMS := now.Add(-120 * time.Hour).UnixMilli() // Dec 1 same month
+	oldMonthMS := now.Add(-40 * 24 * time.Hour).UnixMilli()
+
+	site, err := app.db.CreateSite("Stats Site", 19203, "https://stats-emby.example.com:8920", "passthrough", "", "", "", 0, 0)
+	if err != nil {
+		t.Fatalf("CreateSite: %v", err)
+	}
+	siteID := site.ID
+	for i := 1; i <= 4; i++ {
+		if _, err := app.db.db.Exec(`INSERT INTO media_items(id,site_id,upstream_item_id,media_type,title,created_at_ms,updated_at_ms) VALUES(?,?,'m-'||?,'Movie','Movie '||?, ?, ?)`,
+			300+i, siteID, i, i, oldMonthMS, todayMS); err != nil {
+			t.Fatalf("insert media_item %d: %v", i, err)
+		}
+	}
+	// alice: 1 play today (600s), 1 play this week (1200s), 1 play 40d ago (1800s)
+	// bob: 1 play this month (900s)
+	sessions := []struct {
+		id     int64
+		media  int64
+		seenMS int64
+		pos    int64
+		user   string
+		dev    string
+	}{
+		{401, 301, todayMS, 600 * 10000000, "alice", "dev-a1"},
+		{402, 302, thisWeekMS, 1200 * 10000000, "alice", "dev-a2"},
+		{403, 303, oldMonthMS, 1800 * 10000000, "alice", "dev-a1"},
+		{404, 304, thisMonthMS, 900 * 10000000, "bob", "dev-b1"},
+	}
+	for _, s := range sessions {
+		if _, err := app.db.db.Exec(`INSERT INTO watch_sessions(id,site_id,media_item_id,session_hash,started_at_ms,last_seen_at_ms,stopped_at_ms,position_ticks,runtime_ticks,completed,user_name,device_id)
+			VALUES(?,?,?,'sh-'||?,?,?,?,?,36000000000,1,?,?)`,
+			s.id, siteID, s.media, s.id, s.seenMS-60_000, s.seenMS, s.seenMS, s.pos, s.user, s.dev); err != nil {
+			t.Fatalf("insert session %d: %v", s.id, err)
+		}
+	}
+
+	dayStats, err := app.db.getWatchHistoryStatsAt(WatchHistoryStatsFilter{Period: "day"}, now)
+	if err != nil {
+		t.Fatalf("day stats: %v", err)
+	}
+	if dayStats.Summary.TotalUsers != 1 || dayStats.Summary.TotalPlays != 1 || dayStats.Summary.TotalWatchedSeconds != 600 {
+		t.Fatalf("unexpected day stats: %+v", dayStats.Summary)
+	}
+
+	weekStats, err := app.db.getWatchHistoryStatsAt(WatchHistoryStatsFilter{Period: "week"}, now)
+	if err != nil {
+		t.Fatalf("week stats: %v", err)
+	}
+	// Sunday Dec 6 -> Monday was Nov 30; Dec 1 (thisMonthMS) is also in this week!
+	if weekStats.Summary.TotalUsers != 2 || weekStats.Summary.TotalPlays != 3 {
+		t.Fatalf("unexpected week stats: %+v", weekStats.Summary)
+	}
+
+	allStats, err := app.db.getWatchHistoryStatsAt(WatchHistoryStatsFilter{Period: "all"}, now)
+	if err != nil {
+		t.Fatalf("all stats: %v", err)
+	}
+	if allStats.Summary.TotalUsers != 2 || allStats.Summary.TotalPlays != 4 || allStats.Users[0].UserName != "alice" || allStats.Users[0].DeviceCount != 2 {
+		t.Fatalf("unexpected all stats: %+v", allStats)
+	}
+
+	// Account search filters stats cleanly.
+	bobStats, err := app.db.getWatchHistoryStatsAt(WatchHistoryStatsFilter{Period: "all", Query: "bob"}, now)
+	if err != nil {
+		t.Fatalf("bob search stats: %v", err)
+	}
+	if len(bobStats.Users) != 1 || bobStats.Users[0].UserName != "bob" {
+		t.Fatalf("expected only bob in search results, got %+v", bobStats.Users)
+	}
+
+	// HTTP endpoints work end-to-end.
+	reqStats := httptest.NewRequest(http.MethodGet, "/api/watch-history/stats?period=all&q=alice", nil)
+	recStats := httptest.NewRecorder()
+	app.handleWatchHistoryItem(recStats, reqStats)
+	if recStats.Code != http.StatusOK {
+		t.Fatalf("stats HTTP status = %d body=%s", recStats.Code, recStats.Body.String())
+	}
+
+	body, _ := json.Marshal(WatchBanCreateRequest{UserName: "bob", BackendHost: "stats-emby.example.com", Reason: "test"})
+	reqBan := httptest.NewRequest(http.MethodPost, "/api/watch-history/bans", bytes.NewReader(body))
+	recBan := httptest.NewRecorder()
+	app.handleWatchHistoryItem(recBan, reqBan)
+	if recBan.Code != http.StatusOK {
+		t.Fatalf("ban create HTTP status = %d body=%s", recBan.Code, recBan.Body.String())
+	}
+	var created struct {
+		Ban WatchBanEntry `json:"ban"`
+	}
+	if err := json.Unmarshal(recBan.Body.Bytes(), &created); err != nil || created.Ban.ID <= 0 {
+		t.Fatalf("decode created ban failed: %v body=%s", err, recBan.Body.String())
+	}
+
+	reqDel := httptest.NewRequest(http.MethodDelete, fmt.Sprintf("/api/watch-history/bans/%d", created.Ban.ID), nil)
+	recDel := httptest.NewRecorder()
+	app.handleWatchHistoryItem(recDel, reqDel)
+	if recDel.Code != http.StatusOK {
+		t.Fatalf("ban delete HTTP status = %d body=%s", recDel.Code, recDel.Body.String())
+	}
+}
+
+func TestSystemUpdateForceRefreshBypassesCache(t *testing.T) {
+	app := newTestApp(t)
+	prevVersion := appVersion
+	appVersion = "v1.11.22-pre16"
+	t.Cleanup(func() {
+		appVersion = prevVersion
+		systemUpdateLatestCache.Lock()
+		systemUpdateLatestCache.version = ""
+		systemUpdateLatestCache.notes = ""
+		systemUpdateLatestCache.fetchedAt = time.Time{}
+		systemUpdateLatestCache.Unlock()
+	})
+
+	// Seed a fresh 5-minute cache entry pointing to v1.11.21.
+	systemUpdateLatestCache.Lock()
+	systemUpdateLatestCache.version = "v1.11.21"
+	systemUpdateLatestCache.notes = "old notes"
+	systemUpdateLatestCache.fetchedAt = time.Now()
+	systemUpdateLatestCache.Unlock()
+
+	// Normal request hits cache and sees v1.11.21 (update_available=false).
+	recCached := httptest.NewRecorder()
+	app.handleSystemUpdateStatus(recCached, httptest.NewRequest(http.MethodGet, "/api/system/update", nil))
+	if recCached.Code != http.StatusOK {
+		t.Fatalf("cached update status = %d", recCached.Code)
+	}
+	if recCached.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("expected Cache-Control: no-store, got %q", recCached.Header().Get("Cache-Control"))
+	}
+	var cachedStatus systemUpdateStatus
+	if err := json.Unmarshal(recCached.Body.Bytes(), &cachedStatus); err != nil {
+		t.Fatalf("decode cached status: %v", err)
+	}
+	if cachedStatus.LatestVersion != "v1.11.21" || cachedStatus.UpdateAvailable {
+		t.Fatalf("expected cached v1.11.21 with update_available=false, got %+v", cachedStatus)
+	}
+
+	// Intercept http.DefaultTransport so ?refresh=1 serves v1.11.22 without external network.
+	origTransport := http.DefaultTransport
+	var sawNoCache bool
+	http.DefaultTransport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Header.Get("Cache-Control") == "no-cache" {
+			sawNoCache = true
+		}
+		if req.URL.Host == "api.github.com" {
+			rec := httptest.NewRecorder()
+			rec.Header().Set("Content-Type", "application/json")
+			rec.WriteHeader(http.StatusOK)
+			_, _ = rec.WriteString(`{"tag_name":"v1.11.22","body":"# v1.11.22\nfresh","draft":false,"prerelease":false}`)
+			return rec.Result(), nil
+		}
+		return origTransport.RoundTrip(req)
+	})
+	t.Cleanup(func() { http.DefaultTransport = origTransport })
+
+	// Force refresh bypasses the 5-minute cache and immediately detects v1.11.22.
+	recFresh := httptest.NewRecorder()
+	app.handleSystemUpdateStatus(recFresh, httptest.NewRequest(http.MethodGet, "/api/system/update?refresh=1", nil))
+	if recFresh.Code != http.StatusOK {
+		t.Fatalf("refresh update status = %d body=%s", recFresh.Code, recFresh.Body.String())
+	}
+	var freshStatus systemUpdateStatus
+	if err := json.Unmarshal(recFresh.Body.Bytes(), &freshStatus); err != nil {
+		t.Fatalf("decode fresh status: %v", err)
+	}
+	if !sawNoCache {
+		t.Fatalf("expected Cache-Control: no-cache on forced upstream request")
+	}
+	if freshStatus.LatestVersion != "v1.11.22" || !freshStatus.UpdateAvailable || freshStatus.ReleaseNotes != "# v1.11.22\nfresh" {
+		t.Fatalf("expected fresh v1.11.22 with update_available=true, got %+v", freshStatus)
+	}
+
+	// Verify URL host normalization helper edge cases.
+	u, _ := url.Parse("https://Origin.Example.com:8920/emby")
+	if got := watchBanHostFromURL(u); got != "origin.example.com" {
+		t.Fatalf("watchBanHostFromURL = %q, want origin.example.com", got)
+	}
+}

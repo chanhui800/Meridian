@@ -1,0 +1,216 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const test = require('node:test');
+const vm = require('node:vm');
+
+const STATIC_JS = path.join(__dirname, '..', 'web', 'static', 'js');
+
+function loadAPIClient() {
+  const sandbox = { window: {}, URLSearchParams };
+  vm.createContext(sandbox);
+  vm.runInContext(
+    fs.readFileSync(path.join(STATIC_JS, 'api.js'), 'utf8'),
+    sandbox,
+    { filename: 'api.js' },
+  );
+  return sandbox;
+}
+
+function loadWatchHistorySandbox() {
+  const sandbox = {
+    window: {
+      setTimeout,
+      clearTimeout,
+    },
+    setTimeout,
+    clearTimeout,
+    URL,
+    URLSearchParams,
+    console,
+    esc(value) {
+      return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    },
+    API: {},
+    Toast: { success() {}, error() {} },
+    Router: { current: 'watch-history' },
+    document: {
+      body: {
+        classList: { add() {}, remove() {} },
+        insertAdjacentHTML() {},
+      },
+      getElementById() { return null; },
+      querySelectorAll() { return []; },
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(
+    fs.readFileSync(path.join(STATIC_JS, 'pages', 'watch-history.js'), 'utf8'),
+    sandbox,
+    { filename: 'watch-history.js' },
+  );
+  return sandbox;
+}
+
+test('API.systemUpdate sends refresh=1 only when force refresh is requested', async () => {
+  const sandbox = loadAPIClient();
+  const requests = [];
+  sandbox.fetch = async (url, init) => {
+    requests.push({ url, method: init?.method || 'GET' });
+    return { status: 200, ok: true, json: async () => ({ current_version: 'v1.11.23-pre1' }) };
+  };
+
+  await vm.runInContext('API.systemUpdate()', sandbox);
+  await vm.runInContext('API.systemUpdate({ refresh: false })', sandbox);
+  await vm.runInContext('API.systemUpdate({ refresh: true })', sandbox);
+
+  assert.deepEqual(requests, [
+    { url: '/api/system/update', method: 'GET' },
+    { url: '/api/system/update', method: 'GET' },
+    { url: '/api/system/update?refresh=1', method: 'GET' },
+  ]);
+});
+
+test('global settings manual check button forces update refresh while initial load uses cached check', () => {
+  const source = fs.readFileSync(path.join(STATIC_JS, 'pages', 'global-settings.js'), 'utf8');
+  assert.match(source, /API\.systemUpdate\(forceRefresh \? \{ refresh: true \} : undefined\)/);
+  assert.match(source, /checkButton\.onclick = \(\) => check\(\{ refresh: true \}\)/);
+  assert.match(source, /\n\s*check\(\);\r?\n\}/);
+});
+
+test('watch ban and user stats API methods encode paths, query parameters, and payloads', async () => {
+  const sandbox = loadAPIClient();
+  const requests = [];
+  sandbox.fetch = async (url, init) => {
+    requests.push({
+      url,
+      method: init?.method || 'GET',
+      body: init?.body ? JSON.parse(init.body) : null,
+    });
+    return { status: 200, ok: true, json: async () => ({ ok: true }) };
+  };
+
+  await vm.runInContext('API.getWatchHistoryStats({ period: "week", site_id: 4, q: "alice" })', sandbox);
+  await vm.runInContext('API.getWatchHistory({ user_name: "alice", backend_host: "media.example.com", limit: 20 })', sandbox);
+  await vm.runInContext('API.listWatchBans()', sandbox);
+  await vm.runInContext('API.createWatchBan({ user_name: "alice", backend_host: "media.example.com", reason: "shared", session_id: 9 })', sandbox);
+  await vm.runInContext('API.deleteWatchBan(12)', sandbox);
+
+  assert.deepEqual(requests, [
+    { url: '/api/watch-history/stats?period=week&site_id=4&q=alice', method: 'GET', body: null },
+    { url: '/api/watch-history?user_name=alice&backend_host=media.example.com&limit=20', method: 'GET', body: null },
+    { url: '/api/watch-history/bans', method: 'GET', body: null },
+    {
+      url: '/api/watch-history/bans',
+      method: 'POST',
+      body: { user_name: 'alice', backend_host: 'media.example.com', reason: 'shared', session_id: 9 },
+    },
+    { url: '/api/watch-history/bans/12', method: 'DELETE', body: null },
+  ]);
+});
+
+test('live watch cards show one-click ban button and hide it once banned while escaping user/host', () => {
+  const sandbox = loadWatchHistorySandbox();
+  const liveCard = sandbox.watchHistoryCardHTML({
+    id: 7,
+    title: '沙丘 2',
+    media_type: 'movie',
+    site_name: '主线路',
+    user_name: 'alice<script>',
+    backend_host: 'origin.example.com',
+    client_name: 'Infuse',
+    last_seen_at_ms: 1700000000000,
+    is_banned: false,
+  }, 0, { live: true, source: 'live' });
+
+  assert.match(liveCard, /class="watch-history-card-ban"/);
+  assert.match(liveCard, /封禁观看/);
+  assert.doesNotMatch(liveCard, /<script>/);
+
+  const bannedLiveCard = sandbox.watchHistoryCardHTML({
+    id: 8,
+    title: '沙丘 2',
+    media_type: 'movie',
+    site_name: '主线路',
+    user_name: 'alice',
+    backend_host: 'origin.example.com',
+    client_name: 'Infuse',
+    last_seen_at_ms: 1700000000000,
+    is_banned: true,
+  }, 1, { live: true, source: 'live' });
+
+  assert.match(bannedLiveCard, /已封禁/);
+  assert.doesNotMatch(bannedLiveCard, /class="watch-history-card-ban"/);
+});
+
+test('watch stats and ban tables render period counts, linked device/token badges, and escaped fields', () => {
+  const sandbox = loadWatchHistorySandbox();
+  const elements = {
+    'watch-history-stats-summary': { innerHTML: '' },
+    'watch-history-stats-body': { innerHTML: '', querySelectorAll() { return []; } },
+    'watch-history-stats-section': { querySelectorAll() { return []; } },
+    'watch-history-bans-section': {},
+    'watch-history-bans-count': { textContent: '' },
+    'watch-history-bans-body': { innerHTML: '', querySelectorAll() { return []; } },
+  };
+  sandbox.document.getElementById = id => elements[id] || null;
+
+  vm.runInContext(`
+    watchHistoryState.statsPeriod = 'month';
+    watchHistoryState.stats = {
+      period: 'month',
+      summary: { total_users: 2, total_plays: 14, total_watched_seconds: 7500, active_sessions: 1, active_bans: 1 },
+      users: [{
+        user_name: 'alice',
+        play_count: 10,
+        unique_media: 6,
+        watched_seconds: 5400,
+        device_count: 2,
+        active_count: 1,
+        backend_hosts: ['emby.example.com'],
+        banned_hosts: ['emby.example.com'],
+        last_seen_at_ms: 1700000000000,
+      }],
+    };
+    watchHistoryState.bans = [{
+      id: 42,
+      user_name: 'alice',
+      backend_host: 'emby.example.com',
+      reason: '共享账号',
+      linked_user_id_count: 1,
+      linked_device_count: 2,
+      linked_token_count: 3,
+      created_at_ms: 1700000000000,
+    }];
+    watchHistoryRenderStats();
+    watchHistoryRenderBans();
+  `, sandbox);
+
+  assert.match(elements['watch-history-stats-summary'].innerHTML, /统计账号/);
+  assert.match(elements['watch-history-stats-summary'].innerHTML, />14</);
+  assert.match(elements['watch-history-stats-summary'].innerHTML, /2 小时 5 分/);
+  assert.match(elements['watch-history-stats-body'].innerHTML, /alice/);
+  assert.match(elements['watch-history-stats-body'].innerHTML, /emby\.example\.com/);
+  assert.match(elements['watch-history-stats-body'].innerHTML, /已封/);
+  assert.match(elements['watch-history-stats-body'].innerHTML, /1 小时 30 分/);
+
+  assert.equal(elements['watch-history-bans-count'].textContent, '1');
+  assert.match(elements['watch-history-bans-body'].innerHTML, /2 设备/);
+  assert.match(elements['watch-history-bans-body'].innerHTML, /3 Token/);
+  assert.match(elements['watch-history-bans-body'].innerHTML, /解封/);
+  assert.match(elements['watch-history-bans-body'].innerHTML, /共享账号/);
+});
+
+test('request logs page labels watch_banned termination reason', () => {
+  const source = fs.readFileSync(path.join(STATIC_JS, 'pages', 'request-logs.js'), 'utf8');
+  assert.match(source, /watch_banned:\s*'观看已封禁'/);
+});

@@ -315,6 +315,7 @@ type AgentRuntimeConfig struct {
 	// routes or disrupting admitted playback. Older Agents ignore this field.
 	RequestLogPolicy       *AgentRequestLogPolicy   `json:"request_log_policy,omitempty"`
 	ClientAccessPolicy     *AgentClientAccessPolicy `json:"client_access_policy,omitempty"`
+	WatchBanPolicy         *AgentWatchBanPolicy     `json:"watch_ban_policy,omitempty"`
 	RequestProtocolVersion int                      `json:"request_protocol_version,omitempty"`
 	Routes                 []AgentSiteRoute         `json:"routes"`
 }
@@ -1613,7 +1614,7 @@ func (a *App) buildAgentConfigForRequest(ctx context.Context, token string, now 
 		HTTPPort: 0, HTTPSPort: node.Port, ListenFamily: listenFamily,
 		DynamicKey: encodeRuntimeKey(dynamicKey), ProbeSecret: probeSecretText, AgentLeaseID: leaseID,
 		RequestProtocolVersion: agentRequestProtocolVersion,
-		CacheClearGeneration:   node.CacheClearGeneration, RequestLogPolicy: newAgentRequestLogPolicy(settings), ClientAccessPolicy: newAgentClientAccessPolicy(settings), Routes: routes}
+		CacheClearGeneration:   node.CacheClearGeneration, RequestLogPolicy: newAgentRequestLogPolicy(settings), ClientAccessPolicy: newAgentClientAccessPolicy(settings), WatchBanPolicy: a.db.currentAgentWatchBanPolicy(), Routes: routes}
 	if agentSupportsDNSGrace(clientVersion) {
 		config.DNSGraceDeadlines, err = siteNodeDNSGraceDeadlinesTx(tx, node.ID, now)
 		if err != nil {

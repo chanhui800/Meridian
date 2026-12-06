@@ -1216,6 +1216,7 @@ func (runtime *edgeAgentRuntime) syncSiteTrafficLimits(config AgentRuntimeConfig
 		return
 	}
 	applyAgentRequestLogPolicy(bundle.database, config.RequestLogPolicy)
+	applyAgentWatchBanPolicy(bundle.database, config.WatchBanPolicy)
 	applyAgentDNSGraces(bundle.database, bundle.localSites, config)
 	// The policy has a separate identity and ACK; applying it never changes
 	// route revisions or listener generations.
@@ -1495,6 +1496,7 @@ func buildEdgeProxy(config AgentRuntimeConfig, runtime *edgeAgentRuntime) (*edge
 	}
 	database.edgeEphemeral = true
 	applyAgentRequestLogPolicy(database, config.RequestLogPolicy)
+	applyAgentWatchBanPolicy(database, config.WatchBanPolicy)
 	if err := applyAgentClientAccessPolicy(database, config.ClientAccessPolicy); err != nil {
 		database.Close()
 		return nil, err
@@ -3667,6 +3669,12 @@ func runEdgeAgent() (runErr error) {
 			report.ClientAccessHash = runtime.clientAccessHash
 			report.ClientAccessAttemptedRevision = runtime.clientAccessAttemptedRevision
 			report.ClientAccessError = runtime.clientAccessError
+			if runtime.bundle != nil && runtime.bundle.database != nil {
+				if banSnap := runtime.bundle.database.watchBans.Load(); banSnap != nil {
+					report.WatchBanRevision = banSnap.revision
+					report.WatchBanHash = banSnap.hash
+				}
+			}
 			report.SiteCounterEpoch = strconv.FormatUint(runtime.siteCounterEpoch, 10)
 			runtime.mu.RUnlock()
 			report.EventSpoolError, report.EventQueueDepth = runtime.eventSpoolStatus()

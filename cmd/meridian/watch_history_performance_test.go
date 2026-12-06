@@ -58,7 +58,7 @@ func TestWatchHistoryNarrowPagePreservesCompleteFieldsFiltersAndRepresentatives(
 			t.Fatal(err)
 		}
 		candidates = append(candidates, WatchHistoryEntry{
-			ID: id, SiteID: row.site.ID, SiteName: row.site.Name, MediaItemID: mediaID, UpstreamItemID: row.item,
+			ID: id, SiteID: row.site.ID, SiteName: row.site.Name, BackendHost: normalizeWatchBanBackendHost(row.site.TargetURL), MediaItemID: mediaID, UpstreamItemID: row.item,
 			MediaType: row.kind, Title: row.title, OriginalTitle: event.OriginalTitle, ProductionYear: 2026,
 			SeriesName: row.series, SeasonNumber: 1, EpisodeNumber: event.EpisodeNumber, TMDBType: event.TMDBType, TMDBID: row.tmdbID,
 			Overview: "A complete overview", PosterPath: "/poster.jpg", BackdropPath: "/backdrop.jpg", ReleaseDate: "2026-01-02", VoteAverage: 8.5,

@@ -211,19 +211,20 @@ function bindUpdateForm(root) {
     }
   };
 
-  const check = async () => {
+  const check = async (options = {}) => {
     if (checking || updating) return;
+    const forceRefresh = !!(options && options.refresh === true);
     checking = true;
     if (checkButton) checkButton.disabled = true;
     if (applyButton) applyButton.disabled = true;
-    if (statusBox) statusBox.innerHTML = '正在检查更新…';
+    if (statusBox) statusBox.innerHTML = forceRefresh ? '正在强制检查最新版本…' : '正在检查更新…';
     if (notesBox) {
       notesBox.setAttribute('aria-busy', 'true');
       notesBox.innerHTML = '<p class="settings-panel-help">正在获取更新日志…</p>';
     }
     if (notesVersion) notesVersion.textContent = '最新正式版';
     try {
-      latestStatus = await API.systemUpdate();
+      latestStatus = await API.systemUpdate(forceRefresh ? { refresh: true } : undefined);
       if (isCurrent()) paint();
     } catch (error) {
       if (isCurrent()) {
@@ -241,7 +242,7 @@ function bindUpdateForm(root) {
     }
   };
 
-  if (checkButton) checkButton.onclick = check;
+  if (checkButton) checkButton.onclick = () => check({ refresh: true });
   if (applyButton) {
     applyButton.onclick = async () => {
       const target = latestStatus && latestStatus.latest_version;
