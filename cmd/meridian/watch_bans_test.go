@@ -321,6 +321,23 @@ func TestWatchHistoryStatsPeriodsAndAccountSearch(t *testing.T) {
 		t.Fatalf("decode created ban failed: %v body=%s", err, recBan.Body.String())
 	}
 
+	reqList := httptest.NewRequest(http.MethodGet, "/api/watch-history/bans", nil)
+	recList := httptest.NewRecorder()
+	app.handleWatchHistoryItem(recList, reqList)
+	if recList.Code != http.StatusOK {
+		t.Fatalf("ban list HTTP status = %d body=%s", recList.Code, recList.Body.String())
+	}
+	var listResp struct {
+		Items      []WatchBanEntry    `json:"items"`
+		Candidates WatchBanCandidates `json:"candidates"`
+	}
+	if err := json.Unmarshal(recList.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("decode ban list failed: %v", err)
+	}
+	if len(listResp.Candidates.Users) < 2 || len(listResp.Candidates.BackendHosts) < 1 || listResp.Candidates.BackendHosts[0].Host != "stats-emby.example.com" {
+		t.Fatalf("expected ban candidates from sessions & sites, got %+v", listResp.Candidates)
+	}
+
 	reqDel := httptest.NewRequest(http.MethodDelete, fmt.Sprintf("/api/watch-history/bans/%d", created.Ban.ID), nil)
 	recDel := httptest.NewRecorder()
 	app.handleWatchHistoryItem(recDel, reqDel)

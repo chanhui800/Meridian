@@ -123,6 +123,22 @@ type WatchHistoryStatsResponse struct {
 	Users   []WatchHistoryUserStat   `json:"users"`
 }
 
+type WatchBanUserCandidate struct {
+	UserName     string   `json:"user_name"`
+	BackendHosts []string `json:"backend_hosts"`
+	LastSeenAtMS int64    `json:"last_seen_at_ms"`
+}
+
+type WatchBanHostCandidate struct {
+	Host      string   `json:"host"`
+	SiteNames []string `json:"site_names"`
+}
+
+type WatchBanCandidates struct {
+	Users        []WatchBanUserCandidate `json:"users"`
+	BackendHosts []WatchBanHostCandidate `json:"backend_hosts"`
+}
+
 func ensureWatchBanSchema(ctx context.Context, conn *sql.Conn) error {
 	_, err := conn.ExecContext(ctx, `
 	CREATE TABLE IF NOT EXISTS watch_bans (
@@ -1251,4 +1267,184 @@ func (d *DB) getWatchHistoryStatsAt(filter WatchHistoryStatsFilter, now time.Tim
 		Summary: summary,
 		Users:   users,
 	}, nil
+}
+
+func (d *DB) ListWatchBanCandidates() (WatchBanCandidates, error) {
+	result := WatchBanCandidates{
+		Users:        make([]WatchBanUserCandidate, 0),
+		BackendHosts: make([]WatchBanHostCandidate, 0),
+	}
+
+	type userCand struct {
+		display      string
+		hosts        map[string]struct{}
+		lastSeenAtMS int64
+	}
+	usersByNorm := make(map[string]*userCand)
+	hostsByName := make(map[string]map[string]struct{})
+
+	addHost := func(rawHost, label string) string {
+		host := normalizeWatchBanBackendHost(rawHost)
+		if host == "" {
+			return ""
+		}
+		if hostsByName[host] == nil {
+			hostsByName[host] = make(map[string]struct{})
+		}
+		if trimmed := strings.TrimSpace(label); trimmed != "" {
+			hostsByName[host][trimmed] = struct{}{}
+		}
+		return host
+	}
+	addUser := func(rawUser, rawHost, hostLabel string, seenAtMS int64) {
+		host := addHost(rawHost, hostLabel)
+		display, norm := normalizeWatchBanUserName(rawUser)
+		if norm == "" {
+			return
+		}
+		cand := usersByNorm[norm]
+		if cand == nil {
+			cand = &userCand{
+				display:      display,
+				hosts:        make(map[string]struct{}),
+				lastSeenAtMS: seenAtMS,
+			}
+			usersByNorm[norm] = cand
+		} else if seenAtMS > cand.lastSeenAtMS {
+			cand.lastSeenAtMS = seenAtMS
+			cand.display = display
+		}
+		if host != "" {
+			cand.hosts[host] = struct{}{}
+		}
+	}
+
+	// 1. All configured sites (including fixed backends without watch sessions yet).
+	if rows, err := d.db.Query(`SELECT name, target_url FROM sites ORDER BY id ASC`); err == nil {
+		for rows.Next() {
+			var name, targetURL string
+			if rows.Scan(&name, &targetURL) == nil {
+				addHost(targetURL, name)
+			}
+		}
+		_ = rows.Close()
+	}
+
+	// 2. All discovered path-target / generic watch history sources.
+	if rows, err := d.db.Query(`SELECT source_address, source_name FROM watch_history_sources`); err == nil {
+		for rows.Next() {
+			var addr, name string
+			if rows.Scan(&addr, &name) == nil {
+				addHost(addr, name)
+			}
+		}
+		_ = rows.Close()
+	}
+
+	// 3. Observed users and hosts from watch_sessions.
+	d.watchHistoryWriteMu.RLock()
+	sessionRows, sessionErr := d.db.Query(`SELECT COALESCE(NULLIF(ws.user_name, ''), su.user_name, ''),
+		s.name, s.target_url, COALESCE(whs.source_address,''), COALESCE(whs.source_name,''),
+		MAX(ws.last_seen_at_ms)
+		FROM watch_sessions ws
+		JOIN media_items mi ON mi.id=ws.media_item_id
+		JOIN sites s ON s.id=ws.site_id
+		LEFT JOIN watch_history_sources whs ON whs.site_id=ws.site_id AND whs.source_key=
+			CASE WHEN substr(mi.upstream_item_id,1,6)=char(31)||'whs1:' THEN substr(mi.upstream_item_id,7,64) ELSE '' END
+		LEFT JOIN site_user_identities su ON su.site_id=ws.site_id AND su.source_key=
+			CASE WHEN substr(mi.upstream_item_id,1,6)=char(31)||'whs1:' THEN substr(mi.upstream_item_id,7,64) ELSE '' END
+			AND su.user_id=CASE WHEN length(ws.user_id) IN (32, 36) AND length(replace(ws.user_id,'-',''))=32 THEN lower(replace(ws.user_id,'-','')) ELSE ws.user_id END AND ws.user_id<>''
+		GROUP BY 1, 2, 3, 4, 5
+		ORDER BY 6 DESC LIMIT 500`)
+	d.watchHistoryWriteMu.RUnlock()
+	if sessionErr == nil {
+		for sessionRows.Next() {
+			var userName, siteName, targetURL, sourceAddr, sourceName string
+			var lastSeenMS int64
+			if sessionRows.Scan(&userName, &siteName, &targetURL, &sourceAddr, &sourceName, &lastSeenMS) == nil {
+				rawHost := sourceAddr
+				label := sourceName
+				if strings.TrimSpace(rawHost) == "" {
+					rawHost = targetURL
+					label = siteName
+				} else if label == "" {
+					label = siteName
+				}
+				addUser(userName, rawHost, label, lastSeenMS)
+			}
+		}
+		_ = sessionRows.Close()
+	}
+
+	// 4. Observed login identities (even if no playback session completed yet).
+	if rows, err := d.db.Query(`SELECT su.user_name, s.name, s.target_url, COALESCE(whs.source_address,''), COALESCE(whs.source_name,''), su.updated_at_ms
+		FROM site_user_identities su
+		JOIN sites s ON s.id=su.site_id
+		LEFT JOIN watch_history_sources whs ON whs.site_id=su.site_id AND whs.source_key=su.source_key
+		ORDER BY su.updated_at_ms DESC LIMIT 500`); err == nil {
+		for rows.Next() {
+			var userName, siteName, targetURL, sourceAddr, sourceName string
+			var updatedMS int64
+			if rows.Scan(&userName, &siteName, &targetURL, &sourceAddr, &sourceName, &updatedMS) == nil {
+				rawHost := sourceAddr
+				label := sourceName
+				if strings.TrimSpace(rawHost) == "" {
+					rawHost = targetURL
+					label = siteName
+				} else if label == "" {
+					label = siteName
+				}
+				addUser(userName, rawHost, label, updatedMS)
+			}
+		}
+		_ = rows.Close()
+	}
+
+	// 5. Existing watch bans (so previously banned accounts/hosts remain easy to pick).
+	if rows, err := d.db.Query(`SELECT user_name, backend_host, site_name, updated_at_ms FROM watch_bans ORDER BY updated_at_ms DESC LIMIT 500`); err == nil {
+		for rows.Next() {
+			var userName, host, siteName string
+			var updatedMS int64
+			if rows.Scan(&userName, &host, &siteName, &updatedMS) == nil {
+				addUser(userName, host, siteName, updatedMS)
+			}
+		}
+		_ = rows.Close()
+	}
+
+	for _, cand := range usersByNorm {
+		hosts := make([]string, 0, len(cand.hosts))
+		for h := range cand.hosts {
+			hosts = append(hosts, h)
+		}
+		sort.Strings(hosts)
+		result.Users = append(result.Users, WatchBanUserCandidate{
+			UserName:     cand.display,
+			BackendHosts: hosts,
+			LastSeenAtMS: cand.lastSeenAtMS,
+		})
+	}
+	sort.Slice(result.Users, func(i, j int) bool {
+		if result.Users[i].LastSeenAtMS != result.Users[j].LastSeenAtMS {
+			return result.Users[i].LastSeenAtMS > result.Users[j].LastSeenAtMS
+		}
+		return strings.ToLower(result.Users[i].UserName) < strings.ToLower(result.Users[j].UserName)
+	})
+
+	for host, names := range hostsByName {
+		labels := make([]string, 0, len(names))
+		for label := range names {
+			labels = append(labels, label)
+		}
+		sort.Strings(labels)
+		result.BackendHosts = append(result.BackendHosts, WatchBanHostCandidate{
+			Host:      host,
+			SiteNames: labels,
+		})
+	}
+	sort.Slice(result.BackendHosts, func(i, j int) bool {
+		return result.BackendHosts[i].Host < result.BackendHosts[j].Host
+	})
+
+	return result, nil
 }

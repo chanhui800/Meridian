@@ -266,18 +266,25 @@ body.console-shell #page-watch-history .history-console .watch-history-card-ban:
   transform: translateY(-1px);
 }
 body.console-shell #page-watch-history .history-console .history-panel-body {
-  padding: 0;
+  padding: 18px 22px 22px;
 }
 body.console-shell #page-watch-history .history-console .watch-history-compact-empty {
-  min-height: 88px;
-  padding: 20px 24px;
+  min-height: 78px;
+  padding: 18px 20px;
 }
 body.console-shell #page-watch-history .history-console .history-stats-heading {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 14px;
+  gap: 14px 18px;
+}
+body.console-shell #page-watch-history .history-console .history-stats-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-left: auto;
 }
 body.console-shell #page-watch-history .history-console .history-period-tabs {
   display: inline-flex;
@@ -289,14 +296,14 @@ body.console-shell #page-watch-history .history-console .history-period-tabs {
   border: 1px solid var(--console-line);
 }
 body.console-shell #page-watch-history .history-console .history-period-tab {
-  min-width: 52px;
+  min-width: 48px;
   min-height: 32px;
-  padding: 5px 14px;
+  padding: 5px 13px;
   border: 0;
   border-radius: 999px;
   background: transparent;
   color: var(--console-muted);
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 600;
   cursor: pointer;
   transition: background 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
@@ -307,65 +314,103 @@ body.console-shell #page-watch-history .history-console .history-period-tab:hove
 body.console-shell #page-watch-history .history-console .history-period-tab[aria-selected="true"],
 body.console-shell #page-watch-history .history-console .history-period-tab.is-active {
   color: #ffffff;
-  background: var(--glass-capsule-gradient, linear-gradient(135deg, #4f46e5 0%, #2563eb 56%, #0d9488 100%));
+  background: var(--glass-cta-gradient, linear-gradient(135deg, #4f46e5 0%, #2563eb 56%, #0d9488 100%));
   box-shadow: 0 4px 12px rgba(79, 70, 229, 0.24);
 }
 body.console-shell #page-watch-history .history-console .history-stats-kpi-bar {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 12px;
-  padding: 16px 24px 0;
+  padding: 18px 22px 0;
 }
 body.console-shell #page-watch-history .history-console .history-kpi-pill {
-  padding: 12px 16px;
-  border-radius: 14px;
-  background: var(--glass-surface-subtle, rgba(15, 23, 42, 0.032));
+  padding: 14px 16px;
+  border-radius: 16px;
+  background: var(--glass-surface-subtle, rgba(15, 23, 42, 0.03));
   border: 1px solid var(--console-line);
   display: flex;
+  align-items: center;
+  gap: 13px;
+  min-width: 0;
+}
+body.console-shell #page-watch-history .history-console .history-kpi-icon {
+  width: 38px;
+  height: 38px;
+  border-radius: 12px;
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+body.console-shell #page-watch-history .history-console .history-kpi-icon svg {
+  width: 18px;
+  height: 18px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+body.console-shell #page-watch-history .history-console .history-kpi-pill.is-indigo .history-kpi-icon {
+  color: #4f46e5;
+  background: rgba(79, 70, 229, 0.12);
+}
+body.console-shell #page-watch-history .history-console .history-kpi-pill.is-blue .history-kpi-icon {
+  color: #2563eb;
+  background: rgba(37, 99, 235, 0.12);
+}
+body.console-shell #page-watch-history .history-console .history-kpi-pill.is-teal .history-kpi-icon {
+  color: #0d9488;
+  background: rgba(13, 148, 136, 0.12);
+}
+body.console-shell #page-watch-history .history-console .history-kpi-pill.is-rose .history-kpi-icon {
+  color: #e11d48;
+  background: rgba(225, 29, 72, 0.12);
+}
+body.console-shell #page-watch-history .history-console .history-kpi-copy {
+  display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
+  min-width: 0;
 }
 body.console-shell #page-watch-history .history-console .history-kpi-pill span {
   font-size: 12px;
+  font-weight: 500;
   color: var(--console-muted);
 }
 body.console-shell #page-watch-history .history-console .history-kpi-pill strong {
   font-size: 20px;
+  line-height: 1.25;
   font-weight: 700;
   color: var(--console-ink);
   font-variant-numeric: tabular-nums;
-}
-body.console-shell #page-watch-history .history-console .history-account-search-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 12px;
-  padding: 14px 24px 16px;
-  border-bottom: 1px solid var(--console-line);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 body.console-shell #page-watch-history .history-console .history-search-field {
-  flex: 1 1 280px;
-  max-width: 480px;
+  width: 240px;
+  max-width: 100%;
   display: flex;
   align-items: center;
-  gap: 10px;
-  min-height: 40px;
-  padding: 0 14px;
+  gap: 8px;
+  min-height: 38px;
+  padding: 0 13px;
   border-radius: 999px;
   background: var(--glass-field-bg, var(--console-surface));
   border: 1px solid var(--console-line);
-  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, width 0.18s ease;
 }
 body.console-shell #page-watch-history .history-console .history-search-field:focus-within {
+  width: 280px;
   border-color: var(--console-accent);
   box-shadow: 0 0 0 3px var(--console-accent-soft);
 }
 body.console-shell #page-watch-history .history-console .history-search-field svg {
-  width: 16px;
-  height: 16px;
+  width: 15px;
+  height: 15px;
   fill: none;
   stroke: var(--console-muted);
-  stroke-width: 1.8;
+  stroke-width: 1.9;
   flex-shrink: 0;
 }
 body.console-shell #page-watch-history .history-console .history-search-field input {
@@ -374,13 +419,16 @@ body.console-shell #page-watch-history .history-console .history-search-field in
   outline: 0;
   background: transparent;
   color: var(--console-ink);
-  font-size: 13.5px;
+  font-size: 13px;
+}
+body.console-shell #page-watch-history .history-console .history-active-filter-row {
+  padding: 12px 22px 0;
 }
 body.console-shell #page-watch-history .history-console .history-active-user-chip {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 6px 12px;
+  padding: 5px 12px;
   border-radius: 999px;
   background: var(--console-accent-soft);
   border: 1px solid rgba(99, 102, 241, 0.28);
@@ -388,56 +436,79 @@ body.console-shell #page-watch-history .history-console .history-active-user-chi
   font-size: 12.5px;
 }
 body.console-shell #page-watch-history .history-console .history-chip-clear {
-  width: 22px;
-  height: 22px;
+  width: 20px;
+  height: 20px;
   border-radius: 50%;
   border: 0;
   background: rgba(99, 102, 241, 0.16);
   color: var(--console-ink);
-  font-size: 15px;
+  font-size: 14px;
   line-height: 1;
   cursor: pointer;
   display: inline-grid;
   place-items: center;
 }
-body.console-shell #page-watch-history .history-console .history-table-wrapper {
-  overflow-x: auto;
-  max-inline-size: 100%;
+body.console-shell #page-watch-history .history-console .history-stats-grid,
+body.console-shell #page-watch-history .history-console .history-bans-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(420px, 1fr));
+  gap: 14px;
 }
-body.console-shell #page-watch-history .history-console .history-data-table {
-  width: 100%;
-  border-collapse: collapse;
-  min-width: 720px;
-  font-size: 13px;
+body.console-shell #page-watch-history .history-console .history-account-card,
+body.console-shell #page-watch-history .history-console .history-ban-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 18px;
+  border-radius: 18px;
+  border: 1px solid var(--console-line);
+  background: var(--glass-surface, rgba(255, 255, 255, 0.72));
+  transition: transform 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease;
 }
-body.console-shell #page-watch-history .history-console .history-data-table th,
-body.console-shell #page-watch-history .history-console .history-data-table td {
-  padding: 13px 16px;
-  text-align: left;
-  border-bottom: 1px solid var(--console-line);
-  vertical-align: middle;
+body.console-shell #page-watch-history .history-console .history-account-card:hover,
+body.console-shell #page-watch-history .history-console .history-ban-card:hover {
+  transform: translateY(-1px);
+  border-color: rgba(79, 70, 229, 0.28);
+  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.08);
 }
-body.console-shell #page-watch-history .history-console .history-data-table thead th {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--console-muted);
-  background: var(--glass-surface-subtle, rgba(15, 23, 42, 0.025));
-  white-space: nowrap;
+body.console-shell #page-watch-history .history-console .history-account-card.is-selected-card {
+  border-color: rgba(79, 70, 229, 0.48);
+  box-shadow: 0 0 0 2px rgba(79, 70, 229, 0.14);
 }
-body.console-shell #page-watch-history .history-console .history-data-table tbody tr:last-child th,
-body.console-shell #page-watch-history .history-console .history-data-table tbody tr:last-child td {
-  border-bottom: 0;
+body.console-shell #page-watch-history .history-console .history-account-card.has-ban,
+body.console-shell #page-watch-history .history-console .history-ban-card {
+  border-color: rgba(225, 29, 72, 0.22);
 }
-body.console-shell #page-watch-history .history-console .history-data-table tbody tr:hover {
-  background: var(--glass-surface-subtle, rgba(15, 23, 42, 0.025));
+body.console-shell #page-watch-history .history-console .history-account-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
 }
-body.console-shell #page-watch-history .history-console .history-data-table tbody tr.is-selected-row {
-  background: var(--console-accent-soft);
-}
-body.console-shell #page-watch-history .history-console .history-user-cell {
-  display: inline-flex;
+body.console-shell #page-watch-history .history-console .history-account-identity {
+  display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
+  min-width: 0;
+}
+body.console-shell #page-watch-history .history-console .history-account-name-block {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+body.console-shell #page-watch-history .history-console .history-account-name {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--console-ink);
+  text-transform: none;
+  letter-spacing: -0.01em;
+}
+body.console-shell #page-watch-history .history-console .history-account-seen {
+  font-size: 11.5px;
+  color: var(--console-muted);
+  font-variant-numeric: tabular-nums;
 }
 body.console-shell #page-watch-history .history-console .history-user-copy {
   display: inline-flex;
@@ -447,26 +518,140 @@ body.console-shell #page-watch-history .history-console .history-user-copy {
   white-space: nowrap;
 }
 body.console-shell #page-watch-history .history-console .history-user-avatar {
-  width: 30px;
-  height: 30px;
-  border-radius: 50%;
+  position: relative;
+  width: 38px;
+  height: 38px;
+  border-radius: 13px;
   display: inline-grid;
   place-items: center;
-  font-size: 12.5px;
+  font-size: 14px;
   font-weight: 700;
   color: var(--console-accent);
-  background: var(--console-accent-soft);
+  background: linear-gradient(135deg, rgba(79, 70, 229, 0.16), rgba(37, 99, 235, 0.1));
+  border: 1px solid rgba(79, 70, 229, 0.2);
   flex-shrink: 0;
 }
 body.console-shell #page-watch-history .history-console .history-user-avatar.is-danger {
   color: var(--console-danger);
-  background: rgba(225, 29, 72, 0.12);
+  background: linear-gradient(135deg, rgba(225, 29, 72, 0.16), rgba(244, 63, 94, 0.08));
+  border-color: rgba(225, 29, 72, 0.24);
+}
+body.console-shell #page-watch-history .history-console .history-rank-dot {
+  position: absolute;
+  right: -5px;
+  bottom: -5px;
+  padding: 0 5px;
+  min-width: 18px;
+  height: 16px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+  color: #ffffff;
+  background: linear-gradient(135deg, #4f46e5, #2563eb);
+  box-shadow: 0 2px 6px rgba(37, 99, 235, 0.35);
+}
+body.console-shell #page-watch-history .history-console .history-account-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 13px;
+  background: var(--glass-surface-subtle, rgba(15, 23, 42, 0.032));
+  border: 1px solid var(--console-line);
+}
+body.console-shell #page-watch-history .history-console .history-metric-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+body.console-shell #page-watch-history .history-console .history-metric-cell span {
+  font-size: 11px;
+  color: var(--console-muted);
+}
+body.console-shell #page-watch-history .history-console .history-metric-cell strong {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--console-ink);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+body.console-shell #page-watch-history .history-console .history-account-bar {
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.07);
+  overflow: hidden;
+}
+body.console-shell #page-watch-history .history-console .history-account-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--glass-cta-gradient, linear-gradient(90deg, #4f46e5 0%, #2563eb 55%, #0d9488 100%));
+}
+body.console-shell #page-watch-history .history-console .history-account-hosts {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+body.console-shell #page-watch-history .history-console .history-account-hosts-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--console-muted);
+  white-space: nowrap;
+}
+body.console-shell #page-watch-history .history-console .history-ban-card-main {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+body.console-shell #page-watch-history .history-console .history-ban-card-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+body.console-shell #page-watch-history .history-console .history-ban-card-identity {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+body.console-shell #page-watch-history .history-console .history-ban-card-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+body.console-shell #page-watch-history .history-console .history-ban-card-title strong {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--console-ink);
+  text-transform: none;
+}
+body.console-shell #page-watch-history .history-console .history-ban-card-note {
+  margin: 0;
+  font-size: 12px;
+  color: var(--console-muted);
+  overflow-wrap: anywhere;
+}
+body.console-shell #page-watch-history .history-console .history-ban-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--console-line);
 }
 body.console-shell #page-watch-history .history-console .history-host-code {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12px;
   padding: 2px 8px;
-  border-radius: 6px;
+  border-radius: 7px;
   background: var(--glass-surface-subtle, rgba(15, 23, 42, 0.04));
   border: 1px solid var(--console-line);
   color: var(--console-ink);
@@ -480,9 +665,10 @@ body.console-shell #page-watch-history .history-console .history-chip-list {
 body.console-shell #page-watch-history .history-console .history-stat-chip {
   display: inline-flex;
   align-items: center;
-  padding: 2px 9px;
+  padding: 3px 10px;
   border-radius: 999px;
   font-size: 11.5px;
+  font-weight: 500;
   color: var(--console-ink);
   background: var(--glass-surface-subtle, rgba(15, 23, 42, 0.04));
   border: 1px solid var(--console-line);
@@ -493,30 +679,33 @@ body.console-shell #page-watch-history .history-console .history-stat-chip.is-ba
   background: rgba(225, 29, 72, 0.1);
   border-color: rgba(225, 29, 72, 0.28);
 }
-body.console-shell #page-watch-history .history-console .history-num-cell {
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
 body.console-shell #page-watch-history .history-console .history-muted-cell {
   color: var(--console-muted);
-  overflow-wrap: anywhere;
+  font-size: 12px;
 }
 body.console-shell #page-watch-history .history-console .history-row-actions {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  flex-wrap: nowrap;
+  gap: 7px;
+  flex-shrink: 0;
 }
 body.console-shell #page-watch-history .history-console .history-inline-action {
   min-height: 30px;
-  padding: 4px 11px;
+  padding: 4px 12px;
+  border-radius: 999px;
   font-size: 12px;
+  font-weight: 600;
   white-space: nowrap;
 }
+body.console-shell #page-watch-history .history-console .history-inline-action.is-active {
+  color: #ffffff;
+  background: var(--glass-cta-gradient, linear-gradient(135deg, #4f46e5, #2563eb));
+  border-color: transparent;
+}
 body.console-shell #page-watch-history .history-console .watch-ban-dialog {
-  width: min(480px, calc(100vw - 32px));
+  width: min(540px, calc(100vw - 32px));
   padding: 0;
-  border-radius: 20px;
+  border-radius: 22px;
 }
 body.console-shell #page-watch-history .history-console .watch-ban-dialog-header {
   display: flex;
@@ -536,26 +725,54 @@ body.console-shell #page-watch-history .history-console .watch-ban-dialog-header
 }
 body.console-shell #page-watch-history .history-console .watch-ban-form {
   display: grid;
-  gap: 14px;
+  gap: 16px;
   padding: 20px 22px 22px;
 }
 body.console-shell #page-watch-history .history-console .watch-ban-field {
   display: grid;
-  gap: 6px;
+  gap: 7px;
 }
-body.console-shell #page-watch-history .history-console .watch-ban-field span {
+body.console-shell #page-watch-history .history-console .watch-ban-field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+body.console-shell #page-watch-history .history-console .watch-ban-field-head label {
   font-size: 12.5px;
-  font-weight: 600;
+  font-weight: 650;
   color: var(--console-ink);
 }
 body.console-shell #page-watch-history .history-console .watch-ban-field b {
   color: var(--console-danger);
 }
+body.console-shell #page-watch-history .history-console .watch-ban-select {
+  max-width: 240px;
+  min-height: 30px;
+  height: 30px;
+  padding: 0 28px 0 11px;
+  border-radius: 999px;
+  border: 1px solid var(--console-line);
+  background-color: var(--glass-surface-subtle, rgba(15, 23, 42, 0.04));
+  color: var(--console-ink);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 28px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+body.console-shell #page-watch-history .history-console .watch-ban-select:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
 body.console-shell #page-watch-history .history-console .watch-ban-field input {
   width: 100%;
   min-height: 40px;
-  padding: 8px 12px;
-  border-radius: 10px;
+  padding: 8px 13px;
+  border-radius: 12px;
   border: 1px solid var(--console-line);
   background: var(--glass-field-bg, var(--console-surface));
   color: var(--console-ink);
@@ -564,20 +781,68 @@ body.console-shell #page-watch-history .history-console .watch-ban-field input {
 body.console-shell #page-watch-history .history-console .watch-ban-field input[readonly] {
   opacity: 0.78;
 }
+body.console-shell #page-watch-history .history-console .watch-ban-quick-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+body.console-shell #page-watch-history .history-console .watch-ban-quick-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--console-line);
+  background: var(--glass-surface-subtle, rgba(15, 23, 42, 0.04));
+  color: var(--console-ink);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+body.console-shell #page-watch-history .history-console .watch-ban-quick-chip:hover {
+  border-color: rgba(79, 70, 229, 0.42);
+  background: var(--console-accent-soft);
+}
+body.console-shell #page-watch-history .history-console .watch-ban-quick-chip.is-selected {
+  color: #ffffff;
+  background: var(--glass-cta-gradient, linear-gradient(135deg, #4f46e5, #2563eb));
+  border-color: transparent;
+}
+body.console-shell #page-watch-history .history-console .watch-ban-quick-chip.is-banned:not(.is-selected) {
+  color: var(--console-danger);
+  border-color: rgba(225, 29, 72, 0.3);
+  background: rgba(225, 29, 72, 0.08);
+}
+body.console-shell #page-watch-history .history-console .watch-ban-dot.is-live {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #10b981;
+}
+body.console-shell #page-watch-history .history-console .watch-ban-quick-chip.is-selected .watch-ban-dot.is-live {
+  background: #34d399;
+  box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.9);
+}
 body.console-shell #page-watch-history .history-console .watch-ban-linked-meta {
   margin: 0;
-  padding: 10px 12px;
-  border-radius: 10px;
+  padding: 10px 13px;
+  border-radius: 12px;
   background: var(--console-accent-soft);
   color: var(--console-muted);
   font-size: 12px;
   line-height: 1.6;
 }
+body.console-shell #page-watch-history .history-console .watch-ban-linked-meta.is-warning {
+  background: rgba(245, 158, 11, 0.12);
+  color: var(--console-ink);
+  border: 1px solid rgba(245, 158, 11, 0.28);
+}
 body.console-shell #page-watch-history .history-console .watch-ban-actions {
   display: flex;
   justify-content: flex-end;
   gap: 10px;
-  padding-top: 6px;
+  padding-top: 4px;
 }
 body.console-shell #page-watch-history .history-console .console-button.is-danger {
   color: #ffffff;
@@ -585,11 +850,50 @@ body.console-shell #page-watch-history .history-console .console-button.is-dange
   border-color: var(--console-danger);
 }
 @media (max-width: 768px) {
+  body.console-shell #page-watch-history .history-console .history-panel-body {
+    padding: 14px 16px 18px;
+  }
+  body.console-shell #page-watch-history .history-console .history-stats-controls {
+    width: 100%;
+    margin-left: 0;
+  }
+  body.console-shell #page-watch-history .history-console .history-search-field,
+  body.console-shell #page-watch-history .history-console .history-search-field:focus-within {
+    width: 100%;
+  }
   body.console-shell #page-watch-history .history-console .history-stats-kpi-bar {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    padding: 14px 18px 0;
+    gap: 10px;
+    padding: 14px 16px 0;
   }
-  body.console-shell #page-watch-history .history-console .history-account-search-bar {
-    padding: 12px 18px 14px;
+  body.console-shell #page-watch-history .history-console .history-kpi-pill {
+    padding: 11px 12px;
+    gap: 9px;
+  }
+  body.console-shell #page-watch-history .history-console .history-kpi-icon {
+    width: 30px;
+    height: 30px;
+    border-radius: 9px;
+  }
+  body.console-shell #page-watch-history .history-console .history-kpi-icon svg {
+    width: 15px;
+    height: 15px;
+  }
+  body.console-shell #page-watch-history .history-console .history-kpi-pill strong {
+    font-size: 16px;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+  }
+  body.console-shell #page-watch-history .history-console .history-stats-grid,
+  body.console-shell #page-watch-history .history-console .history-bans-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  body.console-shell #page-watch-history .history-console .history-account-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  body.console-shell #page-watch-history .history-console .watch-ban-select {
+    max-width: 100%;
+    width: 100%;
   }
 }

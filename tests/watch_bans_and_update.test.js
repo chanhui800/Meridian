@@ -214,3 +214,52 @@ test('request logs page labels watch_banned termination reason', () => {
   const source = fs.readFileSync(path.join(STATIC_JS, 'pages', 'request-logs.js'), 'utf8');
   assert.match(source, /watch_banned:\s*'观看已封禁'/);
 });
+
+test('watch history keeps a single add-ban button and populates existing user/host pickers in ban modal', () => {
+  const source = fs.readFileSync(path.join(STATIC_JS, 'pages', 'watch-history.js'), 'utf8');
+  assert.doesNotMatch(source, /id="watch-history-add-ban"/);
+  assert.match(source, /id="watch-history-bans-add"/);
+
+  const sandbox = loadWatchHistorySandbox();
+  const userInput = { value: 'alice', readOnly: false };
+  const hostInput = { value: '', readOnly: false };
+  const userSelect = { disabled: false, innerHTML: '' };
+  const hostSelect = { disabled: false, innerHTML: '' };
+  const userChips = { hidden: true, innerHTML: '', querySelectorAll() { return []; } };
+  const hostChips = { hidden: true, innerHTML: '', querySelectorAll() { return []; } };
+  const metaBox = { textContent: '', classList: { toggle() {} } };
+  const map = {
+    'watch-ban-username': userInput,
+    'watch-ban-host': hostInput,
+    'watch-ban-username-select': userSelect,
+    'watch-ban-host-select': hostSelect,
+    'watch-ban-user-chips': userChips,
+    'watch-ban-host-chips': hostChips,
+    'watch-ban-linked-meta': metaBox,
+  };
+  sandbox.document.getElementById = id => map[id] || null;
+
+  vm.runInContext(`
+    watchHistoryState.banCandidates = {
+      users: [
+        { user_name: 'alice', backend_hosts: ['alpha.media.example', 'beta.media.example'] },
+        { user_name: 'charlie', backend_hosts: ['alpha.media.example'] },
+      ],
+      backend_hosts: [
+        { host: 'alpha.media.example', site_names: ['亚洲高速节点'] },
+        { host: 'beta.media.example', site_names: ['欧洲多线节点'] },
+      ],
+    };
+    watchHistoryState.bans = [{ id: 1, user_name: 'alice', backend_host: 'alpha.media.example' }];
+    watchHistoryRefreshBanModalPickers();
+  `, sandbox);
+
+  assert.match(userSelect.innerHTML, /value="alice"/);
+  assert.match(userSelect.innerHTML, /value="charlie"/);
+  assert.match(hostSelect.innerHTML, /该账号关联后端/);
+  assert.match(hostSelect.innerHTML, /alpha\.media\.example \(亚洲高速节点 · 已封禁\)/);
+  assert.match(hostSelect.innerHTML, /beta\.media\.example \(欧洲多线节点\)/);
+  assert.equal(userChips.hidden, false);
+  assert.equal(hostChips.hidden, false);
+  assert.match(hostChips.innerHTML, /alpha\.media\.example · 已封/);
+});

@@ -281,7 +281,8 @@ func (a *App) handleWatchBans(w http.ResponseWriter, r *http.Request) {
 			a.jsonErr(w, http.StatusInternalServerError, "读取观看封禁列表失败")
 			return
 		}
-		a.jsonOK(w, map[string]any{"items": items})
+		candidates, _ := a.db.ListWatchBanCandidates()
+		a.jsonOK(w, map[string]any{"items": items, "candidates": candidates})
 	case http.MethodPost:
 		var req WatchBanCreateRequest
 		if err := decodeJSONBody(w, r, &req); err != nil {
