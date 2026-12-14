@@ -215,8 +215,9 @@ func parseCanonicalPathTarget(escapedPath string) (*url.URL, string, string, boo
 }
 
 func parseCanonicalPathTargetDetailed(escapedPath string) (*url.URL, string, string, bool, bool, error) {
-	// Only match at the very beginning of escapedPath (index 0 == leading '/').
-	if !strings.HasPrefix(escapedPath, "/") {
+	// Only match at the very beginning of escapedPath (index 0 == leading '/'),
+	// and reject protocol-relative or backslash-prefixed paths ("//", "/\").
+	if !strings.HasPrefix(escapedPath, "/") || (len(escapedPath) > 1 && (escapedPath[1] == '/' || escapedPath[1] == '\\')) {
 		return nil, "", "", false, false, nil
 	}
 	seg1, rest1, ok1 := strings.Cut(escapedPath[1:], "/")

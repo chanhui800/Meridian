@@ -151,10 +151,7 @@ func cleanInboundRequestDotSegments(requestURL *url.URL) {
 	if requestURL == nil || requestURL.Path == "" {
 		return
 	}
-	candidate := requestURL.Path
-	if !strings.HasPrefix(candidate, "/") {
-		candidate = "/" + candidate
-	}
+	candidate := "/" + strings.TrimPrefix(requestURL.Path, "/")
 	if cleaned := cleanUpstreamDotSegments(candidate); cleaned != requestURL.Path {
 		requestURL.Path = cleaned
 		requestURL.RawPath = ""
@@ -167,16 +164,7 @@ func applyUpstreamURL(requestURL, upstream *url.URL) {
 	// Collapse dot segments on the client-supplied path BEFORE joining the
 	// administrator-configured upstream base path so a request like /../admin
 	// cannot pop off upstream.Path (e.g. /emby) and escape to /admin.
-	if requestURL.Path != "" {
-		candidate := requestURL.Path
-		if !strings.HasPrefix(candidate, "/") {
-			candidate = "/" + candidate
-		}
-		if cleaned := cleanUpstreamDotSegments(candidate); cleaned != requestURL.Path {
-			requestURL.Path = cleaned
-			requestURL.RawPath = ""
-		}
-	}
+	cleanInboundRequestDotSegments(requestURL)
 	requestURL.Path, requestURL.RawPath = joinURLPath(upstream, requestURL)
 	switch {
 	case upstream.RawQuery == "":
