@@ -86,7 +86,8 @@ command -v mktemp >/dev/null 2>&1 || { echo 'mktemp is required.' >&2; exit 1; }
 # supported init systems are detected explicitly, and an unsupported one is
 # reported by name instead of failing later with a misleading message.
 init_system=''
-if command -v systemctl >/dev/null 2>&1; then
+systemd_runtime_dir="${MERIDIAN_SYSTEMD_RUNTIME_DIR:-/run/systemd/system}"
+if [ -d "$systemd_runtime_dir" ] && command -v systemctl >/dev/null 2>&1; then
   init_system='systemd'
 elif command -v openrc >/dev/null 2>&1 || command -v rc-service >/dev/null 2>&1; then
   init_system='openrc'
@@ -255,13 +256,22 @@ if [ "$served_platform" != "$agent_platform" ]; then
   echo "Agent binary platform mismatch (requested $agent_platform, received ${served_platform:-unknown})." >&2
   exit 1
 fi
+case "$agent_platform" in
+  linux/amd64) expected_asset='meridian-agent-linux-amd64' ;;
+  linux/arm64) expected_asset='meridian-agent-linux-arm64' ;;
+  *) echo "Unsupported Agent platform: $agent_platform" >&2; exit 1 ;;
+esac
 download_url=$(awk 'tolower($1) == "x-meridian-agent-download-url:" {sub(/^[^:]*:[[:space:]]*/, ""); gsub(/\r/, ""); print; exit}' "$manifest_headers_tmp")
 download_authenticated=0
-case "$download_url" in
-  /api/agent/binary) download_url="$controller_url$download_url"; download_authenticated=1 ;;
-  https://github.com/chanhui800/Meridian/releases/download/*/meridian-agent-linux-amd64|https://github.com/chanhui800/Meridian/releases/download/*/meridian-agent-linux-arm64) ;;
-  *) echo 'Agent release manifest returned an invalid download URL.' >&2; exit 1 ;;
-esac
+if [ "$download_url" = "/api/agent/binary" ]; then
+  download_url="$controller_url$download_url"
+  download_authenticated=1
+elif printf '%s\n' "$download_url" | grep -Eq "^https://github\\.com/chanhui800/Meridian/releases/download/v[0-9]+\\.[0-9]+\\.[0-9]+/${expected_asset}\$"; then
+  :
+else
+  echo 'Agent release manifest returned an invalid download URL.' >&2
+  exit 1
+fi
 expected_sha=$(awk 'tolower($1) == "x-meridian-agent-sha256:" {gsub(/\r/, "", $2); print tolower($2); exit}' "$manifest_headers_tmp")
 if ! printf '%s' "$expected_sha" | grep -Eq '^[[:xdigit:]]{64}$'; then
   echo 'Agent release manifest returned an invalid SHA-256.' >&2

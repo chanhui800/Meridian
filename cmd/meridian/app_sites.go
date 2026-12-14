@@ -1141,6 +1141,10 @@ func (a *App) handleSiteByID(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := a.removeSiteNodeSchedule(r.Context(), id); err != nil {
+			if disableErr := a.db.SetSiteEnabled(id, false); disableErr != nil {
+				a.jsonErr(w, http.StatusInternalServerError, fmt.Sprintf("scheduled DNS cleanup failed: %v; disable cleanup-pending site: %v", err, disableErr))
+				return
+			}
 			a.jsonErr(w, http.StatusBadGateway, "scheduled DNS cleanup failed: "+err.Error())
 			return
 		}

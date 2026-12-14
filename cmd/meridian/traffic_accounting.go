@@ -13,6 +13,14 @@ const (
 // sent once. Outbound mode intentionally keeps the existing product meaning of
 // counting only responses delivered to clients.
 func trafficBillableBytes(mode string, bytesIn, bytesOut int64) int64 {
+	return trafficBillableBytesWithCache(mode, bytesIn, bytesOut, 0)
+}
+
+// trafficBillableBytesWithCache bills proxied payload bytes across both VPS
+// network legs in bidirectional mode while charging locally served asset-cache
+// hits (cacheBytesOut, a subset of bytesOut) only once because they do not
+// traverse an upstream origin leg. Outbound mode bills total client bytesOut.
+func trafficBillableBytesWithCache(mode string, bytesIn, bytesOut, cacheBytesOut int64) int64 {
 	if bytesIn < 0 {
 		bytesIn = 0
 	}
@@ -22,15 +30,15 @@ func trafficBillableBytes(mode string, bytesIn, bytesOut int64) int64 {
 	if mode == trafficBillingModeOutbound {
 		return bytesOut
 	}
-	const maxInt64 = int64(^uint64(0) >> 1)
-	if bytesIn > maxInt64-bytesOut {
-		return maxInt64
+	if cacheBytesOut < 0 {
+		cacheBytesOut = 0
 	}
-	total := bytesIn + bytesOut
-	if total > maxInt64/2 {
-		return maxInt64
+	if cacheBytesOut > bytesOut {
+		cacheBytesOut = bytesOut
 	}
-	return total * 2
+	proxiedOut := bytesOut - cacheBytesOut
+	proxiedTotal := saturatingAddInt64(bytesIn, proxiedOut)
+	return saturatingAddInt64(saturatingAddInt64(proxiedTotal, proxiedTotal), cacheBytesOut)
 }
 
 func trafficBillingModeLabel(mode string) string {

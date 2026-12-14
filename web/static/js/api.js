@@ -108,6 +108,7 @@ const API = {
       headers: {},
     };
     if (requestOptions && requestOptions.signal) opts.signal = requestOptions.signal;
+    if (requestOptions && requestOptions.priority) opts.priority = requestOptions.priority;
     if (body !== undefined) {
       opts.headers['Content-Type'] = 'application/json';
       opts.body = JSON.stringify(body);
@@ -213,7 +214,7 @@ const API = {
     if (!res.ok) throw new Error(data.error || '恢复失败');
     return data;
   },
-  listSites() { return this.request('GET', '/api/sites'); },
+  listSites(requestOptions) { return this.request('GET', '/api/sites', undefined, requestOptions); },
   getSiteIconPack() { return this.request('GET', '/api/site-icon-pack'); },
   saveSiteIconPack(pack, sourceURL = '') { return this.request('POST', '/api/site-icon-pack', { pack, source_url: sourceURL }); },
   clearSiteIconPack() { return this.request('DELETE', '/api/site-icon-pack'); },
@@ -237,43 +238,46 @@ const API = {
   getTrafficSnapshot(siteId, hours) { return this.request('GET', '/api/traffic/' + siteId + '/snapshot?hours=' + (hours || 24)); },
 
   // Request logs
-  getRequestLogs(filters) {
+  getRequestLogs(filters, requestOptions) {
     const params = new URLSearchParams();
     Object.entries(filters || {}).forEach(([key, value]) => {
       if (value !== undefined && value !== null && value !== '') params.set(key, String(value));
     });
     const query = params.toString();
-    return this.request('GET', '/api/request-logs' + (query ? '?' + query : ''));
+    return this.request('GET', '/api/request-logs' + (query ? '?' + query : ''), undefined, requestOptions);
+  },
+  resolveRequestLogRegions(ips, requestOptions) {
+    return this.request('POST', '/api/request-logs/regions', { ips: Array.isArray(ips) ? ips : [] }, requestOptions);
   },
   clearRequestLogs() { return this.request('DELETE', '/api/request-logs'); },
 
   // Viewing history
-  getWatchHistory(filters) {
+  getWatchHistory(filters, requestOptions) {
     const params = new URLSearchParams();
     Object.entries(filters || {}).forEach(([key, value]) => {
       if (value !== undefined && value !== null && value !== '') params.set(key, String(value));
     });
     const query = params.toString();
-    return this.request('GET', '/api/watch-history' + (query ? '?' + query : ''));
+    return this.request('GET', '/api/watch-history' + (query ? '?' + query : ''), undefined, requestOptions);
   },
-  getActiveWatchHistory(filters) {
+  getActiveWatchHistory(filters, requestOptions) {
     const params = new URLSearchParams();
     Object.entries(filters || {}).forEach(([key, value]) => {
       if (value !== undefined && value !== null && value !== '') params.set(key, String(value));
     });
     const query = params.toString();
-    return this.request('GET', '/api/watch-history/active' + (query ? '?' + query : ''));
+    return this.request('GET', '/api/watch-history/active' + (query ? '?' + query : ''), undefined, requestOptions);
   },
-  getWatchHistoryStats(filters) {
+  getWatchHistoryStats(filters, requestOptions) {
     const params = new URLSearchParams();
     Object.entries(filters || {}).forEach(([key, value]) => {
       if (value !== undefined && value !== null && value !== '') params.set(key, String(value));
     });
     const query = params.toString();
-    return this.request('GET', '/api/watch-history/stats' + (query ? '?' + query : ''));
+    return this.request('GET', '/api/watch-history/stats' + (query ? '?' + query : ''), undefined, requestOptions);
   },
-  listWatchBans() {
-    return this.request('GET', '/api/watch-history/bans');
+  listWatchBans(requestOptions) {
+    return this.request('GET', '/api/watch-history/bans', undefined, requestOptions);
   },
   createWatchBan(data) {
     return this.request('POST', '/api/watch-history/bans', data || {});
@@ -318,7 +322,7 @@ const API = {
   },
 
   // TMDB metadata enrichment
-  getTMDBSettings() { return this.request('GET', '/api/tmdb-settings'); },
+  getTMDBSettings(requestOptions) { return this.request('GET', '/api/tmdb-settings', undefined, requestOptions); },
   saveTMDBSettings(data) { return this.request('POST', '/api/tmdb-settings', data); },
   testTMDBSettings(data) { return this.request('POST', '/api/tmdb-settings/test', data || {}); },
   clearTMDBCache(scope) { return this.request('POST', '/api/tmdb-settings/cache/clear', { scope: scope || 'stale' }); },
@@ -343,7 +347,7 @@ const API = {
   },
 
   // Distributed nodes
-  getNodes() { return this.request('GET', '/api/nodes'); },
+  getNodes() { return this.request('GET', '/api/nodes', undefined, arguments[0]); },
   createNode(data) { return this.request('POST', '/api/nodes', data); },
   updateNode(id, data) { return this.request('PUT', '/api/nodes/' + encodeURIComponent(id), data); },
   deleteNode(id) { return this.request('DELETE', '/api/nodes/' + encodeURIComponent(id)); },
@@ -352,7 +356,7 @@ const API = {
     return this.request('POST', '/api/nodes/' + encodeURIComponent(id) + '/enrollment', { controller_url: controllerURL });
   },
   saveNodeScheduler(data) { return this.request('PUT', '/api/node-scheduler', data); },
-  getSiteNodeSchedules() { return this.request('GET', '/api/node-scheduler/sites'); },
+  getSiteNodeSchedules() { return this.request('GET', '/api/node-scheduler/sites', undefined, arguments[0]); },
   saveSiteNodeSchedule(id, data) {
     return this.request('PUT', '/api/node-scheduler/sites/' + encodeURIComponent(id), data);
   },
@@ -381,4 +385,29 @@ function esc(str) {
     '"': '&quot;',
     "'": '&#39;',
   })[char]);
+}
+
+function meridianIsPageHidden() {
+  return typeof document !== 'undefined' && (document.hidden === true || document.visibilityState === 'hidden');
+}
+
+function meridianOnPageVisible(callback) {
+  if (typeof document === 'undefined' || typeof document.addEventListener !== 'function' || typeof callback !== 'function') {
+    return () => {};
+  }
+  const handler = () => {
+    if (!meridianIsPageHidden()) callback();
+  };
+  document.addEventListener('visibilitychange', handler);
+  return () => {
+    if (typeof document.removeEventListener === 'function') {
+      document.removeEventListener('visibilitychange', handler);
+    }
+  };
+}
+
+function meridianBackoffDelay(baseMS, failures, maxMS = 30000) {
+  const count = Math.max(0, Number(failures) || 0);
+  if (count === 0) return baseMS;
+  return Math.min(maxMS, baseMS * Math.pow(2, Math.min(count, 4)));
 }

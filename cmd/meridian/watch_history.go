@@ -19,6 +19,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,7 +36,7 @@ const (
 	watchHistoryMaxIDBytes            = 256
 	watchHistoryMaxTitleBytes         = 512
 	watchHistoryMaxTextBytes          = 4096
-	watchHistoryMetadataTTL           = 15 * time.Minute
+	watchHistoryMetadataTTL           = 6 * time.Hour
 	watchHistoryMetadataMax           = 4096
 	watchHistoryActiveWindow          = 2 * time.Minute
 	watchHistoryActiveLimit           = 48
@@ -78,6 +79,7 @@ type watchHistoryEvent struct {
 	firstObservedAtMS   int64
 	firstObservedPaused bool
 	coalescedWatchedMS  int64
+	MetadataOnly        bool `json:"metadata_only,omitempty"`
 	PlayMethod          string
 	MediaType       string
 	Title           string
@@ -1525,7 +1527,7 @@ func (d *DB) EnqueueWatchHistory(event watchHistoryEvent) bool {
 	if d.edgeEphemeral {
 		if d.edgeWatchHistorySink != nil {
 			accepted := d.edgeWatchHistorySink(event)
-			if accepted && d.watchHistoryStops != nil {
+			if accepted && !event.MetadataOnly && d.watchHistoryStops != nil {
 				d.watchHistoryStops.rememberPlayback(event)
 			}
 			return accepted
@@ -1720,7 +1722,56 @@ func (d *DB) DroppedWatchHistory() uint64 {
 
 const watchHistoryMaxActiveStepMS = int64(120 * 1000)
 
+func mergeWatchHistoryMetadataOnly(base, meta watchHistoryEvent) watchHistoryEvent {
+	if meta.MediaType != "" {
+		base.MediaType = meta.MediaType
+	}
+	if meta.Title != "" {
+		base.Title = meta.Title
+	}
+	if meta.OriginalTitle != "" {
+		base.OriginalTitle = meta.OriginalTitle
+	}
+	if meta.ProductionYear > 0 {
+		base.ProductionYear = meta.ProductionYear
+	}
+	if meta.SeriesName != "" {
+		base.SeriesName = meta.SeriesName
+	}
+	if meta.SeasonNumber >= 0 {
+		base.SeasonNumber = meta.SeasonNumber
+	}
+	if meta.EpisodeNumber >= 0 {
+		base.EpisodeNumber = meta.EpisodeNumber
+	}
+	if meta.TMDBType != "" {
+		base.TMDBType = meta.TMDBType
+	}
+	if meta.TMDBID > 0 {
+		base.TMDBID = meta.TMDBID
+	}
+	if meta.IMDBID != "" {
+		base.IMDBID = meta.IMDBID
+	}
+	if meta.TVDBID != "" {
+		base.TVDBID = meta.TVDBID
+	}
+	if base.RunTimeTicks == 0 && meta.RunTimeTicks > 0 {
+		base.RunTimeTicks = meta.RunTimeTicks
+	}
+	if base.SourceAddress == "" && meta.SourceAddress != "" {
+		base.SourceAddress = meta.SourceAddress
+	}
+	return base
+}
+
 func mergeWatchHistoryEvents(current, candidate watchHistoryEvent) watchHistoryEvent {
+	if candidate.MetadataOnly {
+		return mergeWatchHistoryMetadataOnly(current, candidate)
+	}
+	if current.MetadataOnly {
+		return mergeWatchHistoryMetadataOnly(candidate, current)
+	}
 	if current.firstObservedAtMS == 0 {
 		current.firstObservedAtMS = current.ObservedAtMS
 		current.firstObservedPaused = current.IsPaused
@@ -1853,6 +1904,7 @@ func (d *DB) writeWatchHistoryBatch(batch []watchHistoryEvent) (int, error) {
 	d.watchHistoryWriteMu.Lock()
 	defer d.watchHistoryWriteMu.Unlock()
 	merged := make(map[string]watchHistoryEvent, len(batch))
+	timelines := make(map[string][]watchHistoryEvent, len(batch))
 	stops := make([]watchHistoryEvent, 0)
 	skipped := 0
 	for _, event := range batch {
@@ -1865,6 +1917,9 @@ func (d *DB) writeWatchHistoryBatch(batch []watchHistoryEvent) (int, error) {
 			continue
 		}
 		key := strconv.FormatInt(event.SiteID, 10) + "\x00" + event.SessionHash
+		if !event.MetadataOnly {
+			timelines[key] = append(timelines[key], event)
+		}
 		if current, ok := merged[key]; ok {
 			merged[key] = mergeWatchHistoryEvents(current, event)
 		} else {
@@ -1880,7 +1935,7 @@ func (d *DB) writeWatchHistoryBatch(batch []watchHistoryEvent) (int, error) {
 	}
 	defer tx.Rollback()
 	siteExists := make(map[int64]bool)
-	for _, event := range merged {
+	for key, event := range merged {
 		exists, checked := siteExists[event.SiteID]
 		if !checked {
 			var count int
@@ -1891,6 +1946,20 @@ func (d *DB) writeWatchHistoryBatch(batch []watchHistoryEvent) (int, error) {
 			siteExists[event.SiteID] = exists
 		}
 		if !exists {
+			skipped++
+			continue
+		}
+		var existingLastSeenMS, existingWatchedMS int64
+		existingRow := false
+		if scanErr := tx.QueryRow(`SELECT last_seen_at_ms, watched_ms FROM watch_sessions WHERE site_id=? AND session_hash=?`,
+			event.SiteID, event.SessionHash).Scan(&existingLastSeenMS, &existingWatchedMS); scanErr == nil {
+			existingRow = true
+		} else if !errors.Is(scanErr, sql.ErrNoRows) {
+			return 0, scanErr
+		}
+		if event.MetadataOnly && !existingRow {
+			// Asynchronous metadata backfills must never resurrect a watch
+			// session that has already been deleted or cleared.
 			skipped++
 			continue
 		}
@@ -1951,6 +2020,36 @@ func (d *DB) writeWatchHistoryBatch(batch []watchHistoryEvent) (int, error) {
 		if err := tx.QueryRow("SELECT id FROM media_items WHERE site_id=? AND upstream_item_id=?", event.SiteID, storedItemID).Scan(&mediaItemID); err != nil {
 			return 0, err
 		}
+		if event.MetadataOnly {
+			// Metadata-only backfill: enrich media_items / tmdb_jobs and fill
+			// runtime_ticks if missing, without mutating playback timestamps,
+			// watched_ms, or running legacy PlaySessionID dedupe.
+			if event.RunTimeTicks > 0 {
+				if _, err := tx.Exec(`UPDATE watch_sessions SET runtime_ticks=? WHERE site_id=? AND session_hash=? AND runtime_ticks=0`,
+					event.RunTimeTicks, event.SiteID, event.SessionHash); err != nil {
+					return 0, err
+				}
+			}
+			if _, err := tx.Exec(`INSERT OR IGNORE INTO tmdb_jobs (
+				media_item_id, state, attempts, next_attempt_at_ms, lease_until_ms, last_error_code, updated_at_ms
+			) VALUES (?, 'pending', 0, 0, 0, '', ?)`, mediaItemID, event.ObservedAtMS); err != nil {
+				return 0, err
+			}
+			if metadataImproved {
+				if _, err := tx.Exec(`UPDATE tmdb_jobs SET
+					revision=revision+1,
+					state=CASE WHEN state='running' THEN state ELSE 'pending' END,
+					attempts=CASE WHEN state='running' THEN attempts ELSE 0 END,
+					next_attempt_at_ms=CASE WHEN state='running' THEN next_attempt_at_ms ELSE 0 END,
+					lease_until_ms=CASE WHEN state='running' THEN lease_until_ms ELSE 0 END,
+					last_error_code=CASE WHEN state='running' THEN last_error_code ELSE '' END,
+					updated_at_ms=?
+					WHERE media_item_id=?`, event.ObservedAtMS, mediaItemID); err != nil {
+					return 0, err
+				}
+			}
+			continue
+		}
 		if event.UserName == "" && event.UserID != "" {
 			if resolved := d.lookupPersistedUserNameTx(tx, event.SiteID, event.SourceKey, event.UserID); resolved != "" {
 				event.UserName = resolved
@@ -1962,15 +2061,43 @@ func (d *DB) writeWatchHistoryBatch(batch []watchHistoryEvent) (int, error) {
 		}
 		completed := sqliteBool(watchHistoryCompleted(event.PositionTicks, event.RunTimeTicks))
 		startedAtMS := event.ObservedAtMS
-		initialWatchedMS := event.coalescedWatchedMS
+		steps := timelines[key]
+		if len(steps) > 1 {
+			sort.SliceStable(steps, func(i, j int) bool {
+				return steps[i].ObservedAtMS < steps[j].ObservedAtMS
+			})
+		}
+		batchWatchedDelta := int64(0)
+		allPaused := len(steps) > 0
+		advanced := false
+		if len(steps) > 0 {
+			runningLastSeen := existingLastSeenMS
+			startIdx := 0
+			if !existingRow {
+				runningLastSeen = steps[0].ObservedAtMS
+				if !steps[0].IsPaused {
+					allPaused = false
+				}
+				startIdx = 1
+			}
+			for i := startIdx; i < len(steps); i++ {
+				step := steps[i]
+				if !step.IsPaused {
+					allPaused = false
+				}
+				if step.ObservedAtMS > runningLastSeen {
+					advanced = true
+					delta := step.ObservedAtMS - runningLastSeen
+					if !step.IsPaused && delta <= watchHistoryMaxActiveStepMS {
+						batchWatchedDelta += delta
+					}
+					runningLastSeen = step.ObservedAtMS
+				}
+			}
+		}
+		initialWatchedMS := batchWatchedDelta
 		if event.firstObservedAtMS > 0 && event.firstObservedAtMS < startedAtMS {
 			startedAtMS = event.firstObservedAtMS
-		}
-		firstObsMS := event.firstObservedAtMS
-		firstObsPaused := event.firstObservedPaused
-		if firstObsMS == 0 {
-			firstObsMS = event.ObservedAtMS
-			firstObsPaused = event.IsPaused
 		}
 		if event.PlaySessionID != "" {
 			// A prior Agent binary (before stable watch-history digest keys or
@@ -1986,7 +2113,7 @@ func (d *DB) writeWatchHistoryBatch(batch []watchHistoryEvent) (int, error) {
 				activeFloorMS = 0
 			}
 			var legacyStarted, legacyWatched sql.NullInt64
-			if err := tx.QueryRow(`SELECT MIN(started_at_ms), SUM(watched_ms) FROM watch_sessions
+			if err := tx.QueryRow(`SELECT MIN(started_at_ms), SUM(CASE WHEN watched_ms>0 THEN watched_ms ELSE 0 END) FROM watch_sessions
 				WHERE site_id=? AND media_item_id=? AND play_session_id=? AND session_hash<>?
 					AND stopped_at_ms=0 AND completed=0
 					AND (client_stop_requested_at_ms=0 OR client_stop_requested_at_ms<?)
@@ -2011,6 +2138,21 @@ func (d *DB) writeWatchHistoryBatch(batch []watchHistoryEvent) (int, error) {
 				return 0, err
 			}
 		}
+		insertWatchedMS := initialWatchedMS
+		if !existingRow && insertWatchedMS == 0 && allPaused && !event.MetadataOnly {
+			insertWatchedMS = -1
+		}
+		updateWatchedMS := existingWatchedMS
+		if !event.MetadataOnly {
+			if initialWatchedMS > 0 {
+				if updateWatchedMS < 0 {
+					updateWatchedMS = 0
+				}
+				updateWatchedMS += initialWatchedMS
+			} else if existingRow && advanced && updateWatchedMS == 0 && allPaused {
+				updateWatchedMS = -1
+			}
+		}
 		_, err = tx.Exec(`INSERT INTO watch_sessions (
 			site_id, media_item_id, session_hash, started_at_ms, last_seen_at_ms, stopped_at_ms,
 			position_ticks, runtime_ticks, watched_ms, play_method, completed, user_name, user_id, client_name, device_id, device_name, play_session_id, token_ciphertext
@@ -2018,11 +2160,7 @@ func (d *DB) writeWatchHistoryBatch(batch []watchHistoryEvent) (int, error) {
 		ON CONFLICT(site_id, session_hash) DO UPDATE SET
 			media_item_id=excluded.media_item_id,
 			started_at_ms=MIN(watch_sessions.started_at_ms, excluded.started_at_ms),
-			watched_ms=watch_sessions.watched_ms + excluded.watched_ms + CASE
-				WHEN ?=0 AND ?>watch_sessions.last_seen_at_ms AND (?-watch_sessions.last_seen_at_ms)<=?
-				THEN (?-watch_sessions.last_seen_at_ms)
-				ELSE 0
-			END,
+			watched_ms=?,
 			last_seen_at_ms=MAX(watch_sessions.last_seen_at_ms, excluded.last_seen_at_ms),
 			stopped_at_ms=CASE WHEN excluded.last_seen_at_ms>watch_sessions.last_seen_at_ms AND excluded.last_seen_at_ms>watch_sessions.client_stop_requested_at_ms THEN excluded.stopped_at_ms WHEN excluded.stopped_at_ms>0 AND excluded.last_seen_at_ms>=watch_sessions.last_seen_at_ms AND excluded.last_seen_at_ms>=watch_sessions.client_stop_requested_at_ms THEN MAX(watch_sessions.stopped_at_ms, excluded.stopped_at_ms) ELSE watch_sessions.stopped_at_ms END,
 			client_stop_requested_at_ms=CASE WHEN excluded.stopped_at_ms=0 AND excluded.last_seen_at_ms>watch_sessions.last_seen_at_ms AND excluded.last_seen_at_ms>watch_sessions.client_stop_requested_at_ms THEN 0 ELSE watch_sessions.client_stop_requested_at_ms END,
@@ -2039,8 +2177,8 @@ func (d *DB) writeWatchHistoryBatch(batch []watchHistoryEvent) (int, error) {
 			play_session_id=CASE WHEN excluded.last_seen_at_ms>=watch_sessions.last_seen_at_ms AND excluded.play_session_id<>'' THEN excluded.play_session_id ELSE watch_sessions.play_session_id END,
 			token_ciphertext=CASE WHEN excluded.last_seen_at_ms>=watch_sessions.last_seen_at_ms AND excluded.token_ciphertext<>'' THEN excluded.token_ciphertext ELSE watch_sessions.token_ciphertext END`,
 			event.SiteID, mediaItemID, event.SessionHash, startedAtMS, event.ObservedAtMS, stoppedAtMS,
-			event.PositionTicks, event.RunTimeTicks, initialWatchedMS, event.PlayMethod, completed, event.UserName, event.UserID, event.ClientName, event.DeviceID, event.DeviceName, event.PlaySessionID, event.TokenCiphertext,
-			sqliteBool(firstObsPaused), firstObsMS, firstObsMS, watchHistoryMaxActiveStepMS, firstObsMS)
+			event.PositionTicks, event.RunTimeTicks, insertWatchedMS, event.PlayMethod, completed, event.UserName, event.UserID, event.ClientName, event.DeviceID, event.DeviceName, event.PlaySessionID, event.TokenCiphertext,
+			updateWatchedMS)
 		if err != nil {
 			return 0, err
 		}
@@ -2091,7 +2229,7 @@ func (d *DB) writeWatchHistoryBatch(batch []watchHistoryEvent) (int, error) {
 	}
 	if d.watchHistoryStops != nil {
 		for _, event := range merged {
-			if siteExists[event.SiteID] {
+			if siteExists[event.SiteID] && !event.MetadataOnly {
 				d.watchHistoryStops.rememberPlayback(event)
 			}
 		}
@@ -2099,8 +2237,8 @@ func (d *DB) writeWatchHistoryBatch(batch []watchHistoryEvent) (int, error) {
 			d.watchHistoryStops.committed(event)
 		}
 	}
-	if len(merged) > 0 && d.onWatchHistoryWritten != nil {
-		d.onWatchHistoryWritten()
+	if len(merged) > 0 {
+		d.notifyWatchHistoryWritten()
 	}
 	return skipped, nil
 }

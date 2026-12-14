@@ -360,3 +360,79 @@ test('dashboard trend chart destroy removes pointerup listener and cancels fallb
   assert.equal(listeners.size, 0, 'all pointer listeners including pointerup must be removed on destroy');
   assert.equal(clearedTimer, 999, 'fallback setTimeout must be cleared on destroy');
 });
+
+test('switching a site from Edge Agent to Controller-local clears stale agent fields and prevents phantom speed spike', () => {
+  const { sandbox } = makeDashboardSandbox();
+  const result = vm.runInContext(`(() => {
+    dashboardControllerRealtimeEnabled = true;
+    dashboardSites = [{ id: 1, name: 'Media', running: true }];
+    dashboardLastSnapshotMS = 10000;
+    // Tick 1: site served by Edge Agent with 10 GiB cumulative out and live gauge
+    updateDashboardSiteSpeeds([{
+      id: 1, name: 'Media', running: true,
+      agent_runtime: true, agent_node_id: 24,
+      cumulative_bytes_in: 0, cumulative_bytes_out: 10 * 1024 * 1024 * 1024,
+      sampled_at_ms: 10000, agent_sampled_at_ms: 10000,
+      agent_received_at_ms: 10000, agent_rate_received_at_ms: 10000,
+      agent_rate_valid: true, agent_download_bps: 2048, agent_upload_bps: 128,
+    }], 10000, 'outbound');
+
+    // Tick 2: site switched back to Controller-local whose cumulative counter is 50 GiB;
+    // omitempty omits all agent_* fields from the JSON payload.
+    dashboardLastSnapshotMS = 20000;
+    updateDashboardSiteSpeeds([{
+      id: 1, name: 'Media', running: true,
+      cumulative_bytes_in: 0, cumulative_bytes_out: 50 * 1024 * 1024 * 1024,
+      sampled_at_ms: 20000,
+    }], 20000, 'outbound');
+
+    const switched = dashboardSites[0];
+    const transitionSpeed = switched._liveSpeed;
+    const unavailableAfterSwitch = dashboardSiteRateUnavailable(switched);
+
+    // Tick 3: normal local increment (+4096 B over 2s -> 2048 B/s)
+    dashboardLastSnapshotMS = 22000;
+    updateDashboardSiteSpeeds([{
+      id: 1, name: 'Media', running: true,
+      cumulative_bytes_in: 0, cumulative_bytes_out: 50 * 1024 * 1024 * 1024 + 4096,
+      sampled_at_ms: 22000,
+    }], 22000, 'outbound');
+
+    return {
+      staleAgentReceived: switched.agent_received_at_ms,
+      staleAgentRateValid: switched.agent_rate_valid,
+      transitionDown: transitionSpeed.down,
+      unavailableAfterSwitch,
+      steadyDown: dashboardSites[0]._liveSpeed.down,
+    };
+  })()`, sandbox);
+  assert.equal(result.staleAgentReceived, 0);
+  assert.equal(result.staleAgentRateValid, false);
+  assert.equal(result.transitionDown, 0);
+  assert.equal(result.unavailableAfterSwitch, false);
+  assert.equal(result.steadyDown, 2048);
+});
+
+test('legacy Agent gauge omitting agent_rate_received_at_ms falls back to agent_received_at_ms consistently', () => {
+  const { sandbox } = makeDashboardSandbox();
+  const result = vm.runInContext(`(() => {
+    dashboardControllerRealtimeEnabled = true;
+    dashboardSites = [{ id: 2, name: 'LegacyEdge', running: true }];
+    dashboardLastSnapshotMS = 30000;
+    updateDashboardSiteSpeeds([{
+      id: 2, name: 'LegacyEdge', running: true,
+      agent_runtime: true, agent_node_id: 9,
+      cumulative_bytes_in: 0, cumulative_bytes_out: 10000,
+      sampled_at_ms: 30000, agent_received_at_ms: 29500,
+      agent_rate_valid: true, agent_download_bps: 4096, agent_upload_bps: 512,
+    }], 30000, 'outbound');
+    return {
+      down: dashboardSites[0]._liveSpeed.down,
+      up: dashboardSites[0]._liveSpeed.up,
+      unavailable: dashboardSiteRateUnavailable(dashboardSites[0]),
+    };
+  })()`, sandbox);
+  assert.equal(result.down, 4096);
+  assert.equal(result.up, 512);
+  assert.equal(result.unavailable, false);
+});

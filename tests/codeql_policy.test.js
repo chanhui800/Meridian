@@ -264,17 +264,43 @@ test('release cannot treat API denial, network failure, invalid JSON, or missing
   assert.equal(api.calls.length, 0);
 });
 
-function pullAPI({ permission = { permission: 'admin', role_name: 'admin' }, head = SHA, failStatus } = {}) {
+function pullAPI({ permission = { permission: 'admin', role_name: 'admin' }, permissions = {}, author = 'owner',
+  commitAuthor = author, commitCommitter = author, commitVerified = false, commits = null,
+  reviews = [], head = SHA, failStatus } = {}) {
   const calls = [];
   return {
     calls,
     fetchImpl: async address => {
       calls.push(address);
       if (failStatus) return { ok: false, status: failStatus };
-      const result = address.endsWith('/pulls/42')
-        ? { head: { sha: head }, base: { ref: 'main', repo: { full_name: 'owner/repo' } } }
-        : address.endsWith('/collaborators/owner/permission') ? permission : null;
-      if (!result) throw new Error('unexpected PR test endpoint');
+      const url = new URL(address);
+      let result = null;
+      if (url.pathname.endsWith('/pulls/42')) {
+        result = { user: { login: author }, head: { sha: head }, base: { ref: 'main', repo: { full_name: 'owner/repo' } } };
+      } else if (url.pathname.endsWith('/pulls/42/reviews')) {
+        result = reviews;
+      } else if (url.pathname.endsWith('/pulls/42/commits')) {
+        result = commits ?? [{
+          sha: head,
+          author: commitAuthor ? { login: commitAuthor } : null,
+          committer: commitCommitter ? { login: commitCommitter } : null,
+          commit: { verification: { verified: commitVerified } },
+        }];
+      } else if (url.pathname.endsWith(`/commits/${head}`)) {
+        result = {
+          sha: head,
+          author: commitAuthor ? { login: commitAuthor } : null,
+          committer: commitCommitter ? { login: commitCommitter } : null,
+          commit: { verification: { verified: commitVerified } },
+        };
+      } else {
+        const match = url.pathname.match(/\/collaborators\/([^/]+)\/permission$/);
+        if (match) {
+          const login = decodeURIComponent(match[1]);
+          result = Object.prototype.hasOwnProperty.call(permissions, login) ? permissions[login] : permission;
+        }
+      }
+      if (!result) throw new Error(`unexpected PR test endpoint: ${address}`);
       return { ok: true, status: 200, json: async () => structuredClone(result) };
     },
   };
@@ -290,21 +316,21 @@ test('ordinary unchanged PR policy uses the base records without a maintenance A
   assert.equal(api.calls.length, 0);
 });
 
-test('exact-head admin or maintain actor can refresh changed safety hashes without a second reviewer', async t => {
+test('exact-head admin or maintain PR author can refresh changed safety hashes without a second reviewer', async t => {
   const f = await fixture(t);
   const { sourceHash, verifyPullRequestScan } = await verifier;
   const candidatePolicy = structuredClone(f.policy);
   fs.appendFileSync(path.join(f.root, 'response.go'), '// legitimate safety implementation update\n');
   candidatePolicy.reviews[0].files.find(file => file.path === 'response.go').sha256 = sourceHash(f.root, 'response.go');
   for (const permission of [{ permission: 'admin', role_name: 'admin' }, { permission: 'write', role_name: 'maintain' }]) {
-    const api = pullAPI({ permission });
-    const report = await verifyPullRequestScan({ repo: 'owner/repo', number: 42, headSHA: SHA, actor: 'owner', token: 'test-only-token',
+    const api = pullAPI({ author: 'owner', permission });
+    const report = await verifyPullRequestScan({ repo: 'owner/repo', number: 42, headSHA: SHA, actor: 'owner', prAuthor: 'owner', token: 'test-only-token',
       documents: sarif(), basePolicy: f.policy, candidatePolicy, ...f.options, fetchImpl: api.fetchImpl });
     assert.equal(report.passed, true);
     assert.equal(report.policySource, 'candidate-maintainer-review');
     assert.equal(report.reviewedCommit, SHA);
     assert.equal(report.reviewedActor, 'owner');
-    assert.equal(api.calls.length, 2);
+    assert.equal(api.calls.length, 3);
   }
 });
 
@@ -318,7 +344,52 @@ test('ordinary write actor, stale PR head and API failure cannot self-expand a r
   }
 });
 
-test('verifier or workflow control changes also require the trusted maintenance actor', async t => {
+test('maintainer re-run or approve-and-run on a non-maintainer PR cannot silently accept a policy waiver without an exact-head APPROVED review', async t => {
+  const f = await fixture(t);
+  const { verifyPullRequestScan } = await verifier;
+  const permissions = {
+    contributor: { permission: 'none', role_name: 'none' },
+    helper: { permission: 'write', role_name: 'write' },
+    owner: { permission: 'admin', role_name: 'admin' },
+  };
+  for (const reviews of [
+    [],
+    [{ user: { login: 'owner' }, state: 'COMMENTED', commit_id: SHA }],
+    [{ user: { login: 'owner' }, state: 'APPROVED', commit_id: OLD_SHA }],
+    [{ user: { login: 'helper' }, state: 'APPROVED', commit_id: SHA }],
+    [
+      { user: { login: 'owner' }, state: 'APPROVED', commit_id: SHA },
+      { user: { login: 'owner' }, state: 'CHANGES_REQUESTED', commit_id: SHA },
+    ],
+    [
+      { user: { login: 'owner' }, state: 'APPROVED', commit_id: SHA },
+      { user: { login: 'owner' }, state: 'DISMISSED', commit_id: SHA },
+    ],
+  ]) {
+    const api = pullAPI({ author: 'contributor', permissions, reviews });
+    // Even when actor is the admin who clicked "Re-run failed jobs" / "Approve and run",
+    // the contributor's policy waiver must be rejected without an active admin/maintain APPROVED review on headSHA.
+    await assert.rejects(verifyPullRequestScan({ repo: 'owner/repo', number: 42, headSHA: SHA, actor: 'owner', token: 'test-only-token',
+      documents: sarif(), basePolicy: emptyPolicy(), candidatePolicy: f.policy, ...f.options, fetchImpl: api.fetchImpl }),
+      /Only a repository admin or maintainer/);
+  }
+  const approvedAPI = pullAPI({
+    author: 'contributor',
+    permissions,
+    reviews: [
+      { user: { login: 'owner' }, state: 'APPROVED', commit_id: SHA },
+      { user: { login: 'owner' }, state: 'COMMENTED', commit_id: SHA },
+    ],
+  });
+  const approved = await verifyPullRequestScan({ repo: 'owner/repo', number: 42, headSHA: SHA, actor: 'contributor', prAuthor: 'contributor', token: 'test-only-token',
+    documents: sarif(), basePolicy: emptyPolicy(), candidatePolicy: f.policy, ...f.options, fetchImpl: approvedAPI.fetchImpl });
+  assert.equal(approved.passed, true);
+  assert.equal(approved.policySource, 'candidate-maintainer-approval');
+  assert.equal(approved.reviewedCommit, SHA);
+  assert.equal(approved.reviewedActor, 'owner');
+});
+
+test('verifier or workflow control changes also require the trusted maintenance actor or approval', async t => {
   const f = await fixture(t);
   const { verifyPullRequestScan } = await verifier;
   await assert.rejects(verifyPullRequestScan({ repo: 'owner/repo', number: 42, headSHA: SHA, actor: 'owner', token: 'test-only-token',
@@ -327,4 +398,102 @@ test('verifier or workflow control changes also require the trusted maintenance 
   const report = await verifyPullRequestScan({ repo: 'owner/repo', number: 42, headSHA: SHA, actor: 'owner', token: 'test-only-token',
     documents: sarif(), basePolicy: f.policy, candidatePolicy: f.policy, controlsChanged: true, ...f.options, fetchImpl: pullAPI().fetchImpl });
   assert.equal(report.passed, true);
+});
+
+test('write collaborator pushing onto an admin-authored PR cannot bypass policy gate without exact-head approval', async t => {
+  const f = await fixture(t);
+  const { verifyPullRequestScan } = await verifier;
+  const permissions = {
+    owner: { permission: 'admin', role_name: 'admin' },
+    maintainer2: { permission: 'maintain', role_name: 'maintain' },
+    helper: { permission: 'write', role_name: 'write' },
+  };
+  const api = pullAPI({ author: 'owner', permissions, reviews: [] });
+  await assert.rejects(verifyPullRequestScan({
+    repo: 'owner/repo', number: 42, headSHA: SHA, actor: 'helper', prAuthor: 'owner', token: 'test-only-token',
+    documents: sarif(), basePolicy: emptyPolicy(), candidatePolicy: f.policy, ...f.options, fetchImpl: api.fetchImpl,
+  }), /Only a repository admin or maintainer/);
+
+  const approvedAPI = pullAPI({
+    author: 'owner',
+    permissions,
+    reviews: [{ user: { login: 'maintainer2' }, state: 'APPROVED', commit_id: SHA }],
+  });
+  const approved = await verifyPullRequestScan({
+    repo: 'owner/repo', number: 42, headSHA: SHA, actor: 'helper', prAuthor: 'owner', token: 'test-only-token',
+    documents: sarif(), basePolicy: emptyPolicy(), candidatePolicy: f.policy, ...f.options, fetchImpl: approvedAPI.fetchImpl,
+  });
+  assert.equal(approved.passed, true);
+  assert.equal(approved.policySource, 'candidate-maintainer-approval');
+  assert.equal(approved.reviewedActor, 'maintainer2');
+});
+
+test('Pass-3 M6: missing actor fails closed and reopened PR with non-maintainer head commit cannot self-approve', async t => {
+  const f = await fixture(t);
+  const { verifyPullRequestScan } = await verifier;
+  const permissions = {
+    owner: { permission: 'admin', role_name: 'admin' },
+    helper: { permission: 'write', role_name: 'write' },
+  };
+  // Omitting actor must fail closed instead of defaulting actorIsMaintainer=true.
+  await assert.rejects(verifyPullRequestScan({
+    repo: 'owner/repo', number: 42, headSHA: SHA, prAuthor: 'owner', token: 'test-only-token',
+    documents: sarif(), basePolicy: emptyPolicy(), candidatePolicy: f.policy, ...f.options,
+    fetchImpl: pullAPI({ author: 'owner', permissions }).fetchImpl,
+  }), /Exact PR identity required/);
+
+  // Maintainer reopening a PR whose headSHA was authored/committed by write collaborator `helper` must be rejected without exact-head approval.
+  await assert.rejects(verifyPullRequestScan({
+    repo: 'owner/repo', number: 42, headSHA: SHA, actor: 'owner', prAuthor: 'owner', token: 'test-only-token',
+    documents: sarif(), basePolicy: emptyPolicy(), candidatePolicy: f.policy, ...f.options,
+    fetchImpl: pullAPI({ author: 'owner', commitAuthor: 'helper', commitCommitter: 'helper', permissions, reviews: [] }).fetchImpl,
+  }), /Only a repository admin or maintainer/);
+
+  // Verified GitHub web-flow committer with maintainer author passes.
+  const webFlowReport = await verifyPullRequestScan({
+    repo: 'owner/repo', number: 42, headSHA: SHA, actor: 'owner', prAuthor: 'owner', token: 'test-only-token',
+    documents: sarif(), basePolicy: emptyPolicy(), candidatePolicy: f.policy, ...f.options,
+    fetchImpl: pullAPI({ author: 'owner', commitAuthor: 'owner', commitCommitter: 'web-flow', commitVerified: true, permissions }).fetchImpl,
+  });
+  assert.equal(webFlowReport.passed, true);
+  assert.equal(webFlowReport.policySource, 'candidate-maintainer-review');
+});
+
+test('Pass-4 M6: unsigned spoofed-email reopen and Update-branch over collaborator commit cannot self-approve', async t => {
+  const f = await fixture(t);
+  const { verifyPullRequestScan } = await verifier;
+  const permissions = {
+    owner: { permission: 'admin', role_name: 'admin' },
+    helper: { permission: 'write', role_name: 'write' },
+  };
+  // Unsigned commit with spoofed maintainer email on pull_request: reopened must be rejected.
+  await assert.rejects(verifyPullRequestScan({
+    repo: 'owner/repo', number: 42, headSHA: SHA, actor: 'owner', prAuthor: 'owner', action: 'reopened', token: 'test-only-token',
+    documents: sarif(), basePolicy: emptyPolicy(), candidatePolicy: f.policy, ...f.options,
+    fetchImpl: pullAPI({ author: 'owner', commitAuthor: 'owner', commitCommitter: 'owner', commitVerified: false, permissions, reviews: [] }).fetchImpl,
+  }), /Only a repository admin or maintainer/);
+
+  // Maintainer clicking Update branch (headSHA verified web-flow) over an earlier collaborator commit must be rejected.
+  await assert.rejects(verifyPullRequestScan({
+    repo: 'owner/repo', number: 42, headSHA: SHA, actor: 'owner', prAuthor: 'owner', action: 'synchronize', token: 'test-only-token',
+    documents: sarif(), basePolicy: emptyPolicy(), candidatePolicy: f.policy, ...f.options,
+    fetchImpl: pullAPI({
+      author: 'owner',
+      permissions,
+      reviews: [],
+      commits: [
+        { sha: OLD_SHA, author: { login: 'helper' }, committer: { login: 'helper' }, commit: { verification: { verified: false } } },
+        { sha: SHA, author: { login: 'owner' }, committer: { login: 'web-flow' }, commit: { verification: { verified: true } } },
+      ],
+    }).fetchImpl,
+  }), /Only a repository admin or maintainer/);
+
+  // Signed verified maintainer commit on reopened passes.
+  const verifiedReopen = await verifyPullRequestScan({
+    repo: 'owner/repo', number: 42, headSHA: SHA, actor: 'owner', prAuthor: 'owner', action: 'reopened', token: 'test-only-token',
+    documents: sarif(), basePolicy: emptyPolicy(), candidatePolicy: f.policy, ...f.options,
+    fetchImpl: pullAPI({ author: 'owner', commitAuthor: 'owner', commitCommitter: 'owner', commitVerified: true, permissions }).fetchImpl,
+  });
+  assert.equal(verifiedReopen.passed, true);
+  assert.equal(verifiedReopen.policySource, 'candidate-maintainer-review');
 });

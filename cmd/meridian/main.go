@@ -188,6 +188,14 @@ func main() {
 	if err != nil {
 		log.Fatalf("invalid client IP region configuration: %v", err)
 	}
+	if clientIPRegions != nil {
+		db.onRequestLogClientIP = clientIPRegions.prefetch
+		if db.currentSystemSettings().LogWriteClientIP {
+			for _, ip := range db.recentRequestLogClientIPs(200, 32) {
+				clientIPRegions.prefetch(ip)
+			}
+		}
+	}
 	pm := NewProxyManager(db, upstreamHeaderKey)
 	if panelTLSEnabled {
 		pm.SetSiteTLSConfig(panelTLSConfig)
@@ -208,6 +216,8 @@ func main() {
 	if err := pm.ConfigureDynamicDiscovery(dynamicRouteKey, panelHost, port, nil); err != nil {
 		log.Fatalf("initialize dynamic discovery: %v", err)
 	}
+	tmdb := newTMDBService(db, nil)
+	db.setOnWatchHistoryWritten(tmdb.Wake)
 	loadedSiteCount, err := pm.StartAllEnabled()
 	if err != nil {
 		log.Fatalf("failed to load sites: %v", err)
@@ -235,8 +245,6 @@ func main() {
 	// Threshold alerts run on their own cadence and are independent of the daily
 	// report: an alert goes out when a quota crosses the line, not on a schedule.
 	go runTelegramTrafficAlertScheduler(ctx, db)
-	tmdb := newTMDBService(db, nil)
-	db.onWatchHistoryWritten = tmdb.Wake
 	go tmdb.Run(ctx)
 
 	if panelHost != "" {
@@ -334,6 +342,7 @@ func main() {
 	mux.HandleFunc("/api/traffic/", cors(app.authMiddleware(app.handleTraffic)))
 	mux.HandleFunc("/api/asset-cache", cors(app.authMiddleware(app.handleAssetCache)))
 	mux.HandleFunc("/api/request-logs", cors(app.authMiddleware(app.handleRequestLogs)))
+	mux.HandleFunc("/api/request-logs/regions", cors(app.authMiddleware(app.handleRequestLogRegions)))
 	mux.HandleFunc("/api/watch-history", cors(app.authMiddleware(app.handleWatchHistory)))
 	mux.HandleFunc("/api/watch-history/", cors(app.authMiddleware(app.handleWatchHistoryItem)))
 	mux.HandleFunc("/api/watch-history/posters/", cors(app.authMiddleware(app.handleWatchHistoryPoster)))

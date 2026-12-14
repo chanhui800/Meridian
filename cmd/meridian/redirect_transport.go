@@ -70,15 +70,7 @@ func singleDynamicLocation(resp *http.Response) (string, bool) {
 }
 
 func replaceResponseWithMainVideoRedirect(resp *http.Response, target *url.URL) *http.Response {
-	if resp == nil || target == nil {
-		return resp
-	}
-	resp = replaceResponseWithMainVideoDirectTarget(resp, target)
-	if resp.Request != nil {
-		ctx := context.WithValue(resp.Request.Context(), mainVideoDirectResolvedContextKey{}, true)
-		resp.Request = resp.Request.WithContext(ctx)
-	}
-	return resp
+	return replaceResponseWithMainVideoDirectTarget(resp, target)
 }
 
 func replaceResponseWithMainVideoDirectTarget(resp *http.Response, target *url.URL) *http.Response {
@@ -98,6 +90,10 @@ func replaceResponseWithMainVideoDirectTarget(resp *http.Response, target *url.U
 	resp.Body = http.NoBody
 	resp.ContentLength = 0
 	resp.Trailer = nil
+	if resp.Request != nil {
+		ctx := context.WithValue(resp.Request.Context(), mainVideoDirectResolvedContextKey{}, true)
+		resp.Request = resp.Request.WithContext(ctx)
+	}
 	return resp
 }
 
@@ -532,6 +528,10 @@ func (t *redirectFollowTransport) roundTripDynamic(req *http.Request, resp *http
 		if !dynamicActive && !unknownAuthority {
 			if t.disableLegacyRedirects || !t.playbackHosts[manualAuthority] || redirectsFollowed >= 3 {
 				return resp, nil
+			}
+			scheme := strings.ToLower(locationURL.Scheme)
+			if (scheme != "http" && scheme != "https") || locationURL.User != nil {
+				return fail(dynamicObservationReasonInvalidLocation, dynamicCanonicalAuthority(req.URL))
 			}
 			newReq, reasonCode := t.newDynamicRedirectRequest(req.Context(), req, locationURL)
 			if reasonCode != "" {

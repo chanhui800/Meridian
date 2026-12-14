@@ -6188,7 +6188,8 @@ body.is-site-dragging * {
   outline-offset: 2px;
 }
 
-.watch-history-dialog-open { overflow: hidden; }
+.watch-history-dialog-open,
+body.watch-history-modal-open { overflow: hidden; }
 .watch-history-image-open { overflow: hidden; }
 .watch-history-detail-modal[hidden] { display: none; }
 .watch-history-detail-modal {

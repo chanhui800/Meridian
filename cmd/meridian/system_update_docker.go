@@ -57,15 +57,22 @@ func dockerAPIStatus(err error, status int) bool {
 	return errors.As(err, &apiErr) && apiErr.status == status
 }
 
-// dockerHTTPClient returns a client that talks to the local Docker socket.
-var dockerHTTPClient = func() *http.Client {
-	transport := &http.Transport{
+var defaultDockerHTTPClient = &http.Client{
+	Transport: &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			dialer := &net.Dialer{Timeout: 5 * time.Second}
 			return dialer.DialContext(ctx, "unix", dockerSocketPath)
 		},
-	}
-	return &http.Client{Transport: transport}
+		DisableKeepAlives:   true,
+		IdleConnTimeout:     15 * time.Second,
+		MaxIdleConns:        4,
+		MaxIdleConnsPerHost: 4,
+	},
+}
+
+// dockerHTTPClient returns a client that talks to the local Docker socket.
+var dockerHTTPClient = func() *http.Client {
+	return defaultDockerHTTPClient
 }
 
 // dockerAPIPrefix negotiates the Docker Engine API version once and caches it.
@@ -84,7 +91,9 @@ func dockerAPIPrefix(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	response, err := dockerHTTPClient().Do(request)
+	client := dockerHTTPClient()
+	defer client.CloseIdleConnections()
+	response, err := client.Do(request)
 	if err != nil {
 		return "", err
 	}
@@ -121,12 +130,15 @@ func dockerAPIRequest(ctx context.Context, method, path string, body io.Reader, 
 	if registryAuth != "" {
 		request.Header.Set("X-Registry-Auth", registryAuth)
 	}
-	response, err := dockerHTTPClient().Do(request) // #nosec G704 -- the transport dials the local Unix Docker socket only.
+	client := dockerHTTPClient()
+	response, err := client.Do(request) // #nosec G704 -- the transport dials the local Unix Docker socket only.
 	if err != nil {
+		client.CloseIdleConnections()
 		return nil, err
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		defer response.Body.Close()
+		defer client.CloseIdleConnections()
 		message, _ := io.ReadAll(io.LimitReader(response.Body, 64<<10))
 		return nil, &dockerAPIError{status: response.StatusCode, message: strings.TrimSpace(string(message))}
 	}

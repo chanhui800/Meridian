@@ -124,10 +124,10 @@ func agentReportSourceIP(r *http.Request, trustedProxies []*net.IPNet, externalP
 	if peerIP == nil {
 		return ""
 	}
-	if externalProxyEnabled && !isTrustedProxy(peerIP, trustedProxies) {
-		return ""
-	}
-	if isTrustedProxy(peerIP, trustedProxies) {
+	if externalProxyEnabled {
+		if !isTrustedProxy(peerIP, trustedProxies) {
+			return ""
+		}
 		value, ok := singleForwardedHeaderValue(r.Header, "X-Real-IP")
 		if !ok {
 			return ""

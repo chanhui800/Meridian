@@ -63,6 +63,7 @@ type dashboardTrendPoint struct {
 	Traffic           int64                         `json:"traffic_bytes"`
 	BytesIn           int64                         `json:"bytes_in"`
 	BytesOut          int64                         `json:"bytes_out"`
+	CacheBytesOut     int64                         `json:"-"`
 	Requests          int64                         `json:"requests"`
 	DownloadBPS       float64                       `json:"download_bps"`
 	UploadBPS         float64                       `json:"upload_bps"`
@@ -147,9 +148,10 @@ type dashboardTrendSite struct {
 }
 
 type dashboardPendingTraffic struct {
-	BytesIn  int64
-	BytesOut int64
-	Requests int64
+	BytesIn       int64
+	BytesOut      int64
+	CacheBytesOut int64
+	Requests      int64
 }
 
 func dashboardTrendWindowWithCustom(name string, now, customStart, customEnd time.Time) (string, time.Time, time.Time, time.Duration, error) {
@@ -271,10 +273,11 @@ func (pm *ProxyManager) lockLocalDashboardTrendSnapshot(siteID *int64, sampledAt
 		inst := instances[id]
 		inst.trafficMu.Lock()
 		pendingIn := inst.trafficBytesIn().Load()
-		pendingOut := inst.trafficBytesOut().Load()
+		pendingOut, pendingCacheOut := inst.totalPendingBytesOut()
 		pendingRequests := inst.trafficPendingRequests().Load()
+		cumOut, _ := inst.totalCumulativeOut()
 		baselineIn := inst.trafficCumulativeIn().Load() - pendingIn
-		baselineOut := inst.trafficCumulativeOut().Load() - pendingOut
+		baselineOut := cumOut - pendingOut
 		baselineRequests := inst.trafficRequests().Load() - pendingRequests
 		if baselineIn < 0 {
 			baselineIn = 0
@@ -286,7 +289,7 @@ func (pm *ProxyManager) lockLocalDashboardTrendSnapshot(siteID *int64, sampledAt
 			baselineRequests = 0
 		}
 		pendingResult[id] = dashboardPendingTraffic{
-			BytesIn: pendingIn, BytesOut: pendingOut, Requests: pendingRequests,
+			BytesIn: pendingIn, BytesOut: pendingOut, CacheBytesOut: pendingCacheOut, Requests: pendingRequests,
 		}
 		baselineResult[id] = dashboardTrendBaseline{
 			BytesIn: baselineIn, BytesOut: baselineOut, Requests: baselineRequests,
@@ -375,6 +378,7 @@ func dashboardTrendPoints(start, end time.Time, bucket time.Duration, rangeName 
 		}
 		points[index].BytesIn += logRow.BytesIn
 		points[index].BytesOut += logRow.BytesOut
+		points[index].CacheBytesOut += logRow.CacheBytesOut
 		points[index].Requests += logRow.Requests
 	}
 	// Pending controller-local counters belong to the current wall-clock
@@ -390,11 +394,12 @@ func dashboardTrendPoints(start, end time.Time, bucket time.Duration, rangeName 
 		if index >= 0 && index < len(points) {
 			points[index].BytesIn += pending.BytesIn
 			points[index].BytesOut += pending.BytesOut
+			points[index].CacheBytesOut += pending.CacheBytesOut
 			points[index].Requests += pending.Requests
 		}
 	}
 	for i := range points {
-		points[i].Traffic = trafficBillableBytes(billingMode, points[i].BytesIn, points[i].BytesOut)
+		points[i].Traffic = trafficBillableBytesWithCache(billingMode, points[i].BytesIn, points[i].BytesOut, points[i].CacheBytesOut)
 		seconds := bucket.Seconds()
 		bucketStart := start.Add(time.Duration(i) * bucket)
 		if rangeName == "custom" {
@@ -552,6 +557,7 @@ func (pm *ProxyManager) dashboardTrendsWithCurrentPolicy(siteID *int64, rangeNam
 	for _, value := range pendingBySite {
 		aggregatePending.BytesIn += value.BytesIn
 		aggregatePending.BytesOut += value.BytesOut
+		aggregatePending.CacheBytesOut += value.CacheBytesOut
 		aggregatePending.Requests += value.Requests
 	}
 	points := dashboardTrendPoints(start, end, bucket, name, billingMode, logs, aggregatePending, now)

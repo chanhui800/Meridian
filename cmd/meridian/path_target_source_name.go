@@ -5,6 +5,7 @@ import (
 	"compress/flate"
 	"compress/gzip"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"io"
 	"net"
@@ -571,9 +572,14 @@ type pathTargetSourceNameLookupRequest struct {
 
 // buildPathTargetSourceNameLookupHeaders prepares safe public probe headers
 // for /System/Info/Public without forwarding cookies, tokens, or auth headers.
+// Preserve the inbound User-Agent before applying UA policy so passthrough sites
+// do not fall back to Go's default User-Agent and get blocked by upstream WAFs.
 func buildPathTargetSourceNameLookupHeaders(inbound *http.Request, upstream *url.URL, policy UAHeaderPolicy, site Site, trustedProxies []*net.IPNet, configuredHeaders upstreamHeaderPolicy) http.Header {
 	header := make(http.Header, 8)
 	if inbound != nil {
+		if ua := strings.TrimSpace(inbound.Header.Get("User-Agent")); ua != "" {
+			header.Set("User-Agent", ua)
+		}
 		prepareUpstreamHeadersWithClientIPMode(header, inbound, policy, site.ClientIPMode, trustedProxies)
 		applySiteForwardedHost(header, inbound, site)
 	} else {
@@ -834,6 +840,22 @@ func (d *DB) resolvePathTargetSourceName(siteID int64, sourceKey, backendAddress
 	return d.sourceNames.get(siteID, sourceKey, pathTargetCanonicalAuthorityString(backendAddress))
 }
 
+const recentRequestLogBackfillWindow = 10 * time.Minute
+
+func backfillRecentRequestLogSourceNameTx(tx *sql.Tx, siteID int64, sourceKey, sourceName string, nowMS int64) error {
+	if tx == nil || siteID <= 0 || len(sourceKey) != 64 || !isHexString(sourceKey) || sourceName == "" {
+		return nil
+	}
+	cutoffMS := nowMS - int64(recentRequestLogBackfillWindow/time.Millisecond)
+	if cutoffMS < 0 {
+		cutoffMS = 0
+	}
+	_, err := tx.Exec(`UPDATE request_logs SET source_name=?
+		WHERE site_id=? AND recorded_at_ms>=? AND source_key=? AND COALESCE(source_name,'')=''`,
+		sourceName, siteID, cutoffMS, sourceKey)
+	return err
+}
+
 func (d *DB) upsertPathTargetSourceName(event pathTargetSourceNameEvent) error {
 	if d == nil || d.db == nil || event.SiteID <= 0 || len(event.SourceKey) != 64 || !isHexString(event.SourceKey) {
 		return nil
@@ -852,5 +874,17 @@ func (d *DB) upsertPathTargetSourceName(event pathTargetSourceNameEvent) error {
 			source_name=excluded.source_name,
 			source_address=CASE WHEN excluded.source_address<>'' THEN excluded.source_address ELSE watch_history_sources.source_address END`,
 		event.SiteID, event.SourceKey, addr, name, event.SiteID)
-	return err
+	if err != nil {
+		return err
+	}
+	if d.currentSystemSettings().LogWriteNode {
+		cutoffMS := time.Now().UnixMilli() - int64(recentRequestLogBackfillWindow/time.Millisecond)
+		if cutoffMS < 0 {
+			cutoffMS = 0
+		}
+		_, _ = d.db.Exec(`UPDATE request_logs SET source_name=?
+			WHERE site_id=? AND recorded_at_ms>=? AND source_key=? AND COALESCE(source_name,'')=''`,
+			name, event.SiteID, cutoffMS, event.SourceKey)
+	}
+	return nil
 }

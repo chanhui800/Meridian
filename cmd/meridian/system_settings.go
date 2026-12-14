@@ -214,6 +214,10 @@ func (d *DB) saveSystemSettingsLocked(settings SystemSettings) error {
 	if err := prepareClientAccessPolicySaveTx(tx, &settings); err != nil {
 		return err
 	}
+	var previousScheduleTimezone int
+	if err := tx.QueryRow("SELECT schedule_timezone_offset FROM system_settings WHERE id=1").Scan(&previousScheduleTimezone); err != nil {
+		previousScheduleTimezone = settings.ScheduleTimezone
+	}
 	_, err = tx.Exec(`UPDATE system_settings SET ui_mode=?, ui_radius=?, traffic_billing_mode=?, traffic_reset_day=?, probe_timeout_ms=?, ping_cache_minutes=?, schedule_timezone_offset=?,
 		log_enabled=?, log_level=?, log_retention_days=?, log_write_delay_minutes=?, log_flush_threshold=?, log_batch_size=?,
 		log_retry_count=?, log_retry_backoff_ms=?, log_task_lease_ms=?, log_write_image=?, log_write_playback=?, log_write_metadata=?, log_write_video=?, log_write_subtitle=?, log_write_asset=?, log_write_websocket=?, log_write_api=?, log_write_auth=?,
@@ -230,6 +234,11 @@ func (d *DB) saveSystemSettingsLocked(settings SystemSettings) error {
 		settings.ClientAccessLookupMode, settings.ClientAccessRelayCIDRs, settings.ClientAccessRevision)
 	if err != nil {
 		return err
+	}
+	if previousScheduleTimezone != settings.ScheduleTimezone {
+		if err := rebaseActiveNodeCyclesForTimezoneTx(tx, previousScheduleTimezone, settings.ScheduleTimezone, time.Now()); err != nil {
+			return err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return err

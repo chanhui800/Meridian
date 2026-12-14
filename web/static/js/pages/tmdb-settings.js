@@ -4,6 +4,7 @@ let tmdbSettingsSaveGeneration = 0;
 let tmdbSettingsEditGeneration = 0;
 let tmdbSettingsCache = null;
 let tmdbSettingsCacheRefreshTimer = null;
+let tmdbSettingsVisibilityUnsub = null;
 
 function normalizeTMDBSettings(value) {
   const raw = value && typeof value === 'object' ? value : {};
@@ -256,7 +257,7 @@ async function clearTMDBCache(scope) {
   setTMDBActionState(button, true, '正在清理…', all ? '清空全部缓存' : '清理过期与未引用');
   try {
     const result = await API.clearTMDBCache(all ? 'all' : 'stale');
-    if (loadGeneration !== tmdbSettingsLoadGeneration || Router.current !== 'settings-tmdb' || !page?.isConnected) return;
+    if (!result || loadGeneration !== tmdbSettingsLoadGeneration || Router.current !== 'settings-tmdb' || !page?.isConnected) return;
     Toast.success(all ? 'TMDB 缓存已清空' : 'TMDB 缓存已清理');
     if (result && result.settings) updateTMDBCacheSummary(result.settings);
     else {
@@ -307,17 +308,25 @@ function stopTMDBCacheRefresh() {
     clearInterval(tmdbSettingsCacheRefreshTimer);
     tmdbSettingsCacheRefreshTimer = null;
   }
+  if (tmdbSettingsVisibilityUnsub) {
+    tmdbSettingsVisibilityUnsub();
+    tmdbSettingsVisibilityUnsub = null;
+  }
 }
 
 function startTMDBCacheRefresh(page, generation) {
   stopTMDBCacheRefresh();
+  let initialRun = true;
   const refresh = async () => {
+    const background = !initialRun;
+    initialRun = false;
     if (Router.current !== 'settings-tmdb' || !page.isConnected) {
       stopTMDBCacheRefresh();
       return;
     }
+    if (background && typeof meridianIsPageHidden === 'function' && meridianIsPageHidden()) return;
     try {
-      const settings = await API.getTMDBSettings();
+      const settings = await API.getTMDBSettings(background ? { priority: 'low' } : undefined);
       if (generation !== tmdbSettingsLoadGeneration || Router.current !== 'settings-tmdb' || !page.isConnected || !settings) return;
       updateTMDBCacheSummary(settings);
     } catch (_) {
@@ -326,6 +335,11 @@ function startTMDBCacheRefresh(page, generation) {
   };
   void refresh();
   tmdbSettingsCacheRefreshTimer = setInterval(refresh, 15000);
+  tmdbSettingsVisibilityUnsub = typeof meridianOnPageVisible === 'function'
+    ? meridianOnPageVisible(() => {
+      if (Router.current === 'settings-tmdb' && page.isConnected) void refresh();
+    })
+    : null;
 }
 
 async function loadTMDBSettings(page) {

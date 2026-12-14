@@ -511,8 +511,9 @@ func scanHLSManifestURLs(payload []byte) (candidate, unsafe bool) {
 		return true, true
 	}
 	sawCandidate := false
-	for _, rawLine := range strings.Split(string(payload), "\n") {
-		line := strings.TrimSuffix(rawLine, "\r")
+	normalizedPayload := strings.ReplaceAll(string(payload), "\r\n", "\n")
+	normalizedPayload = strings.ReplaceAll(normalizedPayload, "\r", "\n")
+	for _, line := range strings.Split(normalizedPayload, "\n") {
 		if line == "" {
 			continue
 		}
@@ -575,13 +576,14 @@ func scanHLSManifestURLs(payload []byte) (candidate, unsafe bool) {
 // list that failed to parse, so a syntax error cannot hide a URL on that line.
 func hlsScanRawAttributeValues(body string) []string {
 	values := make([]string, 0, 8)
+scanPairs:
 	for index := 0; index < len(body); index++ {
 		switch body[index] {
 		case '"':
 			close := strings.IndexByte(body[index+1:], '"')
 			if close < 0 {
 				values = append(values, body[index+1:])
-				return values
+				break scanPairs
 			}
 			values = append(values, body[index+1:index+1+close])
 			index += close + 1
@@ -596,6 +598,30 @@ func hlsScanRawAttributeValues(body string) []string {
 			}
 			values = append(values, body[start:end])
 			index = end
+		}
+	}
+	// Also scan delimiterless comma/whitespace tokens (and KEY=value RHS
+	// fragments) that look like URLs so unknown extension tags or misaligned
+	// quotes such as BAD="unclosed,URI="//127.0.0.1/key" cannot evade scanning.
+	isRawURLToken := func(s string) bool {
+		return strings.Contains(s, "://") ||
+			strings.HasPrefix(s, "//") ||
+			strings.HasPrefix(s, `/\`) ||
+			strings.HasPrefix(s, `\/`) ||
+			strings.HasPrefix(s, `\\`)
+	}
+	for _, token := range strings.FieldsFunc(body, func(r rune) bool {
+		return r == ',' || r == ' ' || r == '\t'
+	}) {
+		trimmed := strings.Trim(token, `"'`)
+		if isRawURLToken(trimmed) {
+			values = append(values, trimmed)
+		}
+		if eq := strings.IndexByte(trimmed, '='); eq >= 0 && eq+1 < len(trimmed) {
+			rhs := strings.Trim(trimmed[eq+1:], `"'`)
+			if isRawURLToken(rhs) {
+				values = append(values, rhs)
+			}
 		}
 	}
 	return values
@@ -632,7 +658,17 @@ func scanDASHManifestURLs(payload []byte) (candidate, unsafe bool) {
 		}
 		return false
 	}
+	type dashScanFrame struct {
+		text            strings.Builder
+		hasNonSpaceText bool
+		hasChild        bool
+		childHasText    bool
+	}
 	decoder := xml.NewDecoder(bytes.NewReader(payload))
+	textStack := make([]dashScanFrame, 0, 8)
+	tokenCount := 0
+	nodeCount := 0
+	attributeCount := 0
 	for {
 		token, err := decoder.Token()
 		if errors.Is(err, io.EOF) {
@@ -641,15 +677,63 @@ func scanDASHManifestURLs(payload []byte) (candidate, unsafe bool) {
 		if err != nil {
 			return true, true
 		}
+		tokenCount++
+		if tokenCount > globalDynamicMaxXMLTokens {
+			return true, true
+		}
 		switch value := token.(type) {
 		case xml.StartElement:
+			nodeCount++
+			attributeCount += len(value.Attr)
+			if nodeCount > globalDynamicMaxXMLNodes || attributeCount > globalDynamicMaxXMLAttributes || len(textStack)+1 > globalDynamicMaxParseDepth {
+				return true, true
+			}
 			for _, attribute := range value.Attr {
 				if scan(attribute.Value) {
 					return true, true
 				}
 			}
+			if len(textStack) > 0 {
+				textStack[len(textStack)-1].hasChild = true
+			}
+			textStack = append(textStack, dashScanFrame{})
 		case xml.CharData:
+			// Scan each chunk individually and also accumulate per-element text
+			// so URLs split across XML comments or CDATA boundaries (which DOM
+			// parsers concatenate) cannot evade security scanning.
 			if scan(string(value)) {
+				return true, true
+			}
+			if len(textStack) > 0 {
+				top := &textStack[len(textStack)-1]
+				if top.text.Len()+len(value) > globalDynamicMaxStringBytes {
+					return true, true
+				}
+				top.text.Write(value)
+				if len(bytes.TrimSpace(value)) > 0 {
+					top.hasNonSpaceText = true
+				}
+			}
+		case xml.EndElement:
+			if len(textStack) > 0 {
+				frame := textStack[len(textStack)-1]
+				textStack = textStack[:len(textStack)-1]
+				// Reject mixed content where an element carries both non-whitespace
+				// text and a text-bearing child element, preventing DOM textContent
+				// concatenation from reassembling an unscanned URL across child tags.
+				if frame.hasNonSpaceText && frame.childHasText {
+					return true, true
+				}
+				combined := frame.text.String()
+				if combined != "" && scan(combined) {
+					return true, true
+				}
+				if (frame.hasNonSpaceText || frame.childHasText) && len(textStack) > 0 {
+					textStack[len(textStack)-1].childHasText = true
+				}
+			}
+		case xml.ProcInst:
+			if len(textStack) != 0 || !strings.EqualFold(strings.TrimSpace(value.Target), "xml") {
 				return true, true
 			}
 		case xml.Directive:
@@ -825,10 +909,29 @@ func (s *dynamicRewriteSession) rewriteAgainstSourceKindDepthWithRequiredHeaders
 		}
 		// A PlaybackInfo, HLS, or DASH URL that changes authority must not
 		// inherit the client's credentials from the original generic relay
-		// request. Preserve an existing credentialless restriction through
-		// nested manifests and references as well.
-		credentialless := s.pathTargetCredentialless || !sameRedirectAuthority(base, resolved)
-		if route := pathTargetRouteURLWithCredentials(resolved, credentialless); route != "" {
+		// request. Unwrap any nested /_proxy/v1/ wrappers so the final
+		// destination authority and any inner /_redirect/ marker govern the
+		// rewritten route.
+		routeStr := pathTargetRouteURL(resolved)
+		if routeStr == "" {
+			return "", fmt.Errorf("invalid path-target URL")
+		}
+		routeURL, parseErr := url.Parse(routeStr)
+		if parseErr != nil {
+			return "", fmt.Errorf("invalid path-target URL")
+		}
+		finalTarget, finalPath, finalRawPath, parsedCredentialless, targetErr := parsePathTargetRequestDetailed(routeURL)
+		if targetErr != nil {
+			return "", fmt.Errorf("invalid path-target URL")
+		}
+		finalTarget.Path, finalTarget.RawPath = finalPath, finalRawPath
+		finalTarget.RawQuery, finalTarget.ForceQuery = resolved.RawQuery, resolved.ForceQuery
+		credentialless := s.pathTargetCredentialless ||
+			parsedCredentialless ||
+			strings.Contains(routeURL.EscapedPath(), pathTargetRedirectRoutePrefix) ||
+			(s.base != nil && !sameRedirectAuthority(s.base, finalTarget)) ||
+			!sameRedirectAuthority(base, finalTarget)
+		if route := pathTargetRouteURLWithCredentials(finalTarget, credentialless); route != "" {
 			return route, nil
 		}
 		return "", fmt.Errorf("invalid path-target URL")
@@ -1151,6 +1254,24 @@ func installDynamicStructuredBody(resp *http.Response, payload []byte, rewritten
 	resp.Header.Set("X-Content-Type-Options", "nosniff")
 }
 
+type pathTargetFatalReadError struct {
+	err error
+}
+
+func (e *pathTargetFatalReadError) Error() string {
+	if e == nil || e.err == nil {
+		return "path-target structured response read failed"
+	}
+	return e.err.Error()
+}
+
+func (e *pathTargetFatalReadError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
+}
+
 type replayableStructuredBody struct {
 	io.Reader
 	closer io.Closer
@@ -1209,7 +1330,11 @@ func readPathTargetStructuredBody(resp *http.Response, limit int64) ([]byte, fun
 		var err error
 		gzipReader, err = gzip.NewReader(compressed)
 		if err != nil {
+			timer.Stop()
 			replay()
+			if closedByTimeout.Load() {
+				return nil, nil, nil, &pathTargetFatalReadError{err: fmt.Errorf("structured response deadline exceeded")}
+			}
 			return nil, nil, nil, fmt.Errorf("invalid gzip response body")
 		}
 		defer gzipReader.Close()
@@ -1222,9 +1347,15 @@ func readPathTargetStructuredBody(resp *http.Response, limit int64) ([]byte, fun
 	if closedByTimeout.Load() {
 		readErr = fmt.Errorf("structured response deadline exceeded")
 	}
-	if readErr != nil {
+	if !closedByTimeout.Load() && encoding == "gzip" && compressed.N == 0 && errors.Is(readErr, io.ErrUnexpectedEOF) {
+		// Chunked gzip exceeded the compressed read cap before reaching the
+		// gzip trailer: replay the oversized body instead of failing with 502.
 		replay()
-		return nil, nil, nil, readErr
+		return nil, nil, nil, fmt.Errorf("structured response body exceeds its limit")
+	}
+	if readErr != nil {
+		_ = originalBody.Close()
+		return nil, nil, nil, &pathTargetFatalReadError{err: readErr}
 	}
 	if int64(len(payload)) > limit || compressed.N == 0 {
 		replay()
@@ -1548,6 +1679,10 @@ func rewritePathTargetStructuredResponse(resp *http.Response, state *dynamicSite
 	defer cancelParse()
 	payload, restoreBody, closeBody, err := readPathTargetStructuredBody(resp, inputLimit)
 	if err != nil {
+		var fatalErr *pathTargetFatalReadError
+		if errors.As(err, &fatalErr) {
+			return err
+		}
 		if restoreBody != nil {
 			restoreBody()
 		}

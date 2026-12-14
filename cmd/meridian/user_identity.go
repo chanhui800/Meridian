@@ -61,6 +61,7 @@ type userIdentityCacheEntry struct {
 	userName     string
 	observedAtMS int64
 	updatedAt    time.Time
+	verified     bool
 }
 
 type userIdentityCache struct {
@@ -77,6 +78,53 @@ func newUserIdentityCache() *userIdentityCache {
 		byToken:        make(map[userIdentityLookupKey]userIdentityCacheEntry),
 		byDevice:       make(map[userIdentityLookupKey]userIdentityCacheEntry),
 		lookupCooldown: make(map[userIdentityLookupKey]time.Time),
+	}
+}
+
+func (c *userIdentityCache) copySiteEntries(fromSiteID, toSiteID int64, dst *userIdentityCache, now time.Time) {
+	if c == nil || dst == nil || fromSiteID <= 0 || toSiteID <= 0 {
+		return
+	}
+	c.mu.RLock()
+	byUserID := make(map[userIdentityLookupKey]userIdentityCacheEntry)
+	for k, v := range c.byUserID {
+		if k.siteID == fromSiteID {
+			byUserID[userIdentityLookupKey{siteID: toSiteID, sourceKey: k.sourceKey, id: k.id}] = v
+		}
+	}
+	byToken := make(map[userIdentityLookupKey]userIdentityCacheEntry)
+	for k, v := range c.byToken {
+		if k.siteID == fromSiteID && (v.updatedAt.IsZero() || now.Sub(v.updatedAt) <= userIdentityTokenTTL) {
+			byToken[userIdentityLookupKey{siteID: toSiteID, sourceKey: k.sourceKey, id: k.id}] = v
+		}
+	}
+	byDevice := make(map[userIdentityLookupKey]userIdentityCacheEntry)
+	for k, v := range c.byDevice {
+		if k.siteID == fromSiteID && (v.updatedAt.IsZero() || now.Sub(v.updatedAt) <= userIdentityDeviceTTL) {
+			byDevice[userIdentityLookupKey{siteID: toSiteID, sourceKey: k.sourceKey, id: k.id}] = v
+		}
+	}
+	c.mu.RUnlock()
+
+	dst.mu.Lock()
+	defer dst.mu.Unlock()
+	for k, v := range byUserID {
+		if len(dst.byUserID) >= userIdentityMemoryLimit {
+			break
+		}
+		dst.byUserID[k] = v
+	}
+	for k, v := range byToken {
+		if len(dst.byToken) >= userIdentityMemoryLimit {
+			break
+		}
+		dst.byToken[k] = v
+	}
+	for k, v := range byDevice {
+		if len(dst.byDevice) >= userIdentityMemoryLimit {
+			break
+		}
+		dst.byDevice[k] = v
 	}
 }
 
@@ -186,6 +234,16 @@ func validSiteUserIdentityEvent(event siteUserIdentityEvent) bool {
 	return userID != "" && userName != ""
 }
 
+func (d *DB) userIdentityTokenHash(siteID int64, sourceKey, token string) string {
+	hashSiteID := siteID
+	if d != nil && d.edgeEphemeral && len(d.edgeCentralSiteIDs) > 0 {
+		if centralID := d.edgeCentralSiteIDs[siteID]; centralID > 0 {
+			hashSiteID = centralID
+		}
+	}
+	return embyIdentityTokenHash(hashSiteID, sourceKey, token)
+}
+
 func embyIdentityTokenHash(siteID int64, sourceKey, token string) string {
 	token = strings.TrimSpace(token)
 	if siteID <= 0 || token == "" || len(token) > watchHistoryMaxTokenBytes || strings.ContainsAny(token, "\r\n") {
@@ -215,7 +273,7 @@ func splitNonEmptyPathSegments(path string) []string {
 
 func isReservedEmbyUsersSegment(lower string) bool {
 	switch lower {
-	case "", "authenticatebyname", "authenticatewithquickconnect", "public", "me", "new", "forgotpassword", "configuration", "password", "images":
+	case "", ".", "..", "authenticatebyname", "authenticatewithquickconnect", "public", "me", "new", "forgotpassword", "configuration", "password", "images":
 		return true
 	default:
 		return false
@@ -242,30 +300,43 @@ func extractEmbyUserIDFromPath(path string) string {
 	return ""
 }
 
+func stripEmbyFormatSuffix(seg string) string {
+	for _, suffix := range []string{".json", ".xml", ".jsv", ".csv"} {
+		if strings.HasSuffix(seg, suffix) && len(seg) > len(suffix) {
+			return strings.TrimSuffix(seg, suffix)
+		}
+	}
+	return seg
+}
+
 func embyUserIdentityRouteKind(method, path string) string {
 	method = strings.ToUpper(strings.TrimSpace(method))
+	path = cleanUpstreamDotSegments(path)
 	parts := splitNonEmptyPathSegments(strings.ToLower(path))
 	n := len(parts)
 	if n == 0 {
 		return ""
 	}
+	last := stripEmbyFormatSuffix(parts[n-1])
 	switch method {
 	case http.MethodPost:
-		if n >= 2 && parts[n-2] == "users" && (parts[n-1] == "authenticatebyname" || parts[n-1] == "authenticatewithquickconnect") {
+		if last == "authenticateuserbyname" {
+			return "auth"
+		}
+		if n >= 2 && parts[n-2] == "users" && (last == "authenticatebyname" || last == "authenticatewithquickconnect") {
 			return "auth"
 		}
 	case http.MethodGet:
-		if n >= 2 && parts[n-2] == "quickconnect" && parts[n-1] == "connect" {
+		if n >= 2 && parts[n-2] == "quickconnect" && last == "connect" {
 			return "auth"
 		}
-		if parts[n-1] == "sessions" {
+		if last == "sessions" {
 			return "sessions"
 		}
-		if parts[n-1] == "users" {
+		if last == "users" {
 			return "user_list"
 		}
 		if n >= 2 && parts[n-2] == "users" {
-			last := parts[n-1]
 			if last == "public" {
 				return "user_list"
 			}
@@ -285,6 +356,7 @@ func isEmbyUserIdentityPath(method, path string) bool {
 }
 
 func userIdentitySourceMount(path string) string {
+	path = cleanUpstreamDotSegments(path)
 	if mount, _, matched := watchHistorySourceRoute(path); matched {
 		return mount
 	}
@@ -341,6 +413,286 @@ type embyRequestCredentials struct {
 	token          string
 	tokenFromQuery bool
 	deviceID       string
+}
+
+const watchBanMultiCredLimit = 16
+
+type embyMultiRequestCredentials struct {
+	tokens         []string
+	userIDs        []string
+	userNames      []string
+	deviceIDs      []string
+	truncated      bool
+	malformedQuery bool
+	malformedAuth  bool
+}
+
+func appendUniqueBounded(dst []string, value string, limit int) ([]string, bool) {
+	if value == "" {
+		return dst, false
+	}
+	for _, existing := range dst {
+		if existing == value {
+			return dst, false
+		}
+	}
+	if len(dst) >= limit {
+		return dst, true
+	}
+	return append(dst, value), false
+}
+
+func appendUniqueBoundedFold(dst []string, value string, limit int) ([]string, bool) {
+	if value == "" {
+		return dst, false
+	}
+	for _, existing := range dst {
+		if strings.EqualFold(existing, value) {
+			return dst, false
+		}
+	}
+	if len(dst) >= limit {
+		return dst, true
+	}
+	return append(dst, value), false
+}
+
+// splitCommaOutsideDoubleQuotes splits on commas outside double quotes only
+// (Emby/Jellyfin only quote with '"', never '\'' or backslash escapes) and
+// reports whether a double quote was left unclosed.
+func splitCommaOutsideDoubleQuotes(raw string) ([]string, bool) {
+	parts := make([]string, 0, 6)
+	start := 0
+	inQuote := false
+	for i := 0; i < len(raw); i++ {
+		ch := raw[i]
+		if ch == '"' {
+			inQuote = !inQuote
+			continue
+		}
+		if !inQuote && ch == ',' {
+			parts = append(parts, raw[start:i])
+			start = i + 1
+		}
+	}
+	parts = append(parts, raw[start:])
+	return parts, inQuote
+}
+
+// scanEmbyAuthKeyValues scans whitespace- and comma-delimited key=value pairs
+// (e.g. `MediaBrowser Client="App" Token="tok" DeviceId="dev"`), supporting
+// both quoted and bare values so space-delimited Jellyfin headers cannot evade
+// credential extraction.
+func scanEmbyAuthKeyValues(raw string, add func(key, val string)) {
+	i := 0
+	n := len(raw)
+	for i < n {
+		for i < n && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == ',') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		keyStart := i
+		for i < n && raw[i] != '=' && raw[i] != ',' && raw[i] != ' ' && raw[i] != '\t' {
+			i++
+		}
+		key := strings.TrimSpace(raw[keyStart:i])
+		for i < n && (raw[i] == ' ' || raw[i] == '\t') {
+			i++
+		}
+		if i >= n || raw[i] != '=' {
+			continue
+		}
+		i++ // skip '='
+		for i < n && (raw[i] == ' ' || raw[i] == '\t') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		var val string
+		if raw[i] == '"' {
+			i++
+			valStart := i
+			for i < n && raw[i] != '"' {
+				i++
+			}
+			val = raw[valStart:i]
+			if i < n && raw[i] == '"' {
+				i++
+			}
+		} else {
+			valStart := i
+			for i < n && raw[i] != ',' && raw[i] != ' ' && raw[i] != '\t' {
+				i++
+			}
+			val = raw[valStart:i]
+		}
+		add(key, val)
+	}
+}
+
+func extractAllEmbyAuthorizationValues(raw string, out *embyMultiRequestCredentials) {
+	if raw == "" || out == nil {
+		return
+	}
+	var trunc bool
+	addPair := func(key, val string) {
+		val = strings.Trim(strings.TrimSpace(val), `"`)
+		if val == "" {
+			return
+		}
+		switch strings.ToLower(strings.TrimSpace(key)) {
+		case "token":
+			out.tokens, trunc = appendUniqueBounded(out.tokens, val, watchBanMultiCredLimit)
+			out.truncated = out.truncated || trunc
+		case "userid":
+			out.userIDs, trunc = appendUniqueBounded(out.userIDs, normalizeEmbyUserID(val), watchBanMultiCredLimit)
+			out.truncated = out.truncated || trunc
+			if strings.ContainsAny(val, "%+") {
+				if decoded, err := url.QueryUnescape(val); err == nil && decoded != "" && decoded != val {
+					out.userIDs, trunc = appendUniqueBounded(out.userIDs, normalizeEmbyUserID(decoded), watchBanMultiCredLimit)
+					out.truncated = out.truncated || trunc
+				}
+			}
+		case "username":
+			out.userNames, trunc = appendUniqueBoundedFold(out.userNames, sanitizeEmbyUserName(val), watchBanMultiCredLimit)
+			out.truncated = out.truncated || trunc
+			if strings.ContainsAny(val, "%+") {
+				if decoded, err := url.QueryUnescape(val); err == nil && decoded != "" && decoded != val {
+					out.userNames, trunc = appendUniqueBoundedFold(out.userNames, sanitizeEmbyUserName(decoded), watchBanMultiCredLimit)
+					out.truncated = out.truncated || trunc
+				}
+			}
+		case "deviceid":
+			out.deviceIDs, trunc = appendUniqueBounded(out.deviceIDs, requestLogSafeText(val, watchHistoryMaxIdentityBytes), watchBanMultiCredLimit)
+			out.truncated = out.truncated || trunc
+			if strings.ContainsAny(val, "%+") {
+				if decoded, err := url.QueryUnescape(val); err == nil && decoded != "" && decoded != val {
+					out.deviceIDs, trunc = appendUniqueBounded(out.deviceIDs, requestLogSafeText(decoded, watchHistoryMaxIdentityBytes), watchBanMultiCredLimit)
+					out.truncated = out.truncated || trunc
+				}
+			}
+		}
+	}
+	// First run the quote-aware Emby authorization parser so quoted values
+	// containing commas (e.g. DeviceId="iPad, Pro") match watch_sessions and
+	// watch_bans identically.
+	parsed := watchHistoryEmbyAuthorizationIdentity(raw)
+	if parsed.token != "" {
+		addPair("token", parsed.token)
+	}
+	if parsed.userID != "" {
+		addPair("userid", parsed.userID)
+	}
+	if parsed.userName != "" {
+		addPair("username", parsed.userName)
+	}
+	if parsed.deviceID != "" {
+		addPair("deviceid", parsed.deviceID)
+	}
+	// Detect malformed quote structures (unclosed quotes or backslash-escaped
+	// quotes) so parser differentials fail closed on banned hosts.
+	quotedParts, unclosedQuote := splitCommaOutsideDoubleQuotes(raw)
+	if unclosedQuote || strings.Contains(raw, `\"`) {
+		out.malformedAuth = true
+	}
+	scanPart := func(part string) {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			return
+		}
+		if eqIdx := strings.IndexByte(part, '='); eqIdx > 0 {
+			prefix := strings.TrimSpace(part[:eqIdx])
+			if spaceIdx := strings.LastIndexAny(prefix, " \t"); spaceIdx >= 0 {
+				prefix = strings.TrimSpace(prefix[spaceIdx+1:])
+			}
+			addPair(prefix, part[eqIdx+1:])
+		}
+	}
+	for _, part := range quotedParts {
+		scanPart(part)
+	}
+	// Also scan naive comma-split segments and whitespace-delimited key=value
+	// pairs (matching Jellyfin/Emby AuthorizationContext tolerance).
+	for _, part := range strings.Split(raw, ",") {
+		scanPart(part)
+	}
+	scanEmbyAuthKeyValues(raw, addPair)
+}
+
+// extractAllEmbyRequestCredentials collects all non-empty candidate tokens,
+// user IDs, usernames, and device IDs across every header occurrence, query
+// parameter value, and path segment so a decoy header cannot shadow a banned
+// credential carried elsewhere in the same request.
+func extractAllEmbyRequestCredentials(request *http.Request) embyMultiRequestCredentials {
+	var out embyMultiRequestCredentials
+	if request == nil {
+		return out
+	}
+	var trunc bool
+	for _, header := range []string{"X-Emby-Authorization", "X-MediaBrowser-Authorization", "Authorization"} {
+		for _, raw := range request.Header.Values(header) {
+			extractAllEmbyAuthorizationValues(raw, &out)
+		}
+	}
+	for _, header := range []string{"X-Emby-Token", "X-MediaBrowser-Token"} {
+		for _, raw := range request.Header.Values(header) {
+			out.tokens, trunc = appendUniqueBounded(out.tokens, strings.TrimSpace(raw), watchBanMultiCredLimit)
+			out.truncated = out.truncated || trunc
+		}
+	}
+	for _, header := range []string{"X-Emby-User-Id", "X-MediaBrowser-User-Id"} {
+		for _, raw := range request.Header.Values(header) {
+			out.userIDs, trunc = appendUniqueBounded(out.userIDs, normalizeEmbyUserID(raw), watchBanMultiCredLimit)
+			out.truncated = out.truncated || trunc
+		}
+	}
+	for _, header := range []string{"X-Emby-Device-Id", "X-MediaBrowser-Device-Id"} {
+		for _, raw := range request.Header.Values(header) {
+			out.deviceIDs, trunc = appendUniqueBounded(out.deviceIDs, requestLogSafeText(raw, watchHistoryMaxIdentityBytes), watchBanMultiCredLimit)
+			out.truncated = out.truncated || trunc
+		}
+	}
+	if request.URL != nil {
+		if pathUID := extractEmbyUserIDFromPath(request.URL.Path); pathUID != "" {
+			out.userIDs, trunc = appendUniqueBounded(out.userIDs, pathUID, watchBanMultiCredLimit)
+			out.truncated = out.truncated || trunc
+		}
+		if cleanedPath := cleanUpstreamDotSegments(request.URL.Path); cleanedPath != request.URL.Path {
+			if pathUID := extractEmbyUserIDFromPath(cleanedPath); pathUID != "" {
+				out.userIDs, trunc = appendUniqueBounded(out.userIDs, pathUID, watchBanMultiCredLimit)
+				out.truncated = out.truncated || trunc
+			}
+		}
+		if request.URL.RawQuery != "" {
+			qValues, err := url.ParseQuery(request.URL.RawQuery)
+			if err != nil {
+				out.malformedQuery = true
+			}
+			for key, vals := range qValues {
+				switch strings.ToLower(strings.TrimSpace(key)) {
+				case "api_key", "apikey", "x-emby-token", "x-mediabrowser-token":
+					for _, v := range vals {
+						out.tokens, trunc = appendUniqueBounded(out.tokens, strings.TrimSpace(v), watchBanMultiCredLimit)
+						out.truncated = out.truncated || trunc
+					}
+				case "userid", "user_id":
+					for _, v := range vals {
+						out.userIDs, trunc = appendUniqueBounded(out.userIDs, normalizeEmbyUserID(v), watchBanMultiCredLimit)
+						out.truncated = out.truncated || trunc
+					}
+				case "deviceid", "device_id":
+					for _, v := range vals {
+						out.deviceIDs, trunc = appendUniqueBounded(out.deviceIDs, requestLogSafeText(v, watchHistoryMaxIdentityBytes), watchBanMultiCredLimit)
+						out.truncated = out.truncated || trunc
+					}
+				}
+			}
+		}
+	}
+	return out
 }
 
 func extractEmbyRequestCredentials(request *http.Request) embyRequestCredentials {
@@ -479,6 +831,10 @@ func (d *DB) loadUserIdentityCache() {
 }
 
 func (d *DB) rememberUserIdentity(siteID int64, sourceKey, userID, userName, token, deviceID string, observedAtMS int64, persist bool) {
+	d.rememberUserIdentityWithVerification(siteID, sourceKey, userID, userName, token, deviceID, observedAtMS, persist, false)
+}
+
+func (d *DB) rememberUserIdentityWithVerification(siteID int64, sourceKey, userID, userName, token, deviceID string, observedAtMS int64, persist, verifiedToken bool) {
 	if d == nil || siteID <= 0 {
 		return
 	}
@@ -492,7 +848,7 @@ func (d *DB) rememberUserIdentity(siteID int64, sourceKey, userID, userName, tok
 		observedAtMS = time.Now().UnixMilli()
 	}
 	now := time.Now()
-	tokenHash := embyIdentityTokenHash(siteID, sourceKey, token)
+	tokenHash := d.userIdentityTokenHash(siteID, sourceKey, token)
 	changedPersistent := false
 
 	if d.userIdentities != nil {
@@ -518,7 +874,12 @@ func (d *DB) rememberUserIdentity(siteID int64, sourceKey, userID, userName, tok
 		if tokenHash != "" {
 			key := userIdentityLookupKey{siteID: siteID, sourceKey: sourceKey, id: tokenHash}
 			existing, ok := d.userIdentities.byToken[key]
-			if !ok || observedAtMS >= existing.observedAtMS {
+			// Never let an unverified heuristic binding overwrite or downgrade
+			// a server-verified (AuthenticateByName AccessToken / GET /Users/Me) binding.
+			canUpdate := !ok ||
+				(verifiedToken && (!existing.verified || observedAtMS >= existing.observedAtMS)) ||
+				(!existing.verified && observedAtMS >= existing.observedAtMS)
+			if canUpdate {
 				if !ok {
 					evictOldestUserIdentityLocked(d.userIdentities.byToken, now, userIdentityTokenTTL)
 				}
@@ -527,6 +888,7 @@ func (d *DB) rememberUserIdentity(siteID int64, sourceKey, userID, userName, tok
 					userName:     userName,
 					observedAtMS: observedAtMS,
 					updatedAt:    now,
+					verified:     verifiedToken || (ok && existing.verified),
 				}
 			}
 		}
@@ -602,6 +964,22 @@ func upsertSiteUserIdentityTx(tx *sql.Tx, event siteUserIdentityEvent) error {
 	return err
 }
 
+func backfillRecentRequestLogUserNameTx(tx *sql.Tx, siteID int64, sourceKey, userID, userName string, nowMS int64) error {
+	userID = normalizeEmbyUserID(userID)
+	userName = sanitizeEmbyUserName(userName)
+	if tx == nil || siteID <= 0 || userID == "" || userName == "" {
+		return nil
+	}
+	cutoffMS := nowMS - int64(recentRequestLogBackfillWindow/time.Millisecond)
+	if cutoffMS < 0 {
+		cutoffMS = 0
+	}
+	_, err := tx.Exec(`UPDATE request_logs SET user_name=?
+		WHERE site_id=? AND recorded_at_ms>=? AND source_key=? AND user_id=? AND COALESCE(user_name,'')=''`,
+		userName, siteID, cutoffMS, sourceKey, userID)
+	return err
+}
+
 func (d *DB) upsertSiteUserIdentity(event siteUserIdentityEvent) error {
 	if d == nil || d.db == nil {
 		return nil
@@ -618,7 +996,19 @@ func (d *DB) upsertSiteUserIdentity(event siteUserIdentityEvent) error {
 			user_name=CASE WHEN excluded.updated_at_ms>=site_user_identities.updated_at_ms OR site_user_identities.user_name='' THEN excluded.user_name ELSE site_user_identities.user_name END,
 			updated_at_ms=MAX(site_user_identities.updated_at_ms, excluded.updated_at_ms)`,
 		event.SiteID, event.SourceKey, event.UserID, event.UserName, event.ObservedAtMS, event.SiteID)
-	return err
+	if err != nil {
+		return err
+	}
+	if d.currentSystemSettings().LogWriteUser {
+		cutoffMS := time.Now().UnixMilli() - int64(recentRequestLogBackfillWindow/time.Millisecond)
+		if cutoffMS < 0 {
+			cutoffMS = 0
+		}
+		_, _ = d.db.Exec(`UPDATE request_logs SET user_name=?
+			WHERE site_id=? AND recorded_at_ms>=? AND source_key=? AND user_id=? AND COALESCE(user_name,'')=''`,
+			event.UserName, event.SiteID, cutoffMS, event.SourceKey, event.UserID)
+	}
+	return nil
 }
 
 func (d *DB) lookupPersistedUserNameTx(tx *sql.Tx, siteID int64, sourceKey, userID string) string {
@@ -632,6 +1022,95 @@ func (d *DB) lookupPersistedUserNameTx(tx *sql.Tx, siteID int64, sourceKey, user
 		return ""
 	}
 	return sanitizeEmbyUserName(userName)
+}
+
+// lookupUniquePersistedUserNameByIDTx returns a username for (siteID, userID)
+// across path-target sources only when every known source for that site agrees
+// on one unique username. Used strictly for request-log enrichment when a
+// client carries its Emby UserId onto a redirected CDN/image/stream host.
+func (d *DB) lookupUniquePersistedUserNameByIDTx(tx *sql.Tx, siteID int64, userID string) string {
+	userID = normalizeEmbyUserID(userID)
+	if tx == nil || siteID <= 0 || userID == "" {
+		return ""
+	}
+	rows, err := tx.Query(`SELECT DISTINCT user_name FROM site_user_identities
+		WHERE site_id=? AND user_id=? AND user_name<>'' LIMIT 2`, siteID, userID)
+	if err != nil {
+		return ""
+	}
+	defer rows.Close()
+	resolved := ""
+	for rows.Next() {
+		var candidate string
+		if err := rows.Scan(&candidate); err != nil {
+			return ""
+		}
+		candidate = sanitizeEmbyUserName(candidate)
+		if candidate == "" {
+			continue
+		}
+		if resolved != "" && resolved != candidate {
+			return ""
+		}
+		resolved = candidate
+	}
+	return resolved
+}
+
+// resolveUniqueUserNameByIDForSite resolves a unique username for (siteID,
+// userID) across all known sources of that site for request-log display when
+// a path-target request targets an auxiliary image/CDN/stream host.
+func (d *DB) resolveUniqueUserNameByIDForSite(siteID int64, userID string) string {
+	userID = normalizeEmbyUserID(userID)
+	if d == nil || siteID <= 0 || userID == "" {
+		return ""
+	}
+	memResolved := ""
+	if d.userIdentities != nil {
+		d.userIdentities.mu.RLock()
+		for key, entry := range d.userIdentities.byUserID {
+			if key.siteID != siteID || key.id != userID || entry.userName == "" {
+				continue
+			}
+			if memResolved != "" && memResolved != entry.userName {
+				d.userIdentities.mu.RUnlock()
+				return ""
+			}
+			memResolved = entry.userName
+		}
+		d.userIdentities.mu.RUnlock()
+	}
+	if d.edgeEphemeral || d.db == nil {
+		return memResolved
+	}
+	rows, err := d.db.Query(`SELECT DISTINCT user_name FROM site_user_identities
+		WHERE site_id=? AND user_id=? AND user_name<>'' LIMIT 2`, siteID, userID)
+	if err != nil {
+		return memResolved
+	}
+	defer rows.Close()
+	dbResolved := ""
+	for rows.Next() {
+		var candidate string
+		if err := rows.Scan(&candidate); err != nil {
+			return memResolved
+		}
+		candidate = sanitizeEmbyUserName(candidate)
+		if candidate == "" {
+			continue
+		}
+		if dbResolved != "" && dbResolved != candidate {
+			return ""
+		}
+		dbResolved = candidate
+	}
+	if dbResolved != "" {
+		if memResolved != "" && memResolved != dbResolved {
+			return ""
+		}
+		return dbResolved
+	}
+	return memResolved
 }
 
 func (d *DB) resolveUserNameByID(siteID int64, sourceKey, userID string) string {
@@ -679,13 +1158,13 @@ func (d *DB) resolveUserIdentity(siteID int64, sourceKey, userID, token, deviceI
 		}
 	}
 	if d.userIdentities != nil {
-		tokenHash := embyIdentityTokenHash(siteID, sourceKey, token)
+		tokenHash := d.userIdentityTokenHash(siteID, sourceKey, token)
 		d.userIdentities.mu.RLock()
 		if tokenHash != "" {
 			if entry, ok := d.userIdentities.byToken[userIdentityLookupKey{siteID: siteID, sourceKey: sourceKey, id: tokenHash}]; ok && now.Sub(entry.updatedAt) <= userIdentityTokenTTL && entry.userName != "" {
-				resolvedID := userID
+				resolvedID := entry.userID
 				if resolvedID == "" {
-					resolvedID = entry.userID
+					resolvedID = userID
 				}
 				d.userIdentities.mu.RUnlock()
 				return resolvedID, entry.userName
@@ -693,9 +1172,9 @@ func (d *DB) resolveUserIdentity(siteID int64, sourceKey, userID, token, deviceI
 		}
 		if deviceID != "" {
 			if entry, ok := d.userIdentities.byDevice[userIdentityLookupKey{siteID: siteID, sourceKey: sourceKey, id: deviceID}]; ok && now.Sub(entry.updatedAt) <= userIdentityDeviceTTL && entry.userName != "" {
-				resolvedID := userID
+				resolvedID := entry.userID
 				if resolvedID == "" {
-					resolvedID = entry.userID
+					resolvedID = userID
 				}
 				d.userIdentities.mu.RUnlock()
 				return resolvedID, entry.userName
@@ -704,6 +1183,27 @@ func (d *DB) resolveUserIdentity(siteID int64, sourceKey, userID, token, deviceI
 		d.userIdentities.mu.RUnlock()
 	}
 	return userID, requestUserName
+}
+
+// resolveTrustedTokenUserIdentity looks up ONLY a server-verified identity
+// previously bound to the exact bearer token (never falling back to untrusted
+// client-supplied UserId, DeviceId, or UserName headers).
+func (d *DB) resolveTrustedTokenUserIdentity(siteID int64, sourceKey, token string) (string, string, bool) {
+	if d == nil || d.userIdentities == nil || siteID <= 0 || strings.TrimSpace(token) == "" {
+		return "", "", false
+	}
+	tokenHash := d.userIdentityTokenHash(siteID, sourceKey, token)
+	if tokenHash == "" {
+		return "", "", false
+	}
+	now := time.Now()
+	d.userIdentities.mu.RLock()
+	entry, ok := d.userIdentities.byToken[userIdentityLookupKey{siteID: siteID, sourceKey: sourceKey, id: tokenHash}]
+	d.userIdentities.mu.RUnlock()
+	if !ok || !entry.verified || now.Sub(entry.updatedAt) > userIdentityTokenTTL || (entry.userName == "" && entry.userID == "") {
+		return "", "", false
+	}
+	return normalizeEmbyUserID(entry.userID), sanitizeEmbyUserName(entry.userName), true
 }
 
 func (d *DB) resolveRequestUserIdentity(siteID int64, sourceKey string, request *http.Request) (string, string) {
@@ -888,14 +1388,10 @@ func (observer *embyUserIdentityBodyObserver) finish() {
 				}
 			}
 			if uname != "" {
-				token := accessToken
-				if token == "" {
-					token = observer.reqToken
-				}
-				observer.database.rememberUserIdentity(observer.siteID, observer.sourceKey, uid, uname, token, deviceID, nowMS, true)
-				if observer.reqToken != "" && observer.reqToken != token {
-					observer.database.rememberUserIdentity(observer.siteID, observer.sourceKey, uid, uname, observer.reqToken, deviceID, nowMS, false)
-				}
+				// Only the upstream-minted AccessToken returned by AuthenticateByName
+				// is cryptographically proven to belong to this user; never bind the
+				// client-supplied request token which Emby ignores during login.
+				observer.database.rememberUserIdentityWithVerification(observer.siteID, observer.sourceKey, uid, uname, accessToken, deviceID, nowMS, true, accessToken != "")
 				observer.tracker.Set(uid, uname)
 			}
 			return
@@ -904,15 +1400,17 @@ func (observer *embyUserIdentityBodyObserver) finish() {
 			uid := normalizeEmbyUserID(jsonMapStringField(typed, "Id", "ID"))
 			uname := sanitizeEmbyUserName(jsonMapStringField(typed, "Name"))
 			if uid != "" && uname != "" {
-				bindCallerSession := observer.routeKind == "user_me"
+				verifiedToken := observer.routeKind == "user_me"
+				bindCallerSession := verifiedToken
 				if !bindCallerSession && (observer.reqHeaderUserID == "" || observer.reqHeaderUserID == uid) {
 					// Only bind token/device on GET /Users/{id} if the token is not
 					// already known to belong to a different caller (e.g., an admin
-					// viewing another user's profile).
+					// viewing another user's profile). Never mark GET /Users/{id} as
+					// verifiedToken since an admin can fetch another user's profile.
 					bindCallerSession = !observer.database.tokenBoundToOtherUser(observer.siteID, observer.sourceKey, observer.reqToken, uid)
 				}
 				if bindCallerSession {
-					observer.database.rememberUserIdentity(observer.siteID, observer.sourceKey, uid, uname, observer.reqToken, observer.reqDeviceID, nowMS, true)
+					observer.database.rememberUserIdentityWithVerification(observer.siteID, observer.sourceKey, uid, uname, observer.reqToken, observer.reqDeviceID, nowMS, true, verifiedToken)
 					observer.tracker.Set(uid, uname)
 				} else {
 					observer.database.rememberUserIdentity(observer.siteID, observer.sourceKey, uid, uname, "", "", nowMS, true)
@@ -962,7 +1460,7 @@ func (d *DB) tokenBoundToOtherUser(siteID int64, sourceKey, token, targetUserID 
 	if d == nil || d.userIdentities == nil || siteID <= 0 || token == "" || targetUserID == "" {
 		return false
 	}
-	tokenHash := embyIdentityTokenHash(siteID, sourceKey, token)
+	tokenHash := d.userIdentityTokenHash(siteID, sourceKey, token)
 	if tokenHash == "" {
 		return false
 	}
@@ -1140,16 +1638,52 @@ func buildEmbyUserIdentityLookupHeaders(inbound *http.Request, upstream *url.URL
 	return header
 }
 
-func parseEmbyUserIdentityLookupBody(body []byte, contentEncoding, routeKind, expectedUserID string) (string, string) {
+func parseEmbyUserIdentityLookupBody(body []byte, contentEncoding, routeKind, expected string) (string, string) {
 	decoded, ok := decodeEmbyUserIdentityBody(body, contentEncoding)
 	if !ok || len(decoded) == 0 {
 		return "", ""
+	}
+	if routeKind == "sessions" {
+		expectedDevice := strings.TrimSpace(expected)
+		if expectedDevice == "" {
+			return "", ""
+		}
+		var sessions []map[string]any
+		if err := json.Unmarshal(decoded, &sessions); err != nil || len(sessions) == 0 {
+			return "", ""
+		}
+		if len(sessions) > 64 {
+			// Refuse to infer caller identity from a truncated /Sessions list
+			// where an uninspected entry might belong to a conflicting user.
+			return "", ""
+		}
+		matchedUID, matchedName := "", ""
+		for i := 0; i < len(sessions); i++ {
+			item := sessions[i]
+			if item == nil {
+				continue
+			}
+			dev := requestLogSafeText(jsonMapStringField(item, "DeviceId", "DeviceID"), watchHistoryMaxIdentityBytes)
+			if !strings.EqualFold(dev, expectedDevice) {
+				continue
+			}
+			uid := normalizeEmbyUserID(jsonMapStringField(item, "UserId", "UserID"))
+			uname := sanitizeEmbyUserName(jsonMapStringField(item, "UserName"))
+			if uid == "" || uname == "" {
+				continue
+			}
+			if matchedUID != "" && (matchedUID != uid || matchedName != uname) {
+				return "", ""
+			}
+			matchedUID, matchedName = uid, uname
+		}
+		return matchedUID, matchedName
 	}
 	var root map[string]any
 	if err := json.Unmarshal(decoded, &root); err != nil || root == nil {
 		return "", ""
 	}
-	if !isEmbyUserProfileObjectForPath(root, routeKind, expectedUserID) {
+	if !isEmbyUserProfileObjectForPath(root, routeKind, expected) {
 		return "", ""
 	}
 	uid := normalizeEmbyUserID(jsonMapStringField(root, "Id", "ID"))
@@ -1157,7 +1691,7 @@ func parseEmbyUserIdentityLookupBody(body []byte, contentEncoding, routeKind, ex
 	if uid == "" || uname == "" {
 		return "", ""
 	}
-	if expectedUserID != "" && uid != expectedUserID {
+	if expected != "" && uid != expected {
 		return "", ""
 	}
 	return uid, uname
@@ -1171,11 +1705,12 @@ func executeEmbyUserIdentityLookup(req embyUserIdentityLookupRequest) {
 		path      string
 		routeKind string
 		expected  string
+		deviceQry string
 	}
-	candidates := make([]candidate, 0, 3)
-	addCandidate := func(path, routeKind, expected string) {
+	candidates := make([]candidate, 0, 5)
+	addCandidate := func(path, routeKind, expected, deviceQry string) {
 		for _, existing := range candidates {
-			if existing.path == path {
+			if existing.path == path && existing.deviceQry == deviceQry {
 				return
 			}
 		}
@@ -1183,20 +1718,29 @@ func executeEmbyUserIdentityLookup(req embyUserIdentityLookupRequest) {
 			path:      path,
 			routeKind: routeKind,
 			expected:  expected,
+			deviceQry: deviceQry,
 		})
 	}
 	upstreamHasEmbyPrefix := strings.HasSuffix(strings.TrimRight(strings.ToLower(req.upstream.Path), "/"), "/emby")
 	if validEmbyUserIDForPathLookup(req.userID) {
 		escapedID := url.PathEscape(req.userID)
-		addCandidate(req.mount+"/Users/"+escapedID, "user_profile", req.userID)
+		addCandidate(req.mount+"/Users/"+escapedID, "user_profile", req.userID, "")
 		if req.mount == "" && !upstreamHasEmbyPrefix {
-			addCandidate("/emby/Users/"+escapedID, "user_profile", req.userID)
+			addCandidate("/emby/Users/"+escapedID, "user_profile", req.userID, "")
 		}
-		addCandidate(req.mount+"/Users/Me", "user_me", "")
+		addCandidate(req.mount+"/Users/Me", "user_me", "", "")
 	} else {
-		addCandidate(req.mount+"/Users/Me", "user_me", "")
+		addCandidate(req.mount+"/Users/Me", "user_me", "", "")
 		if req.mount == "" && !upstreamHasEmbyPrefix {
-			addCandidate("/emby/Users/Me", "user_me", "")
+			addCandidate("/emby/Users/Me", "user_me", "", "")
+		}
+		// Native Emby servers do not expose /Users/Me; fall back to /Sessions
+		// filtered by the caller's DeviceId when available.
+		if req.deviceID != "" {
+			addCandidate(req.mount+"/Sessions", "sessions", req.deviceID, req.deviceID)
+			if req.mount == "" && !upstreamHasEmbyPrefix {
+				addCandidate("/emby/Sessions", "sessions", req.deviceID, req.deviceID)
+			}
 		}
 	}
 
@@ -1213,12 +1757,17 @@ func executeEmbyUserIdentityLookup(req embyUserIdentityLookupRequest) {
 		}
 		lookupURL := &url.URL{Path: probe.path}
 		applyUpstreamURL(lookupURL, req.upstream)
-		if req.token != "" && req.tokenFromQuery {
+		if probe.deviceQry != "" || (req.token != "" && req.tokenFromQuery) {
 			query := lookupURL.Query()
-			if query.Get("api_key") == "" && query.Get("X-Emby-Token") == "" && query.Get("X-MediaBrowser-Token") == "" {
-				query.Set("api_key", req.token)
-				lookupURL.RawQuery = query.Encode()
+			if probe.deviceQry != "" && query.Get("DeviceId") == "" {
+				query.Set("DeviceId", probe.deviceQry)
 			}
+			if req.token != "" && req.tokenFromQuery {
+				if query.Get("api_key") == "" && query.Get("X-Emby-Token") == "" && query.Get("X-MediaBrowser-Token") == "" {
+					query.Set("api_key", req.token)
+				}
+			}
+			lookupURL.RawQuery = query.Encode()
 		}
 		httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, lookupURL.String(), nil)
 		if err != nil {
@@ -1254,10 +1803,7 @@ func executeEmbyUserIdentityLookup(req embyUserIdentityLookupRequest) {
 		if uid == "" || uname == "" {
 			continue
 		}
-		bindCallerSession := probe.routeKind == "user_me"
-		if !bindCallerSession && (req.headerUserID == "" || req.headerUserID == uid) {
-			bindCallerSession = !req.database.tokenBoundToOtherUser(req.siteID, req.sourceKey, req.token, uid)
-		}
+		verifiedToken := probe.routeKind == "user_me"
 		observedAtMS := req.observedAtMS
 		if observedAtMS <= 0 {
 			observedAtMS = time.Now().UnixMilli()
@@ -1265,8 +1811,19 @@ func executeEmbyUserIdentityLookup(req embyUserIdentityLookupRequest) {
 		if ctx.Err() != nil {
 			return
 		}
+		if probe.routeKind == "sessions" {
+			// /Sessions?DeviceId= does not prove token ownership of the returned
+			// session; record userID->userName and deviceID->userName only, never
+			// bind req.token into byToken.
+			req.database.rememberUserIdentity(req.siteID, req.sourceKey, uid, uname, "", req.deviceID, observedAtMS, true)
+			return
+		}
+		bindCallerSession := verifiedToken
+		if !bindCallerSession && (req.headerUserID == "" || req.headerUserID == uid) {
+			bindCallerSession = !req.database.tokenBoundToOtherUser(req.siteID, req.sourceKey, req.token, uid)
+		}
 		if bindCallerSession {
-			req.database.rememberUserIdentity(req.siteID, req.sourceKey, uid, uname, req.token, req.deviceID, observedAtMS, true)
+			req.database.rememberUserIdentityWithVerification(req.siteID, req.sourceKey, uid, uname, req.token, req.deviceID, observedAtMS, true, verifiedToken)
 		} else {
 			req.database.rememberUserIdentity(req.siteID, req.sourceKey, uid, uname, "", "", observedAtMS, true)
 		}
@@ -1319,7 +1876,7 @@ func maybeLookupEmbyUserIdentityAsync(
 	}
 	lookupKeyID := userID
 	if lookupKeyID == "" {
-		lookupKeyID = embyIdentityTokenHash(site.ID, sourceKey, creds.token)
+		lookupKeyID = database.userIdentityTokenHash(site.ID, sourceKey, creds.token)
 	}
 	if lookupKeyID == "" {
 		return

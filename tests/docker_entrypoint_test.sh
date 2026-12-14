@@ -111,6 +111,30 @@ for pair in \
         || fail_test "$name did not honor the explicit environment override"
 done
 
+b64_data="$test_root/base64-padding"
+mkdir -p "$b64_data"
+b64_jwt='YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXowMTIzNDU='
+b64_upstream='MDEyMzQ1Njc4OWFiY2RlZmdoaWprbG1ub3BxcnN0dXY=='
+b64_dynamic='cXdlcnR5dWlvcGFzZGZnaGprbHp4Y3Zibm0xMjM0NTY='
+b64_setup='enhmY3Zibm1hc2RmZ2hqa2xxd2VydHl1aW9wNzg5MDE=='
+docker run --rm -v "$b64_data:/app/data" \
+    -e "JWT_SECRET=$b64_jwt" \
+    -e "UPSTREAM_HEADER_KEY=$b64_upstream" \
+    -e "DYNAMIC_ROUTE_KEY=$b64_dynamic" \
+    -e "SETUP_TOKEN=$b64_setup" \
+    "$image" --version >/dev/null
+docker run --rm -v "$b64_data:/app/data" "$image" --version >/dev/null
+for pair in \
+    "JWT_SECRET:$b64_jwt" \
+    "UPSTREAM_HEADER_KEY:$b64_upstream" \
+    "DYNAMIC_ROUTE_KEY:$b64_dynamic" \
+    "SETUP_TOKEN:$b64_setup"; do
+    name=${pair%%:*}
+    expected=${pair#*:}
+    [ "$(read_secret "$b64_data" "$name")" = "$expected" ] \
+        || fail_test "$name with trailing '=' padding was truncated on round-trip"
+done
+
 shell_data="$test_root/shell"
 mkdir -p "$shell_data"
 docker run --rm -v "$shell_data:/app/data" "$image" sh -c \

@@ -136,7 +136,8 @@ test('node row address follows the configured DNS publication family', () => {
   assert.equal(sandbox.nodeAddressLabel({ ...node, dns_publish: 'v6' }), '2001:db8::1');
   assert.equal(sandbox.nodeAddressLabel({ ...node, dns_publish: 'auto' }), '203.0.113.86');
   assert.equal(sandbox.nodeAddressLabel({ address_v4: node.address_v4, address_v6: '', dns_publish: 'v6' }), '等待地址上报');
-  assert.equal(sandbox.nodeAddressLabel({ address_v4: '', address_v6: node.address_v6, dns_publish: 'auto' }), '等待地址上报');
+  assert.equal(sandbox.nodeAddressLabel({ address_v4: '', address_v6: node.address_v6, dns_publish: 'v4' }), '等待地址上报');
+  assert.equal(sandbox.nodeAddressLabel({ address_v4: '', address_v6: node.address_v6, dns_publish: 'auto' }), '2001:db8::1');
 });
 
 test('Agent install modal shows and copies only the single command', async () => {
@@ -641,4 +642,60 @@ test('a refresh started while saving cannot roll back the saved global policy', 
   await refreshing;
   assert.equal(element('node-mode-manual').checked, true);
   assert.equal(element('node-mode-auto').checked, false);
+});
+
+test('IPv6-only nodes show their IPv6 address in default auto DNS mode and disabled site rows keep muted badges on revert', () => {
+  const sandbox = {
+    console,
+    Date,
+    Number,
+    String,
+    Math,
+    URL,
+    esc: String,
+    meridianFormatDateTime: String,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(page, sandbox);
+
+  assert.equal(sandbox.nodeAddressLabel({ dns_publish: 'auto', address_v4: '', address_v6: '2001:db8::9' }), '2001:db8::9');
+  assert.equal(sandbox.nodeAddressLabel({ dns_publish: 'v4', address_v4: '', address_v6: '2001:db8::9' }), '等待地址上报');
+  assert.equal(sandbox.nodeAddressLabel({ dns_publish: 'v6', address_v4: '203.0.113.9', address_v6: '2001:db8::9' }), '2001:db8::9');
+
+  const disabledBadge = sandbox.siteScheduleBadgeState({ enabled: true, site_enabled: false, dns_status: 'disabled' }, false);
+  assert.equal(disabledBadge.compactStatus, '站点已停用');
+  assert.equal(disabledBadge.tone, 'muted');
+
+  const cleanupBadge = sandbox.siteScheduleBadgeState({ enabled: false, site_enabled: true, dns_status: 'waiting', applied_node_id: 2 }, false);
+  assert.equal(cleanupBadge.compactStatus, '撤销中');
+  assert.equal(cleanupBadge.tone, 'warning');
+});
+
+test('toggling global scheduler from manual to auto and back restores the saved manual node without staying dirty', () => {
+  const elements = {
+    'node-mode-auto': { checked: false },
+    'node-mode-manual': { checked: true },
+  };
+  const sandbox = {
+    document: {
+      getElementById(id) { return elements[id] || null; },
+      querySelector() { return null; },
+    },
+    esc: String,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(page, sandbox);
+  vm.runInContext(`nodesSnapshot = { nodes: [{ id: 2, name: 'Edge-2' }], scheduler: { mode: 'manual', manual_node_id: 2 } };`, sandbox);
+
+  // Switch manual -> auto
+  elements['node-mode-manual'].checked = false;
+  elements['node-mode-auto'].checked = true;
+  sandbox.captureNodeSchedulerDraft();
+  assert.deepEqual(JSON.parse(JSON.stringify(vm.runInContext('nodeSchedulerDraft', sandbox))), { mode: 'auto', manual_node_id: 0 });
+
+  // Switch back auto -> manual (before radio is re-checked)
+  elements['node-mode-manual'].checked = true;
+  elements['node-mode-auto'].checked = false;
+  sandbox.captureNodeSchedulerDraft();
+  assert.equal(vm.runInContext('nodeSchedulerDraft', sandbox), null);
 });

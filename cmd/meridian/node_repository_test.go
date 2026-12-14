@@ -1060,6 +1060,9 @@ func TestAgentConfigPollingDoesNotResetPendingSince(t *testing.T) {
 	if _, err := app.db.SaveSiteNodeSchedule(site.ID, true, "fixed", node.ID, now); err != nil {
 		t.Fatal(err)
 	}
+	if err := app.refreshSiteAssignments(now); err != nil {
+		t.Fatal(err)
+	}
 	// A config request with no enabled site routes still exercises the exact
 	// schedule hash update used by real Agents, without requiring a certificate.
 	if _, err := app.db.db.Exec("UPDATE sites SET enabled=0 WHERE id=?", site.ID); err != nil {

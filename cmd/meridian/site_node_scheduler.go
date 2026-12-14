@@ -282,9 +282,14 @@ type AgentSiteRoute struct {
 	// currently active billing cycle. It is intentionally excluded from the
 	// runtime config hash because it changes with telemetry, while the quota
 	// itself remains part of the route identity.
-	TrafficCycleUsage   int64  `json:"traffic_cycle_usage,omitempty"`
-	TrafficCycleStartMS int64  `json:"traffic_cycle_start_ms,omitempty"`
-	TrafficBillingMode  string `json:"traffic_billing_mode,omitempty"`
+	TrafficCycleUsage        int64  `json:"traffic_cycle_usage,omitempty"`
+	TrafficCycleStartMS      int64  `json:"traffic_cycle_start_ms,omitempty"`
+	TrafficBillingMode       string `json:"traffic_billing_mode,omitempty"`
+	TrafficAckedSessionID    string `json:"traffic_acked_session_id,omitempty"`
+	TrafficAckedCounterEpoch uint64 `json:"traffic_acked_counter_epoch,omitempty"`
+	TrafficAckedBytesIn      int64  `json:"traffic_acked_bytes_in,omitempty"`
+	TrafficAckedBytesOut     int64  `json:"traffic_acked_bytes_out,omitempty"`
+	TrafficAckedCacheOut     int64  `json:"traffic_acked_cache_out,omitempty"`
 }
 
 type AgentRuntimeConfig struct {
@@ -532,11 +537,38 @@ func (d *DB) SaveSiteNodeSchedule(siteID int64, enabled bool, mode string, fixed
 	return d.siteNodeSchedule(siteID)
 }
 
-const siteNodeProbeCooldown = 2 * time.Minute
+const (
+	siteNodeProbeCooldown           = 2 * time.Minute
+	siteNodeProbeCooldownResetAfter = time.Hour
+)
+
+var siteNodeProbeCooldownSteps = []time.Duration{
+	2 * time.Minute,
+	5 * time.Minute,
+	15 * time.Minute,
+	30 * time.Minute,
+}
+
+func nextSiteNodeProbeCooldown(previousFailedUntilMS, previousUpdatedAtMS int64, now time.Time) time.Duration {
+	if previousFailedUntilMS <= 0 || previousUpdatedAtMS <= 0 || previousFailedUntilMS <= previousUpdatedAtMS {
+		return siteNodeProbeCooldownSteps[0]
+	}
+	if now.Sub(time.UnixMilli(previousFailedUntilMS)) > siteNodeProbeCooldownResetAfter {
+		return siteNodeProbeCooldownSteps[0]
+	}
+	previousDuration := time.Duration(previousFailedUntilMS-previousUpdatedAtMS) * time.Millisecond
+	for _, step := range siteNodeProbeCooldownSteps {
+		if step > previousDuration {
+			return step
+		}
+	}
+	return siteNodeProbeCooldownSteps[len(siteNodeProbeCooldownSteps)-1]
+}
 
 const (
 	readinessCertificate = "certificate"
 	readinessConfig      = "config"
+	readinessApply       = "apply"
 	readinessListener    = "listener"
 	readinessProbe       = "probe"
 )
@@ -606,13 +638,31 @@ func (d *DB) siteNodeProbeCooldowns(siteID int64, now time.Time) (map[int64]bool
 	return values, rows.Err()
 }
 
+func recordSiteNodeProbeFailureTx(tx *sql.Tx, siteID, nodeID int64, probeErr error, now time.Time) error {
+	if tx == nil || siteID <= 0 || nodeID <= 0 || probeErr == nil {
+		return nil
+	}
+	var prevUntilMS, prevUpdatedMS int64
+	_ = tx.QueryRow(`SELECT failed_until_ms,updated_at_ms FROM site_node_probe_failures WHERE site_id=? AND node_id=?`, siteID, nodeID).
+		Scan(&prevUntilMS, &prevUpdatedMS)
+	cooldown := nextSiteNodeProbeCooldown(prevUntilMS, prevUpdatedMS, now)
+	_, err := tx.Exec(`INSERT INTO site_node_probe_failures(site_id,node_id,failed_until_ms,last_error,updated_at_ms)
+		VALUES(?,?,?,?,?) ON CONFLICT(site_id,node_id) DO UPDATE SET failed_until_ms=excluded.failed_until_ms,last_error=excluded.last_error,updated_at_ms=excluded.updated_at_ms`,
+		siteID, nodeID, now.Add(cooldown).UnixMilli(), probeErr.Error(), now.UnixMilli())
+	return err
+}
+
 func (d *DB) recordSiteNodeProbeFailure(siteID, nodeID int64, probeErr error, now time.Time) error {
 	if siteID <= 0 || nodeID <= 0 || probeErr == nil {
 		return nil
 	}
+	var prevUntilMS, prevUpdatedMS int64
+	_ = d.db.QueryRow(`SELECT failed_until_ms,updated_at_ms FROM site_node_probe_failures WHERE site_id=? AND node_id=?`, siteID, nodeID).
+		Scan(&prevUntilMS, &prevUpdatedMS)
+	cooldown := nextSiteNodeProbeCooldown(prevUntilMS, prevUpdatedMS, now)
 	_, err := d.db.Exec(`INSERT INTO site_node_probe_failures(site_id,node_id,failed_until_ms,last_error,updated_at_ms)
 		VALUES(?,?,?,?,?) ON CONFLICT(site_id,node_id) DO UPDATE SET failed_until_ms=excluded.failed_until_ms,last_error=excluded.last_error,updated_at_ms=excluded.updated_at_ms`,
-		siteID, nodeID, now.Add(siteNodeProbeCooldown).UnixMilli(), probeErr.Error(), now.UnixMilli())
+		siteID, nodeID, now.Add(cooldown).UnixMilli(), probeErr.Error(), now.UnixMilli())
 	return err
 }
 
@@ -645,9 +695,11 @@ func (a *App) refreshSiteAssignments(now time.Time) error {
 		return err
 	}
 	eligible := make(map[int64]bool, len(snapshot.Nodes))
+	nodesByID := make(map[int64]ControlNode, len(snapshot.Nodes))
 	clientAccessSettings := a.db.currentSystemSettings()
 	pathTargetEligible := make(map[int64]bool, len(snapshot.Nodes))
 	for _, node := range snapshot.Nodes {
+		nodesByID[node.ID] = node
 		eligible[node.ID] = nodeAssignmentEligible(node) && agentSupportsClientAccessSettings(node.AgentVersion, clientAccessSettings)
 		pathTargetEligible[node.ID] = eligible[node.ID] && agentSupportsPathTargetUpstream(node.AgentVersion)
 	}
@@ -656,23 +708,23 @@ func (a *App) refreshSiteAssignments(now time.Time) error {
 		return err
 	}
 	type assignmentUpdate struct {
-		siteID        int64
-		revision      int64
-		desired       int64
-		status        string
-		lastError     string
-		pendingSince  int64
-		desiredChange bool
+		siteID         int64
+		revision       int64
+		desired        int64
+		status         string
+		lastError      string
+		pendingSince   int64
+		desiredChange  bool
+		cooldownNodeID int64
+		cooldownErr    error
 	}
 	updates := make([]assignmentUpdate, 0)
 	changedNodeIDs := make([]int64, 0)
 	for _, value := range values {
-		// A schedule on a disabled site only participates until the worker
-		// has finalized its runtime assignment once (dns_status='disabled'):
-		// after that, re-writing desired_node_id every tick would only be
-		// counter-cleared by the next finalize, churning revisions and
-		// re-dirtying every agent config forever.
-		if !value.Enabled || !value.SiteEnabled && value.DNSStatus == "disabled" {
+		// Disabled sites are handled exclusively by the scheduler cleanup path;
+		// running assignment selection against them would bump schedule_revision
+		// and abort in-flight Cloudflare DNS deletion jobs.
+		if !value.Enabled || !value.SiteEnabled {
 			continue
 		}
 		desired := snapshot.Scheduler.ActiveNodeID
@@ -688,27 +740,15 @@ func (a *App) refreshSiteAssignments(now time.Time) error {
 			if cooldownErr != nil {
 				return cooldownErr
 			}
-			desired = 0
-			fallback := int64(0)
-			for _, candidate := range snapshot.Nodes {
-				if !eligible[candidate.ID] || requiresPathTarget && !pathTargetEligible[candidate.ID] {
-					continue
-				}
-				// A probe cooldown means "retry this node later"; it must not
-				// make an otherwise online node disappear from the assignment.
-				// Keep a fallback so a single-node deployment continues probing
-				// and can recover as soon as the Agent comes back.
-				if fallback == 0 {
-					fallback = candidate.ID
-				}
-				if !cooldowns[candidate.ID] {
-					desired = candidate.ID
-					break
-				}
+			currentID := value.DesiredNodeID
+			if currentID <= 0 {
+				currentID = value.AppliedNodeID
 			}
-			if desired == 0 {
-				desired = fallback
-			}
+			desired = selectAutoNode(snapshot.Nodes, currentID, func(candidate ControlNode) bool {
+				return eligible[candidate.ID] && (!requiresPathTarget || pathTargetEligible[candidate.ID])
+			}, func(candidate ControlNode) bool {
+				return cooldowns[candidate.ID]
+			})
 		}
 		if desired <= 0 || !eligible[desired] {
 			desired = 0
@@ -743,14 +783,29 @@ func (a *App) refreshSiteAssignments(now time.Time) error {
 			if desiredChanged {
 				pendingSince = now.UnixMilli()
 			}
+			var cooldownNodeID int64
+			var cooldownErr error
+			if desiredChanged && snapshot.Scheduler.Mode == "auto" && value.Mode == "global" && value.DesiredNodeID > 0 && desired > 0 {
+				if oldNode, ok := nodesByID[value.DesiredNodeID]; ok {
+					if applyErr := strings.TrimSpace(oldNode.AgentApplyError); applyErr != "" {
+						cooldownNodeID = oldNode.ID
+						cooldownErr = fmt.Errorf("Agent configuration apply failed: %s", applyErr)
+					} else if listenerErr := strings.TrimSpace(oldNode.AgentListenerError); listenerErr != "" {
+						cooldownNodeID = oldNode.ID
+						cooldownErr = errors.New(listenerErr)
+					}
+				}
+			}
 			updates = append(updates, assignmentUpdate{
-				siteID:        value.SiteID,
-				revision:      value.ScheduleRevision,
-				desired:       desired,
-				status:        status,
-				lastError:     lastError,
-				pendingSince:  pendingSince,
-				desiredChange: desiredChanged,
+				siteID:         value.SiteID,
+				revision:       value.ScheduleRevision,
+				desired:        desired,
+				status:         status,
+				lastError:      lastError,
+				pendingSince:   pendingSince,
+				desiredChange:  desiredChanged,
+				cooldownNodeID: cooldownNodeID,
+				cooldownErr:    cooldownErr,
 			})
 			if desiredChanged {
 				changedNodeIDs = append(changedNodeIDs, value.DesiredNodeID, desired)
@@ -793,6 +848,11 @@ func (a *App) refreshSiteAssignments(now time.Time) error {
 			}
 			if changed > 0 {
 				assignmentsChanged = true
+				if update.cooldownNodeID > 0 && update.cooldownErr != nil {
+					if err := recordSiteNodeProbeFailureTx(tx, update.siteID, update.cooldownNodeID, update.cooldownErr, now); err != nil {
+						return err
+					}
+				}
 			}
 		} else {
 			result, err := tx.Exec(`UPDATE site_node_schedules SET dns_status=?,last_error=?,updated_at_ms=? WHERE site_id=? AND enabled=1 AND schedule_revision=?`,
@@ -1531,6 +1591,10 @@ func (a *App) buildAgentConfigForRequest(ctx context.Context, token string, now 
 	if _, probeErr := decodeNodeProbeSecret(probeSecretText); probeErr != nil {
 		return AgentRuntimeConfig{}, probeErr
 	}
+	// Capture the watch-ban policy snapshot before opening the SQLite
+	// transaction so buildAgentRuntimeConfig never touches DB state while
+	// holding the sole pooled connection.
+	watchBanPolicy := a.db.currentAgentWatchBanPolicyForVersion(clientVersion)
 	// Keep lock ordering consistent with certificate renewal/cleanup: acquire
 	// the TLS mutation lock before opening the SQLite snapshot transaction. This
 	// prevents a renewal from holding the lock while waiting for the sole DB
@@ -1645,6 +1709,17 @@ func (a *App) buildAgentConfigForRequest(ctx context.Context, token string, now 
 		if err != nil {
 			return AgentRuntimeConfig{}, fmt.Errorf("site %d traffic usage: %w", route.SiteID, err)
 		}
+		if watermark, wmErr := loadNodeTrafficWatermarkTx(tx, node.ID, route.SiteID); wmErr == nil && watermark.exists {
+			route.TrafficAckedSessionID = watermark.sessionID
+			if sep := strings.LastIndexByte(watermark.epoch, ':'); sep >= 0 {
+				if parsedEpoch, parseErr := strconv.ParseUint(watermark.epoch[sep+1:], 10, 64); parseErr == nil {
+					route.TrafficAckedCounterEpoch = parsedEpoch
+				}
+			}
+			route.TrafficAckedBytesIn = watermark.bytesIn
+			route.TrafficAckedBytesOut = watermark.bytesOut
+			route.TrafficAckedCacheOut = watermark.cacheBytesOut
+		}
 		if !cycleStart.IsZero() {
 			route.TrafficCycleStartMS = cycleStart.UnixMilli()
 		}
@@ -1665,7 +1740,7 @@ func (a *App) buildAgentConfigForRequest(ctx context.Context, token string, now 
 		HTTPPort: 0, HTTPSPort: node.Port, ListenFamily: listenFamily,
 		DynamicKey: encodeRuntimeKey(dynamicKey), ProbeSecret: probeSecretText, AgentLeaseID: leaseID,
 		RequestProtocolVersion: agentRequestProtocolVersion,
-		CacheClearGeneration:   node.CacheClearGeneration, RequestLogPolicy: newAgentRequestLogPolicy(settings), ClientAccessPolicy: newAgentClientAccessPolicy(settings), WatchBanPolicy: a.db.currentAgentWatchBanPolicy(), Routes: routes}
+		CacheClearGeneration:   node.CacheClearGeneration, RequestLogPolicy: newAgentRequestLogPolicy(settings), ClientAccessPolicy: newAgentClientAccessPolicy(settings), WatchBanPolicy: watchBanPolicy, Routes: routes}
 	if agentSupportsDNSGrace(clientVersion) {
 		config.DNSGraceDeadlines, err = siteNodeDNSGraceDeadlinesTx(tx, node.ID, now)
 		if err != nil {
@@ -2400,7 +2475,11 @@ func restoreDNSRecordBestEffort(ctx context.Context, cf *cloudflareClient, zoneI
 			// newer value instead of blindly rolling it back.
 			return nil
 		}
-		_, err = cf.writeAddressRecord(ctx, zoneID, previous.ID, previous.Type, name, previous.Content, previous.Comment)
+		restoreName := strings.TrimSpace(previous.Name)
+		if restoreName == "" {
+			restoreName = name
+		}
+		_, err = cf.writeAddressRecord(ctx, zoneID, previous.ID, previous.Type, restoreName, previous.Content, previous.Comment)
 		return err
 	}
 	return nil
@@ -2426,7 +2505,11 @@ func compensateDNSRecordBestEffort(ctx context.Context, cf *cloudflareClient, zo
 		// A wrong-family Meridian record may have been replaced by a newly
 		// created record. Recreate the original record after removing the
 		// candidate so a failed generation does not erase operator-visible DNS.
-		if _, createErr := cf.writeAddressRecord(ctx, zoneID, "", previous.Type, name, previous.Content, previous.Comment); createErr != nil {
+		restoreName := strings.TrimSpace(previous.Name)
+		if restoreName == "" {
+			restoreName = name
+		}
+		if _, createErr := cf.writeAddressRecord(ctx, zoneID, "", previous.Type, restoreName, previous.Content, previous.Comment); createErr != nil {
 			if deleteErr != nil {
 				return errors.Join(deleteErr, createErr)
 			}
@@ -2801,24 +2884,47 @@ func stageSiteDNSFamilySwitchCleanupTx(tx *sql.Tx, schedule SiteNodeSchedule, zo
 func (a *App) deleteAdditionalSiteDNSExcept(ctx context.Context, siteID int64, keepFamily string) error {
 	var zoneID, recordID, recordType string
 	err := a.db.db.QueryRow(`SELECT zone_id,record_id,record_type FROM site_node_dns_records WHERE site_id=? AND family<>? LIMIT 1`, siteID, keepFamily).Scan(&zoneID, &recordID, &recordType)
-	if errors.Is(err, sql.ErrNoRows) {
-		// A record promoted from the per-family ledger to the compatibility
-		// columns must no longer be tracked twice, but stays live remotely.
-		_, err = a.db.db.Exec(`DELETE FROM site_node_dns_records WHERE site_id=? AND family=?`, siteID, keepFamily)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	if err != nil {
-		return err
+	if err == nil {
+		cf, cfErr := a.cloudflareForScheduling()
+		if cfErr != nil {
+			return cfErr
+		}
+		tracked := SiteNodeSchedule{SiteID: siteID, cfZoneID: zoneID, cfRecordID: recordID, cfRecordType: recordType}
+		if delErr := deleteTrackedSiteDNSRemote(ctx, cf, tracked); delErr != nil {
+			return delErr
+		}
+		if _, delErr := a.db.db.Exec(`DELETE FROM site_node_dns_records WHERE site_id=? AND family<>?`, siteID, keepFamily); delErr != nil {
+			return delErr
+		}
 	}
-	cf, err := a.cloudflareForScheduling()
-	if err != nil {
-		return err
+	// Always clear any keepFamily row in site_node_dns_records after switching
+	// to single-family: if it matches the promoted primary cf_record_id it stays
+	// live remotely; if it points to a different (stale/renamed) record ID,
+	// remove the stale remote record too so future switches never wedge.
+	var keepZoneID, keepRecordID, keepRecordType string
+	keepErr := a.db.db.QueryRow(`SELECT zone_id,record_id,record_type FROM site_node_dns_records WHERE site_id=? AND family=? LIMIT 1`, siteID, keepFamily).Scan(&keepZoneID, &keepRecordID, &keepRecordType)
+	if errors.Is(keepErr, sql.ErrNoRows) {
+		return nil
 	}
-	tracked := SiteNodeSchedule{SiteID: siteID, cfZoneID: zoneID, cfRecordID: recordID, cfRecordType: recordType}
-	if err := deleteTrackedSiteDNSRemote(ctx, cf, tracked); err != nil {
-		return err
+	if keepErr != nil {
+		return keepErr
 	}
-	_, err = a.db.db.Exec(`DELETE FROM site_node_dns_records WHERE site_id=? AND family<>?`, siteID, keepFamily)
+	var primaryRecordID string
+	_ = a.db.db.QueryRow(`SELECT COALESCE(cf_record_id,'') FROM site_node_schedules WHERE site_id=?`, siteID).Scan(&primaryRecordID)
+	if strings.TrimSpace(keepRecordID) != "" && strings.TrimSpace(keepRecordID) != strings.TrimSpace(primaryRecordID) {
+		cf, cfErr := a.cloudflareForScheduling()
+		if cfErr != nil {
+			return cfErr
+		}
+		tracked := SiteNodeSchedule{SiteID: siteID, cfZoneID: keepZoneID, cfRecordID: keepRecordID, cfRecordType: keepRecordType}
+		if delErr := deleteTrackedSiteDNSRemote(ctx, cf, tracked); delErr != nil {
+			return delErr
+		}
+	}
+	_, err = a.db.db.Exec(`DELETE FROM site_node_dns_records WHERE site_id=? AND family=?`, siteID, keepFamily)
 	return err
 }
 
@@ -2963,10 +3069,19 @@ func (a *App) reconcileOneSiteScheduleWithProbeLocked(ctx context.Context, sched
 		return readinessError(readinessConfig, errors.New(pathTargetAgentUpgradeMessage()))
 	}
 	if applyErr := strings.TrimSpace(node.AgentApplyError); applyErr != "" {
-		return readinessError(readinessConfig, fmt.Errorf("Agent configuration apply failed: %s", applyErr))
+		return readinessError(readinessApply, fmt.Errorf("Agent configuration apply failed: %s", applyErr))
 	}
 	if listenerErr := strings.TrimSpace(node.AgentListenerError); listenerErr != "" {
 		return readinessError(readinessListener, errors.New(listenerErr))
+	}
+	if a.panelCertificates != nil {
+		edgeCertFile, _, pathErr := a.panelCertificates.nodeEdgeTLSPaths(node.GUID)
+		if pathErr != nil {
+			return readinessError(readinessCertificate, pathErr)
+		}
+		if err := certificateCoversHost(edgeCertFile, schedule.PublicHost); err != nil {
+			return readinessError(readinessCertificate, err)
+		}
 	}
 	if !siteScheduleConfigReady(schedule, node) {
 		return readinessError(readinessConfig, errors.New("Agent has not applied the site configuration"))
@@ -2977,13 +3092,6 @@ func (a *App) reconcileOneSiteScheduleWithProbeLocked(ctx context.Context, sched
 	}
 	if a.panelCertificates == nil {
 		return readinessError(readinessCertificate, errors.New("edge TLS certificate is unavailable"))
-	}
-	edgeCertFile, _, pathErr := a.panelCertificates.nodeEdgeTLSPaths(node.GUID)
-	if pathErr != nil {
-		return readinessError(readinessCertificate, pathErr)
-	}
-	if err := certificateCoversHost(edgeCertFile, schedule.PublicHost); err != nil {
-		return readinessError(readinessCertificate, err)
 	}
 	probeSecretText, err := dNodeProbeSecret(a.db, node)
 	if err != nil {
@@ -3122,6 +3230,23 @@ func (a *App) reconcileOneSiteScheduleWithProbeLocked(ctx context.Context, sched
 			return err
 		}
 		if len(records) > 0 {
+			if len(desiredAddresses) == 1 {
+				oppositeType := "AAAA"
+				if recordType == "AAAA" {
+					oppositeType = "A"
+				}
+				oppOwned, oppFound, oppUnowned, oppAmbiguous := classifyOwnedAddressRecords(addressRecordsOfType(records, oppositeType), schedule.PublicHost, isOwnedComment)
+				if oppAmbiguous {
+					return fmt.Errorf("multiple Meridian %s DNS records match this site; manual cleanup required", oppositeType)
+				}
+				if oppUnowned > 0 {
+					return fmt.Errorf("an untracked exact %s record already exists; Meridian will not overwrite it", oppositeType)
+				}
+				if oppFound && familySwitchRecord == nil {
+					oppCopy := oppOwned
+					familySwitchRecord = &oppCopy
+				}
+			}
 			owned, ok, unowned, ambiguous := classifyOwnedAddressRecords(addressRecordsOfType(records, recordType), schedule.PublicHost, isOwnedComment)
 			if ambiguous {
 				return errors.New("multiple Meridian DNS records match this site; manual cleanup required")
@@ -3207,8 +3332,9 @@ func (a *App) reconcileOneSiteScheduleWithProbeLocked(ctx context.Context, sched
 		if err == nil {
 			var records []cloudflareAddressRecord
 			records, err = cf.exactAddressRecords(ctx, zoneID, schedule.PublicHost)
-			if err == nil && len(records) > 0 {
-				owned, ok, unowned, ambiguous := classifyOwnedAddressRecords(addressRecordsOfType(records, recordType), schedule.PublicHost, isOwnedComment)
+			sameFamilyRecords := addressRecordsOfType(records, recordType)
+			if err == nil && len(sameFamilyRecords) > 0 {
+				owned, ok, unowned, ambiguous := classifyOwnedAddressRecords(sameFamilyRecords, schedule.PublicHost, isOwnedComment)
 				switch {
 				case ambiguous:
 					err = errors.New("multiple Meridian DNS records match this site; manual cleanup required")
@@ -3388,13 +3514,20 @@ func (a *App) processNodeSchedulerOutcome(job nodeSchedulerJob, err error) {
 		return
 	}
 	log.Printf("[node-scheduler] site %d waiting: %v", value.SiteID, err)
+	stampPending := false
 	var readiness *nodeReadinessError
 	if value.Mode == "global" && value.DesiredNodeID > 0 && errors.As(err, &readiness) {
 		var schedulerMode string
 		if modeErr := a.db.db.QueryRow("SELECT mode FROM node_scheduler_settings WHERE id=1").Scan(&schedulerMode); modeErr == nil && schedulerMode == "auto" {
-			shouldCooldown := readiness.Kind == readinessCertificate || readiness.Kind == readinessListener || readiness.Kind == readinessProbe
-			if readiness.Kind == readinessConfig && value.ConfigPendingSinceMS > 0 {
-				shouldCooldown = now.Sub(time.UnixMilli(value.ConfigPendingSinceMS)) >= 90*time.Second
+			shouldCooldown := readiness.Kind == readinessCertificate || readiness.Kind == readinessListener || readiness.Kind == readinessProbe || readiness.Kind == readinessApply
+			if readiness.Kind == readinessConfig {
+				if value.ConfigPendingSinceMS > 0 {
+					shouldCooldown = now.Sub(time.UnixMilli(value.ConfigPendingSinceMS)) >= 90*time.Second
+				} else {
+					// Start the 90s failover timer when config is dirty/unbuilt
+					// and config_pending_since_ms has not yet been stamped.
+					stampPending = true
+				}
 			}
 			if shouldCooldown {
 				if cooldownErr := a.recordSiteNodeProbeFailureForJob(value, err, now); cooldownErr != nil {
@@ -3403,8 +3536,10 @@ func (a *App) processNodeSchedulerOutcome(job nodeSchedulerJob, err error) {
 			}
 		}
 	}
-	if value.DNSStatus != "waiting" || value.LastError != err.Error() {
-		_, _ = a.db.db.Exec("UPDATE site_node_schedules SET dns_status='waiting',last_error=?,updated_at_ms=? WHERE site_id=? AND enabled=1 AND desired_node_id=? AND schedule_revision=?", err.Error(), now.UnixMilli(), value.SiteID, value.DesiredNodeID, value.ScheduleRevision)
+	if stampPending {
+		_, _ = a.db.db.Exec("UPDATE site_node_schedules SET dns_status='waiting',last_error=?,config_pending_since_ms=CASE WHEN config_pending_since_ms=0 THEN ? ELSE config_pending_since_ms END,updated_at_ms=? WHERE site_id=? AND enabled=1 AND COALESCE(desired_node_id,0)=? AND schedule_revision=?", err.Error(), now.UnixMilli(), now.UnixMilli(), value.SiteID, value.DesiredNodeID, value.ScheduleRevision)
+	} else {
+		_, _ = a.db.db.Exec("UPDATE site_node_schedules SET dns_status='waiting',last_error=?,updated_at_ms=? WHERE site_id=? AND enabled=1 AND COALESCE(desired_node_id,0)=? AND schedule_revision=?", err.Error(), now.UnixMilli(), value.SiteID, value.DesiredNodeID, value.ScheduleRevision)
 	}
 }
 
@@ -3714,7 +3849,8 @@ func (a *App) prepareNodeDeletion(ctx context.Context, nodeID int64) error {
 	// The first list is only a lock-acquisition hint. A site may have completed
 	// a move while deletion waited for its lock; re-read every candidate under
 	// that lock so its new node and DNS record remain untouched.
-	affected := make([]SiteNodeSchedule, 0, len(candidates))
+	appliedAffected := make([]SiteNodeSchedule, 0, len(candidates))
+	referenceOnly := make([]SiteNodeSchedule, 0, len(candidates))
 	for _, candidate := range candidates {
 		current, currentErr := a.db.siteNodeSchedule(candidate.SiteID)
 		if errors.Is(currentErr, errNodeNotFound) {
@@ -3723,15 +3859,72 @@ func (a *App) prepareNodeDeletion(ctx context.Context, nodeID int64) error {
 		if currentErr != nil {
 			return currentErr
 		}
-		if current.FixedNodeID == nodeID || current.DesiredNodeID == nodeID || current.AppliedNodeID == nodeID {
-			affected = append(affected, current)
+		if current.AppliedNodeID == nodeID {
+			appliedAffected = append(appliedAffected, current)
+		} else if current.FixedNodeID == nodeID || current.DesiredNodeID == nodeID {
+			referenceOnly = append(referenceOnly, current)
 		}
 	}
-	if len(affected) == 0 {
+	if len(appliedAffected) == 0 && len(referenceOnly) == 0 {
+		return nil
+	}
+	// Sites that are currently served by a different healthy AppliedNodeID (or
+	// have no live DNS on nodeID) must never have their live DNS deleted or
+	// their serving node force-stopped when a non-applied candidate node is
+	// removed. Clear only the stale reference to nodeID locally.
+	if len(referenceOnly) > 0 {
+		tx, err := a.db.db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		nowMS := time.Now().UnixMilli()
+		dirtyIDs := make([]int64, 0, len(referenceOnly)+1)
+		dirtyIDs = append(dirtyIDs, nodeID)
+		for _, value := range referenceOnly {
+			if _, err := tx.Exec("INSERT OR IGNORE INTO agent_route_revocations(node_id,site_id,public_host,created_at_ms) VALUES(?,?,?,?)",
+				nodeID, value.SiteID, strings.ToLower(strings.TrimSpace(value.PublicHost)), nowMS); err != nil {
+				return err
+			}
+			if _, err := tx.Exec("DELETE FROM site_node_dns_graces WHERE site_id=? AND node_id=?", value.SiteID, nodeID); err != nil {
+				return err
+			}
+			if value.AppliedNodeID > 0 {
+				if _, err := tx.Exec(`UPDATE site_node_schedules SET
+					mode=CASE WHEN fixed_node_id=? THEN 'global' ELSE mode END,
+					fixed_node_id=CASE WHEN fixed_node_id=? THEN NULL ELSE fixed_node_id END,
+					desired_node_id=CASE WHEN desired_node_id=? THEN applied_node_id ELSE desired_node_id END,
+					config_hash=CASE WHEN desired_node_id=? THEN '' ELSE config_hash END,
+					config_pending_since_ms=CASE WHEN desired_node_id=? THEN 0 ELSE config_pending_since_ms END,
+					last_error='',schedule_revision=schedule_revision+1,updated_at_ms=?
+					WHERE site_id=?`, nodeID, nodeID, nodeID, nodeID, nodeID, nowMS, value.SiteID); err != nil {
+					return err
+				}
+				dirtyIDs = append(dirtyIDs, value.AppliedNodeID)
+			} else if value.FixedNodeID == nodeID {
+				if _, err := tx.Exec(`UPDATE site_node_schedules SET enabled=0,fixed_node_id=NULL,desired_node_id=NULL,
+					dns_status='disabled',config_hash='',config_pending_since_ms=0,last_error='',schedule_revision=schedule_revision+1,updated_at_ms=? WHERE site_id=?`, nowMS, value.SiteID); err != nil {
+					return err
+				}
+			} else {
+				if _, err := tx.Exec(`UPDATE site_node_schedules SET desired_node_id=NULL,
+					dns_status='pending',config_hash='',config_pending_since_ms=0,last_error='',schedule_revision=schedule_revision+1,updated_at_ms=? WHERE site_id=?`, nowMS, value.SiteID); err != nil {
+					return err
+				}
+			}
+		}
+		if err := markAgentConfigsDirtyForNodeIDsTx(tx, dirtyIDs...); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	if len(appliedAffected) == 0 {
 		return nil
 	}
 	needsCloudflare := false
-	for _, value := range affected {
+	for _, value := range appliedAffected {
 		if strings.TrimSpace(value.cfRecordID) != "" {
 			needsCloudflare = true
 			break
@@ -3744,33 +3937,15 @@ func (a *App) prepareNodeDeletion(ctx context.Context, nodeID int64) error {
 			return err
 		}
 	}
-	// Freeze every affected row in one local transaction before the remote phase.
-	// This makes a partial Cloudflare failure safe: all rows are disabled and
-	// retain their record IDs for retry, so the scheduler cannot recreate a
-	// record that was already deleted earlier in the batch.
+	// Freeze schedules locally (enabled=0, waiting) before the remote Cloudflare
+	// deletion phase, without force-stopping the serving Agent until DNS is
+	// removed so a transient Cloudflare error does not blackhole live traffic.
 	tx, err := a.db.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	for _, value := range affected {
-		revocationIDs, revocationErr := siteNodeRevocationIDsTx(tx, value.SiteID, value.FixedNodeID, value.DesiredNodeID, value.AppliedNodeID)
-		if revocationErr != nil {
-			return revocationErr
-		}
-		for _, nodeID := range revocationIDs {
-			if nodeID > 0 {
-				if _, err := tx.Exec("INSERT OR IGNORE INTO agent_route_revocations(node_id,site_id,public_host,created_at_ms) VALUES(?,?,?,?)", nodeID, value.SiteID, strings.ToLower(strings.TrimSpace(value.PublicHost)), time.Now().UnixMilli()); err != nil {
-					return err
-				}
-			}
-		}
-		if err := markAgentConfigsDirtyForNodeIDsTx(tx, revocationIDs...); err != nil {
-			return err
-		}
-		if _, err := tx.Exec("DELETE FROM site_node_dns_graces WHERE site_id=?", value.SiteID); err != nil {
-			return err
-		}
+	for _, value := range appliedAffected {
 		if _, err := tx.Exec(`UPDATE site_node_schedules SET enabled=0,dns_status='waiting',last_error='',schedule_revision=schedule_revision+1,updated_at_ms=? WHERE site_id=?`, time.Now().UnixMilli(), value.SiteID); err != nil {
 			return err
 		}
@@ -3778,7 +3953,7 @@ func (a *App) prepareNodeDeletion(ctx context.Context, nodeID int64) error {
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	for _, value := range affected {
+	for _, value := range appliedAffected {
 		if strings.TrimSpace(value.cfRecordID) == "" {
 			continue
 		}
@@ -3789,7 +3964,7 @@ func (a *App) prepareNodeDeletion(ctx context.Context, nodeID int64) error {
 			return err
 		}
 	}
-	for _, value := range affected {
+	for _, value := range appliedAffected {
 		if err := a.deleteAdditionalSiteDNS(ctx, value.SiteID); err != nil {
 			_, _ = a.db.db.Exec(`UPDATE site_node_schedules SET enabled=0,dns_status='waiting',last_error=?,updated_at_ms=? WHERE site_id=?`, err.Error(), time.Now().UnixMilli(), value.SiteID)
 			return err
@@ -3800,9 +3975,27 @@ func (a *App) prepareNodeDeletion(ctx context.Context, nodeID int64) error {
 		return err
 	}
 	defer tx.Rollback()
-	for _, value := range affected {
+	nowMS := time.Now().UnixMilli()
+	for _, value := range appliedAffected {
+		revocationIDs, revocationErr := siteNodeRevocationIDsTx(tx, value.SiteID, value.FixedNodeID, value.DesiredNodeID, value.AppliedNodeID)
+		if revocationErr != nil {
+			return revocationErr
+		}
+		for _, revokeNodeID := range revocationIDs {
+			if revokeNodeID > 0 {
+				if _, err := tx.Exec("INSERT OR IGNORE INTO agent_route_revocations(node_id,site_id,public_host,created_at_ms) VALUES(?,?,?,?)", revokeNodeID, value.SiteID, strings.ToLower(strings.TrimSpace(value.PublicHost)), nowMS); err != nil {
+					return err
+				}
+			}
+		}
+		if err := markAgentConfigsDirtyForNodeIDsTx(tx, revocationIDs...); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("DELETE FROM site_node_dns_graces WHERE site_id=?", value.SiteID); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(`UPDATE site_node_schedules SET enabled=0,fixed_node_id=NULL,desired_node_id=NULL,
-			applied_node_id=NULL,applied_node_port=0,cf_zone_id='',cf_record_id='',cf_record_type='',applied_address='',dns_status='disabled',last_error='',schedule_revision=schedule_revision+1,updated_at_ms=? WHERE site_id=?`, time.Now().UnixMilli(), value.SiteID); err != nil {
+			applied_node_id=NULL,applied_node_port=0,cf_zone_id='',cf_record_id='',cf_record_type='',applied_address='',dns_status='disabled',last_error='',schedule_revision=schedule_revision+1,updated_at_ms=? WHERE site_id=?`, nowMS, value.SiteID); err != nil {
 			return err
 		}
 	}

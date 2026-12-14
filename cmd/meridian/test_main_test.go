@@ -16,5 +16,6 @@ func TestMain(m *testing.M) {
 	// requests; tests that exercise them re-enable the gates explicitly.
 	embyUserIdentityLookupEnabled.Store(false)
 	pathTargetSourceNameLookupEnabled.Store(false)
+	watchHistoryMetadataLookupEnabled.Store(false)
 	os.Exit(m.Run())
 }

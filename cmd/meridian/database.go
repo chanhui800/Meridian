@@ -57,8 +57,9 @@ type DB struct {
 	controllerNodeAdmission     atomic.Pointer[controllerNodeAdmissionSnapshot]
 	controllerNodeAdmissionMu   sync.Mutex
 	nodeTLSMutationMu           sync.Mutex
-	watchHistoryMetadataMu      sync.Mutex
-	watchHistoryMetadata        map[watchHistoryMetadataKey]watchHistoryMetadataEntry
+	watchHistoryMetadataMu       sync.Mutex
+	watchHistoryMetadata         map[watchHistoryMetadataKey]watchHistoryMetadataEntry
+	watchHistoryMetadataCooldown map[watchHistoryMetadataKey]time.Time
 	userIdentities              *userIdentityCache
 	sourceNames                 *pathTargetSourceNameCache
 	watchBans                   atomic.Pointer[watchBanSnapshot]
@@ -66,11 +67,41 @@ type DB struct {
 	watchBanMu                  sync.Mutex
 	watchHistoryStops           *watchHistoryStopState
 	watchHistoryWriteMu         sync.RWMutex
-	onWatchHistoryWritten       func()
+	onWatchHistoryWritten       atomic.Pointer[func()]
+	onRequestLogClientIP        func(string)
 	lastRequestLogPruneMS       atomic.Int64
 	requestLogRowsSincePrune    atomic.Int64
 	agentLiveMu                 sync.RWMutex
 	agentLive                   map[nodeLiveTrafficKey]nodeLiveTrafficState
+	nodeTrafficCommitGen        atomic.Uint64
+	edgeCentralSiteIDs          map[int64]int64
+}
+
+func (d *DB) nodeTrafficCommitGeneration() uint64 {
+	if d == nil {
+		return 0
+	}
+	return d.nodeTrafficCommitGen.Load()
+}
+
+func (d *DB) setOnWatchHistoryWritten(fn func()) {
+	if d == nil {
+		return
+	}
+	if fn == nil {
+		d.onWatchHistoryWritten.Store(nil)
+		return
+	}
+	d.onWatchHistoryWritten.Store(&fn)
+}
+
+func (d *DB) notifyWatchHistoryWritten() {
+	if d == nil {
+		return
+	}
+	if ptr := d.onWatchHistoryWritten.Load(); ptr != nil && *ptr != nil {
+		(*ptr)()
+	}
 }
 
 func openDB(path string) (*DB, error) {
@@ -87,7 +118,10 @@ func openDB(path string) (*DB, error) {
 	}
 	d.loadUserIdentityCache()
 	d.loadPathTargetSourceNameCache()
-	d.loadWatchBanCache()
+	if err := d.loadWatchBanCache(); err != nil {
+		sqlDB.Close()
+		return nil, fmt.Errorf("load watch bans: %w", err)
+	}
 	admission, err := readControllerNodeAdmission(sqlDB)
 	if err != nil {
 		sqlDB.Close()

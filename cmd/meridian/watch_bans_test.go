@@ -532,3 +532,175 @@ func TestWatchHistoryIncrementalWatchedDurationIgnoresSeekResumeAndPause(t *test
 		t.Fatalf("expected coalesced bob watched_seconds=45 (3x15s), got %+v", stats2.Users)
 	}
 }
+
+func TestWatchBanPolicyVersionCompatibilityAndAckDecoupling(t *testing.T) {
+	for _, tc := range []struct {
+		version string
+		wantKey bool
+		wantAck bool
+	}{
+		{"v1.11.22", false, false},
+		{"v1.11.23-pre1", false, false},
+		{"v1.11.23-pre4", false, false},
+		{"v1.11.23", false, false},
+		{"v1.11.24", true, false},
+		{"v1.11.25-pre1", true, true},
+		{"v1.11.25", true, true},
+		{"v1.12.0", true, true},
+		{"dev", true, true},
+		{"", true, false},
+	} {
+		if got := agentSupportsWatchBanTokenKey(tc.version); got != tc.wantKey {
+			t.Fatalf("agentSupportsWatchBanTokenKey(%q) = %v, want %v", tc.version, got, tc.wantKey)
+		}
+		if got := agentSupportsPolicyChangedAck(tc.version); got != tc.wantAck {
+			t.Fatalf("agentSupportsPolicyChangedAck(%q) = %v, want %v", tc.version, got, tc.wantAck)
+		}
+	}
+
+	app := newTestApp(t)
+
+	// 1. Empty policy: v1.11.23-pre4 computes hash without TokenKey.
+	legacyEmpty := app.db.currentAgentWatchBanPolicyForVersion("v1.11.23-pre4")
+	modernEmpty := app.db.currentAgentWatchBanPolicyForVersion("v1.11.25-pre1")
+	if legacyEmpty.TokenKey != "" {
+		t.Fatalf("expected legacy empty policy to omit TokenKey, got %q", legacyEmpty.TokenKey)
+	}
+	if modernEmpty.TokenKey == "" {
+		t.Fatalf("expected modern empty policy to include TokenKey")
+	}
+	if legacyEmpty.Hash == modernEmpty.Hash {
+		t.Fatalf("expected legacy and modern policy hashes to differ when TokenKey is present")
+	}
+	if app.db.watchBanPolicyNeedsRefresh(NodeReport{
+		AgentVersion:     "v1.11.23-pre4",
+		WatchBanRevision: legacyEmpty.Revision,
+		WatchBanHash:     legacyEmpty.Hash,
+	}) {
+		t.Fatalf("expected v1.11.23-pre4 Agent with matching legacy empty hash not to trigger refresh loop")
+	}
+
+	// 2. Populated policy with token hash: legacy receives compatible rules without TokenKey/TokenHashes.
+	site, err := app.db.CreateSite("Compat Ban Site", 19209, "https://compat-emby.example.com:8920", "passthrough", "", "", "", 0, 0)
+	if err != nil {
+		t.Fatalf("CreateSite: %v", err)
+	}
+	encToken, err := encryptWatchHistoryToken("secret-emby-token-01")
+	if err != nil {
+		t.Fatalf("encryptWatchHistoryToken: %v", err)
+	}
+	nowMS := time.Now().UnixMilli()
+	if _, err := app.db.db.Exec(`INSERT INTO media_items(id,site_id,upstream_item_id,media_type,title,created_at_ms,updated_at_ms) VALUES(601,?,'item-c1','Movie','Compat Movie',?,?)`,
+		site.ID, nowMS, nowMS); err != nil {
+		t.Fatalf("insert media_items: %v", err)
+	}
+	if _, err := app.db.db.Exec(`INSERT INTO watch_sessions(id,site_id,media_item_id,session_hash,started_at_ms,last_seen_at_ms,stopped_at_ms,position_ticks,runtime_ticks,play_method,completed,user_name,user_id,device_id,device_name,client_name,play_session_id,token_ciphertext) VALUES(701,?,601,?,?,?,0,600000000,3600000000,'DirectPlay',0,'eve','uid-eve','dev-eve-compat','TV','Client','ps-701',?)`,
+		site.ID, strings.Repeat("c", 64), nowMS, nowMS, encToken); err != nil {
+		t.Fatalf("insert watch_sessions: %v", err)
+	}
+	if _, err := app.db.CreateWatchBan(WatchBanCreateRequest{
+		UserName:    "eve",
+		BackendHost: "compat-emby.example.com",
+	}); err != nil {
+		t.Fatalf("CreateWatchBan: %v", err)
+	}
+
+	legacyPopulated := app.db.currentAgentWatchBanPolicyForVersion("v1.11.23-pre4")
+	modernPopulated := app.db.currentAgentWatchBanPolicyForVersion("v1.11.25-pre1")
+	if legacyPopulated.TokenKey != "" {
+		t.Fatalf("expected legacy populated policy to omit TokenKey")
+	}
+	if len(legacyPopulated.Rules) != 1 || len(legacyPopulated.Rules[0].TokenHashes) != 0 {
+		t.Fatalf("expected legacy populated rule to strip TokenHashes, got %+v", legacyPopulated.Rules)
+	}
+	if len(legacyPopulated.Rules[0].DeviceIDs) != 1 || legacyPopulated.Rules[0].DeviceIDs[0] != "dev-eve-compat" {
+		t.Fatalf("expected legacy populated rule to retain DeviceIDs, got %+v", legacyPopulated.Rules[0].DeviceIDs)
+	}
+	if len(modernPopulated.Rules) != 1 || len(modernPopulated.Rules[0].TokenHashes) != 1 {
+		t.Fatalf("expected modern populated rule to retain HMAC TokenHashes, got %+v", modernPopulated.Rules)
+	}
+	if app.db.watchBanPolicyNeedsRefresh(NodeReport{
+		AgentVersion:     "v1.11.23-pre4",
+		WatchBanRevision: legacyPopulated.Revision,
+		WatchBanHash:     legacyPopulated.Hash,
+	}) {
+		t.Fatalf("expected v1.11.23-pre4 Agent matching legacy populated hash not to trigger refresh")
+	}
+
+	// 3. Report ACK flags: v1.11.25+ separates policy_changed from config_changed;
+	// v1.11.24 falls back to config_changed for backward compatibility.
+	caPolicy := newAgentClientAccessPolicy(app.db.currentSystemSettings())
+	cleanNode := ControlNode{
+		ConfigDirty:           false,
+		DesiredConfigHash:     "route-hash-1",
+		DesiredConfigRevision: 7,
+	}
+	staleModernReport := NodeReport{
+		AgentVersion:          "v1.11.25-pre1",
+		AppliedConfigHash:     "route-hash-1",
+		AppliedConfigRevision: 7,
+		ClientAccessRevision:  caPolicy.Revision,
+		ClientAccessHash:      caPolicy.Hash,
+		WatchBanRevision:      1,
+		WatchBanHash:          "stale-hash",
+	}
+	cfgChanged, policyChanged := nodeReportAckRefreshFlags(cleanNode, staleModernReport, app.db)
+	if cfgChanged || !policyChanged {
+		t.Fatalf("v1.11.25-pre1 policy drift: got config_changed=%v policy_changed=%v, want false/true", cfgChanged, policyChanged)
+	}
+
+	staleLegacyReport := staleModernReport
+	staleLegacyReport.AgentVersion = "v1.11.24"
+	cfgChanged, policyChanged = nodeReportAckRefreshFlags(cleanNode, staleLegacyReport, app.db)
+	if !cfgChanged || !policyChanged {
+		t.Fatalf("v1.11.24 policy drift: got config_changed=%v policy_changed=%v, want true/true", cfgChanged, policyChanged)
+	}
+
+	matchedPre4Report := staleModernReport
+	matchedPre4Report.AgentVersion = "v1.11.23-pre4"
+	matchedPre4Report.WatchBanRevision = legacyPopulated.Revision
+	matchedPre4Report.WatchBanHash = legacyPopulated.Hash
+	cfgChanged, policyChanged = nodeReportAckRefreshFlags(cleanNode, matchedPre4Report, app.db)
+	if cfgChanged || policyChanged {
+		t.Fatalf("v1.11.23-pre4 matched legacy policy: got config_changed=%v policy_changed=%v, want false/false", cfgChanged, policyChanged)
+	}
+}
+
+func TestEdgeApplyReportAckRefreshDecouplesPolicyFromUpdate(t *testing.T) {
+	base := time.Date(2026, 12, 6, 19, 0, 0, 0, time.UTC)
+	var lastPolicyRefreshAt time.Time
+
+	// First policy-only ACK triggers immediate config fetch without invalidating binary updates.
+	inv, fetch, immediate := edgeApplyReportAckRefresh(edgeReportAck{PolicyChanged: true}, base, &lastPolicyRefreshAt, 15*time.Second)
+	if inv || !fetch || !immediate {
+		t.Fatalf("first policy refresh: got inv=%v fetch=%v immediate=%v, want false/true/true", inv, fetch, immediate)
+	}
+
+	// Repeated un-converged policy ACK within cooldown must not spin or cancel binary updates.
+	inv, fetch, immediate = edgeApplyReportAckRefresh(edgeReportAck{PolicyChanged: true}, base.Add(2*time.Second), &lastPolicyRefreshAt, 15*time.Second)
+	if inv || fetch || immediate {
+		t.Fatalf("throttled policy refresh: got inv=%v fetch=%v immediate=%v, want false/false/false", inv, fetch, immediate)
+	}
+
+	// After cooldown elapses, retry once again without invalidating binary updates.
+	inv, fetch, immediate = edgeApplyReportAckRefresh(edgeReportAck{PolicyChanged: true}, base.Add(16*time.Second), &lastPolicyRefreshAt, 15*time.Second)
+	if inv || !fetch || !immediate {
+		t.Fatalf("post-cooldown policy refresh: got inv=%v fetch=%v immediate=%v, want false/true/true", inv, fetch, immediate)
+	}
+
+	// Once policy converges (!PolicyChanged), cooldown resets so the next edit applies immediately.
+	inv, fetch, immediate = edgeApplyReportAckRefresh(edgeReportAck{}, base.Add(17*time.Second), &lastPolicyRefreshAt, 15*time.Second)
+	if inv || fetch || immediate || !lastPolicyRefreshAt.IsZero() {
+		t.Fatalf("converged ack: got inv=%v fetch=%v immediate=%v last=%v, want false/false/false/zero", inv, fetch, immediate, lastPolicyRefreshAt)
+	}
+	inv, fetch, immediate = edgeApplyReportAckRefresh(edgeReportAck{PolicyChanged: true}, base.Add(18*time.Second), &lastPolicyRefreshAt, 15*time.Second)
+	if inv || !fetch || !immediate {
+		t.Fatalf("next edit after convergence: got inv=%v fetch=%v immediate=%v, want false/true/true", inv, fetch, immediate)
+	}
+
+	// Route config change still invalidates in-flight binary updates and triggers immediate refresh.
+	inv, fetch, immediate = edgeApplyReportAckRefresh(edgeReportAck{ConfigChanged: true, PolicyChanged: true}, base.Add(19*time.Second), &lastPolicyRefreshAt, 15*time.Second)
+	if !inv || !fetch || !immediate || !lastPolicyRefreshAt.IsZero() {
+		t.Fatalf("route config changed: got inv=%v fetch=%v immediate=%v last=%v, want true/true/true/zero", inv, fetch, immediate, lastPolicyRefreshAt)
+	}
+}

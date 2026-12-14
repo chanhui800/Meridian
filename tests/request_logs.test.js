@@ -973,3 +973,108 @@ test('request log UA width recalculates total table width and hides matching col
   assert.match(source, /<col class="request-log-col-ua" data-log-field="ua">/);
   assert.match(source, /<col class="request-log-col-upstream-ua" data-log-field="upstream-ua">/);
 });
+
+test('request logs patch pending IP regions in-place without rebuilding rows or spamming background error toasts', async () => {
+  const regionEl = { textContent: '查询中' };
+  const rowEl = {
+    dataset: { logId: '77' },
+    querySelector(selector) { return selector === '.request-log-region' ? regionEl : null; },
+  };
+  let bodyRenderWrites = 0;
+  let bodyHTML = '';
+  const body = {
+    get innerHTML() { return bodyHTML; },
+    set innerHTML(val) { bodyRenderWrites += 1; bodyHTML = val; },
+    querySelector(selector) { return selector === 'tr[data-log-id]' ? rowEl : null; },
+    querySelectorAll(selector) { return selector === 'tr[data-log-id]' ? [rowEl] : []; },
+  };
+  const refreshState = { textContent: '', classList: { toggled: new Map(), toggle(name, state) { this.toggled.set(name, state); } } };
+  const modalBody = { innerHTML: '' };
+  const modal = { classList: { contains: name => name === 'management-log-modal' } };
+  const overlay = { classList: { contains: name => name === 'active' } };
+  const elements = {
+    'request-log-from': { value: '2026-08-05' },
+    'request-log-to': { value: '2026-08-06' },
+    'request-log-search': { value: '' },
+    'request-log-body': body,
+    'request-log-summary': { textContent: '' },
+    'request-log-refresh-state': refreshState,
+    'modal': modal,
+    'modal-overlay': overlay,
+    'modal-body': modalBody,
+  };
+  const timeouts = [];
+  const toasts = [];
+  const regionCalls = [];
+  let failNextGetLogs = false;
+  const sandbox = {
+    console,
+    Date,
+    Number,
+    String,
+    Math,
+    btoa: value => Buffer.from(value, 'utf8').toString('base64'),
+    document: {
+      hidden: false,
+      visibilityState: 'visible',
+      getElementById(id) { return elements[id] || null; },
+      querySelectorAll() { return []; },
+    },
+    Router: { current: 'request-logs' },
+    Toast: { error(msg) { toasts.push(msg); }, success() {} },
+    esc: value => String(value),
+    setTimeout(fn, delay) { timeouts.push({ fn, delay }); return timeouts.length; },
+    clearTimeout() {},
+    setInterval() { return 1; },
+    clearInterval() {},
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'web', 'static', 'js', 'api.js'), 'utf8'), sandbox);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'web', 'static', 'js', 'pages', 'request-logs.js'), 'utf8'), sandbox);
+  const apiObj = vm.runInContext('API', sandbox);
+  apiObj.getRequestLogs = async () => {
+    if (failNextGetLogs) throw new Error('network down');
+    return {
+      logs: [{
+        id: 77,
+        site_name: 'Demo',
+        client_ip: '8.8.8.8',
+        client_region: '查询中',
+        status_code: 200,
+        method: 'GET',
+        path: '/System/Info',
+        recorded_at_ms: Date.parse('2026-08-05T12:00:00Z'),
+        cursor_at_ms: Date.parse('2026-08-05T12:00:00Z'),
+      }],
+      dropped_logs: 0,
+    };
+  };
+  apiObj.resolveRequestLogRegions = async (ips, opts) => {
+    regionCalls.push({ ips, opts });
+    return { regions: { '8.8.8.8': '美国 · Google' } };
+  };
+
+  await sandbox.loadRequestLogs({ showLoading: true });
+  const writesBeforePatch = bodyRenderWrites;
+  assert.equal(timeouts.length, 1);
+  assert.equal(timeouts[0].delay, 450);
+
+  // Open detail modal on the pending entry before region resolves.
+  vm.runInContext('requestLogDetailEntry = requestLogEntries.get(77);', sandbox);
+  timeouts.shift().fn();
+  await new Promise(resolve => setImmediate(resolve));
+
+  assert.equal(regionCalls.length, 1);
+  assert.deepEqual(Array.from(regionCalls[0].ips), ['8.8.8.8']);
+  assert.equal(regionCalls[0].opts.priority, 'low');
+  assert.equal(regionEl.textContent, '美国 · Google');
+  assert.equal(bodyRenderWrites, writesBeforePatch, 'region patch must update in-place without rebuilding tbody');
+  assert.match(modalBody.innerHTML, /美国 · Google/);
+
+  // Background refresh error must back off silently without spamming Toast.error.
+  failNextGetLogs = true;
+  await sandbox.loadRequestLogs({ showLoading: false, incremental: true, background: true });
+  assert.deepEqual(toasts, []);
+  assert.match(refreshState.textContent, /自动刷新异常/);
+  assert.equal(refreshState.classList.toggled.get('is-error'), true);
+});

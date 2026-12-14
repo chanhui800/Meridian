@@ -63,6 +63,8 @@ type panelCertificateStatus struct {
 	CertificateMatchesConfiguredDomain bool   `json:"certificate_matches_configured_domain"`
 	CertificateMatchesRouteWildcard    bool   `json:"certificate_matches_route_wildcard"`
 	CertificateValid                   bool   `json:"certificate_valid"`
+	certificateTimeValid               bool   `json:"-"`
+	certificateKeyPairValid            bool   `json:"-"`
 	StagingTested                      bool   `json:"staging_tested,omitempty"`
 	CertificateReused                  bool   `json:"certificate_reused,omitempty"`
 	ListenPort                         int    `json:"listen_port"`
@@ -91,6 +93,7 @@ type panelCertificateManager struct {
 	accountDir    string
 	httpClient    *http.Client
 	db            *DB
+	trustedRoots  *x509.CertPool
 
 	mu                 sync.Mutex
 	issuing            bool
@@ -1009,6 +1012,8 @@ func (m *panelCertificateManager) status(settings PanelSettings, activePanelDoma
 	chainValid := configuredPanelDomain != "" && status.CertificateMatchesRouteWildcard &&
 		verifyCertificateChainPEMForHost(data, configuredPanelDomain, nil) == nil &&
 		verifyCertificateChainPEMForHost(data, routeProbeHost, nil) == nil
+	status.certificateTimeValid = timeValid
+	status.certificateKeyPairValid = keyPairValid
 	status.CertificateValid = timeValid && chainValid && keyPairValid
 	status.Subject = certificate.Subject.CommonName
 	status.ExpiresAt = certificate.NotAfter.UTC().Format(time.RFC3339)
@@ -1283,7 +1288,7 @@ func (m *panelCertificateManager) issueCloudflareWithCommit(ctx context.Context,
 	// therefore outside the wildcard's coverage. Edge nodes obtain their own
 	// per-node certificate through the renewal path and never receive this key.
 	identifiers := panelCertificateIdentifiers(settings)
-	return m.issueCloudflareForIdentifiersWithOptions(ctx, email, token, settings.RouteDomain, identifiers, staging, true, onIssued)
+	return m.issueCloudflareForIdentifiersWithOptions(ctx, email, token, settings.RouteDomain, identifiers, staging, true, nil, onIssued)
 }
 
 // reusableCertificateForIdentifiers returns the currently installed panel
@@ -1358,10 +1363,10 @@ func panelCertificateIdentifiers(settings PanelSettings) []string {
 // This entrypoint never reuses the Controller's Panel key pair so per-node
 // edge certificates strictly maintain panel/edge key separation.
 func (m *panelCertificateManager) issueCloudflareForIdentifiers(ctx context.Context, email, token, routeDomain string, identifiers []string, staging bool) (*issuedPanelCertificate, error) {
-	return m.issueCloudflareForIdentifiersWithOptions(ctx, email, token, routeDomain, identifiers, staging, false, nil)
+	return m.issueCloudflareForIdentifiersWithOptions(ctx, email, token, routeDomain, identifiers, staging, false, nil, nil)
 }
 
-func (m *panelCertificateManager) issueCloudflareForIdentifiersWithOptions(ctx context.Context, email, token, routeDomain string, identifiers []string, staging, allowPanelReuse bool, onIssued func(*issuedPanelCertificate) error) (*issuedPanelCertificate, error) {
+func (m *panelCertificateManager) issueCloudflareForIdentifiersWithOptions(ctx context.Context, email, token, routeDomain string, identifiers []string, staging, allowPanelReuse bool, alreadyReusable func() bool, onIssued func(*issuedPanelCertificate) error) (*issuedPanelCertificate, error) {
 	normalizedRoute, err := normalizeRouteDomain(routeDomain)
 	if err != nil {
 		return nil, fmt.Errorf("invalid route domain: %w", err)
@@ -1430,6 +1435,9 @@ func (m *panelCertificateManager) issueCloudflareForIdentifiersWithOptions(ctx c
 			}
 			return reused, nil
 		}
+	}
+	if !staging && !allowPanelReuse && alreadyReusable != nil && alreadyReusable() {
+		return nil, nil
 	}
 
 	if err := os.MkdirAll(m.accountDir, 0o700); err != nil { // #nosec G703 -- accountDir is captured from administrator-configured TLS paths.

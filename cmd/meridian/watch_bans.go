@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"compress/flate"
+	"compress/gzip"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -13,6 +15,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"sort"
 	"strings"
@@ -25,8 +28,10 @@ const (
 	watchBanMaxReasonBytes   = 256
 	watchBanMaxLinkedIDs     = 128
 	watchBanMaxRules         = 2048
-	watchBanAuthPeekLimit    = 8 << 10
+	watchBanAuthPeekLimit    = 64 << 10
 )
+
+var watchBanLinkSem = make(chan struct{}, 2)
 
 type WatchBanEntry struct {
 	ID                int64    `json:"id"`
@@ -161,6 +166,10 @@ func ensureWatchBanSchema(ctx context.Context, conn *sql.Conn) error {
 		UNIQUE(user_name_norm, backend_host)
 	);
 	CREATE INDEX IF NOT EXISTS idx_watch_bans_host ON watch_bans(backend_host);
+	CREATE TABLE IF NOT EXISTS watch_ban_secrets (
+		id INTEGER PRIMARY KEY CHECK (id = 1),
+		token_key_ciphertext TEXT NOT NULL DEFAULT ''
+	);
 	`)
 	if err != nil {
 		return err
@@ -231,6 +240,14 @@ func normalizeWatchBanBackendHost(raw string) string {
 	if strings.ContainsAny(value, "/\\?#@\"'<> \t\r\n") {
 		return ""
 	}
+	if addr, err := netip.ParseAddr(value); err == nil {
+		if addr.Zone() != "" {
+			return ""
+		}
+		value = addr.Unmap().String()
+	} else if strings.Contains(value, "%") {
+		return ""
+	}
 	return value
 }
 
@@ -241,13 +258,74 @@ func watchBanHostFromURL(target *url.URL) string {
 	return normalizeWatchBanBackendHost(target.Hostname())
 }
 
-// controllerWatchBanTokenKey derives a dedicated 32-byte HMAC key from the
+// controllerWatchBanTokenKey derives the default 32-byte HMAC key from the
 // Controller's jwtSecret so watch-ban token digests are keyed without ever
 // sharing jwtSecret directly with Edge Agents.
 func controllerWatchBanTokenKey() []byte {
 	mac := hmac.New(sha256.New, jwtSecret)
 	_, _ = mac.Write([]byte("meridian-watch-ban-token-key-v1"))
 	return mac.Sum(nil)
+}
+
+// watchBanTokenKey returns the persistent 32-byte HMAC key for watch-ban token
+// digests. It loads and decrypts the persisted key from watch_ban_secrets (if
+// present), or initializes and stores controllerWatchBanTokenKey() encrypted
+// under jwtSecret so future JWT_SECRET rotations on backup restore preserve
+// 100% of watch_bans.token_hashes_json even after watch_sessions are pruned.
+func (d *DB) watchBanTokenKey() []byte {
+	if d == nil || d.db == nil || d.edgeEphemeral {
+		return controllerWatchBanTokenKey()
+	}
+	if snap := d.watchBans.Load(); snap != nil && len(snap.tokenKey) == sha256.Size {
+		keyCopy := make([]byte, len(snap.tokenKey))
+		copy(keyCopy, snap.tokenKey)
+		return keyCopy
+	}
+	return d.loadOrInitWatchBanTokenKey()
+}
+
+func (d *DB) loadOrInitWatchBanTokenKey() []byte {
+	return d.loadWatchBanTokenKey(false)
+}
+
+func (d *DB) loadWatchBanTokenKey(persistIfMissing bool) []byte {
+	if d == nil || d.db == nil || d.edgeEphemeral {
+		return controllerWatchBanTokenKey()
+	}
+	var ciphertext string
+	err := d.db.QueryRow(`SELECT token_key_ciphertext FROM watch_ban_secrets WHERE id=1`).Scan(&ciphertext)
+	trimmedCipher := strings.TrimSpace(ciphertext)
+	if err == nil && trimmedCipher != "" {
+		if plainHex, decErr := decryptWatchHistoryToken(trimmedCipher); decErr == nil {
+			if decoded, _ := decodeWatchBanTokenKey(plainHex); len(decoded) == sha256.Size {
+				return decoded
+			}
+		}
+		// If no watch_bans carry token hashes and the stored ciphertext cannot
+		// be decrypted under the current JWT secret (e.g. stale residue from an
+		// earlier ephemeral secret), clear it so backups/restores remain clean.
+		if !persistIfMissing {
+			_, _ = d.db.Exec(`DELETE FROM watch_ban_secrets WHERE id=1`)
+		}
+	}
+	derived := controllerWatchBanTokenKey()
+	if persistIfMissing && !jwtSecretEphemeral {
+		d.persistWatchBanTokenKey(d.db, derived)
+	}
+	return derived
+}
+
+func (d *DB) persistWatchBanTokenKey(execer interface {
+	Exec(string, ...any) (sql.Result, error)
+}, key []byte) {
+	if execer == nil || jwtSecretEphemeral || len(key) != sha256.Size {
+		return
+	}
+	if ct, encErr := encryptWatchHistoryToken(hex.EncodeToString(key)); encErr == nil && ct != "" {
+		_, _ = execer.Exec(`INSERT INTO watch_ban_secrets (id, token_key_ciphertext) VALUES (1, ?)
+			ON CONFLICT(id) DO UPDATE SET token_key_ciphertext=excluded.token_key_ciphertext
+			WHERE TRIM(watch_ban_secrets.token_key_ciphertext)=''`, ct)
+	}
 }
 
 func decodeWatchBanTokenKey(raw string) ([]byte, string) {
@@ -446,13 +524,13 @@ func buildWatchBanSnapshot(revision int64, tokenKey []byte, rules []AgentWatchBa
 	}
 }
 
-func (d *DB) loadWatchBanCache() {
+func (d *DB) loadWatchBanCache() error {
 	if d == nil || d.db == nil || d.edgeEphemeral {
-		return
+		return nil
 	}
 	d.watchBanMu.Lock()
 	defer d.watchBanMu.Unlock()
-	_ = d.reloadWatchBanSnapshotLocked(false)
+	return d.reloadWatchBanSnapshotLocked(false)
 }
 
 func (d *DB) reloadWatchBanSnapshotLocked(bumpRevision bool) error {
@@ -467,24 +545,32 @@ func (d *DB) reloadWatchBanSnapshotLocked(bumpRevision bool) error {
 	defer rows.Close()
 	rules := make([]AgentWatchBanRule, 0)
 	banIDs := make([]int64, 0)
+	hasAnyTokenHashes := false
 	for rows.Next() {
 		var id int64
 		var userNorm, host, userIDsJSON, deviceIDsJSON, tokenHashesJSON string
 		if err := rows.Scan(&id, &userNorm, &host, &userIDsJSON, &deviceIDsJSON, &tokenHashesJSON); err != nil {
 			return err
 		}
+		tokenHashes := decodeWatchBanStringJSON(tokenHashesJSON, 64, normalizeWatchBanTokenHash)
+		if len(tokenHashes) > 0 {
+			hasAnyTokenHashes = true
+		}
 		rules = append(rules, AgentWatchBanRule{
 			UserNameNorm: userNorm,
 			BackendHost:  host,
 			UserIDs:      decodeWatchBanStringJSON(userIDsJSON, watchHistoryMaxIdentityBytes, normalizeEmbyUserID),
 			DeviceIDs:    decodeWatchBanStringJSON(deviceIDsJSON, watchHistoryMaxIdentityBytes, normalizeWatchBanDeviceID),
-			TokenHashes:  decodeWatchBanStringJSON(tokenHashesJSON, 64, normalizeWatchBanTokenHash),
+			TokenHashes:  tokenHashes,
 		})
 		banIDs = append(banIDs, id)
 	}
 	if err := rows.Err(); err != nil {
 		return err
 	}
+	// Close the rows cursor before querying/initializing watch_ban_secrets on
+	// SQLite's single-connection pool.
+	_ = rows.Close()
 	rev := d.watchBanRevision.Load()
 	if rev <= 0 {
 		rev = 1
@@ -493,7 +579,7 @@ func (d *DB) reloadWatchBanSnapshotLocked(bumpRevision bool) error {
 		rev++
 	}
 	d.watchBanRevision.Store(rev)
-	d.watchBans.Store(buildWatchBanSnapshot(rev, controllerWatchBanTokenKey(), rules, banIDs))
+	d.watchBans.Store(buildWatchBanSnapshot(rev, d.loadWatchBanTokenKey(hasAnyTokenHashes), rules, banIDs))
 	return nil
 }
 
@@ -505,6 +591,9 @@ func (d *DB) currentAgentWatchBanPolicy() *AgentWatchBanPolicy {
 	if snap == nil {
 		var keyHex string
 		if !d.edgeEphemeral {
+			// Stay strictly DB-free when called without a loaded snapshot so
+			// callers holding a SQLite transaction can never deadlock the
+			// single-connection pool.
 			keyHex = hex.EncodeToString(controllerWatchBanTokenKey())
 		}
 		policy := &AgentWatchBanPolicy{Version: 1, Revision: 1, TokenKey: keyHex}
@@ -520,6 +609,51 @@ func (d *DB) currentAgentWatchBanPolicy() *AgentWatchBanPolicy {
 		Hash:     snap.hash,
 		Rules:    rulesCopy,
 	}
+}
+
+// agentSupportsWatchBanTokenKey reports whether the Agent understands the
+// keyed HMAC-SHA256 TokenKey field added to AgentWatchBanPolicy in v1.11.24.
+// Earlier watch-ban test builds (v1.11.23-pre1..pre4) compute the policy hash
+// without TokenKey and silently reject policies whose hash includes it.
+func agentSupportsWatchBanTokenKey(version string) bool {
+	trimmed := strings.SplitN(strings.TrimSpace(version), "+", 2)[0]
+	if trimmed == "" || strings.EqualFold(trimmed, "dev") {
+		return true
+	}
+	major, minor, patch, ok := parseAgentVersion(trimmed)
+	if !ok {
+		return false
+	}
+	if major != 1 {
+		return major > 1
+	}
+	if minor != 11 {
+		return minor > 11
+	}
+	return patch >= 24
+}
+
+func (d *DB) currentAgentWatchBanPolicyForVersion(agentVersion string) *AgentWatchBanPolicy {
+	policy := d.currentAgentWatchBanPolicy()
+	if policy == nil || agentSupportsWatchBanTokenKey(agentVersion) {
+		return policy
+	}
+	// Pre-v1.11.24 watch-ban test builds verify the policy hash without
+	// TokenKey and cannot verify keyed HMAC token digests. Serve a compatible
+	// payload with username/user-ID/device-ID rules so those Agents accept it
+	// cleanly instead of rejecting it and deadlocking binary self-updates.
+	legacyRules := make([]AgentWatchBanRule, len(policy.Rules))
+	for i, rule := range policy.Rules {
+		rule.TokenHashes = nil
+		legacyRules[i] = rule
+	}
+	legacy := &AgentWatchBanPolicy{
+		Version:  policy.Version,
+		Revision: policy.Revision,
+		Rules:    legacyRules,
+	}
+	legacy.Hash = computeWatchBanPolicyHash(legacy)
+	return legacy
 }
 
 func applyAgentWatchBanPolicy(database *DB, policy *AgentWatchBanPolicy) {
@@ -553,7 +687,11 @@ func (d *DB) watchBanPolicyNeedsRefresh(report NodeReport) bool {
 	if report.WatchBanRevision == 0 && report.WatchBanHash == "" {
 		return false
 	}
-	return report.WatchBanRevision != snap.revision || report.WatchBanHash != snap.hash
+	expected := d.currentAgentWatchBanPolicyForVersion(report.AgentVersion)
+	if expected == nil {
+		return false
+	}
+	return report.WatchBanRevision != expected.Revision || report.WatchBanHash != expected.Hash
 }
 
 func (d *DB) isUserHostBanned(userName, backendHost string) bool {
@@ -629,6 +767,7 @@ func (d *DB) CreateWatchBan(req WatchBanCreateRequest) (WatchBanEntry, error) {
 
 	// If created from a live/history session, resolve its authoritative username,
 	// backend host, device ID, user ID, and encrypted token.
+	banTokenKey := d.watchBanTokenKey()
 	if req.SessionID > 0 {
 		var sSiteID int64
 		var sSiteName, sTargetURL, sSourceAddr, sUserName, sUserID, sDeviceID, sTokenCipher string
@@ -671,7 +810,7 @@ func (d *DB) CreateWatchBan(req WatchBanCreateRequest) (WatchBanEntry, error) {
 		}
 		if sTokenCipher != "" {
 			if plain, decErr := decryptWatchHistoryToken(sTokenCipher); decErr == nil {
-				if h := watchBanTokenHashWithKey(controllerWatchBanTokenKey(), plain); h != "" {
+				if h := watchBanTokenHashWithKey(banTokenKey, plain); h != "" {
 					seedTokenHashes = append(seedTokenHashes, h)
 				}
 			}
@@ -728,7 +867,7 @@ func (d *DB) CreateWatchBan(req WatchBanCreateRequest) (WatchBanEntry, error) {
 			}
 			if rowTokenCipher != "" {
 				if plain, decErr := decryptWatchHistoryToken(rowTokenCipher); decErr == nil {
-					if h := watchBanTokenHashWithKey(controllerWatchBanTokenKey(), plain); h != "" {
+					if h := watchBanTokenHashWithKey(banTokenKey, plain); h != "" {
 						seedTokenHashes = append(seedTokenHashes, h)
 					}
 				}
@@ -847,6 +986,11 @@ func (d *DB) CreateWatchBan(req WatchBanCreateRequest) (WatchBanEntry, error) {
 		entryID, _ = res.LastInsertId()
 	}
 
+	// Persist watch_ban_secrets lazily only when token hashes are actually stored.
+	if len(mergedTokenHashes) > 0 && !jwtSecretEphemeral {
+		d.persistWatchBanTokenKey(tx, banTokenKey)
+	}
+
 	// Mark currently active watch_sessions for this banned (user, backend_host)
 	// as stopped so they immediately drop from the "正在观看" list.
 	for _, wsID := range activeSessionIDsToStop {
@@ -896,40 +1040,241 @@ func (d *DB) DeleteWatchBan(id int64) error {
 	return d.reloadWatchBanSnapshotLocked(true)
 }
 
-func peekAuthenticateByNameUserName(r *http.Request) string {
-	if r == nil || r.Method != http.MethodPost || r.Body == nil || r.URL == nil {
-		return ""
+func decodeBoundedWatchBanAuthBody(raw []byte, contentEncoding string) ([]byte, bool) {
+	enc := strings.ToLower(strings.TrimSpace(contentEncoding))
+	switch enc {
+	case "", "identity":
+		return raw, true
+	case "gzip":
+		gr, err := gzip.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			return nil, false
+		}
+		defer gr.Close()
+		out, err := io.ReadAll(io.LimitReader(gr, watchBanAuthPeekLimit+1))
+		if err != nil || len(out) > watchBanAuthPeekLimit {
+			return nil, false
+		}
+		return out, true
+	case "deflate":
+		fr := flate.NewReader(bytes.NewReader(raw))
+		defer fr.Close()
+		out, err := io.ReadAll(io.LimitReader(fr, watchBanAuthPeekLimit+1))
+		if err != nil || len(out) > watchBanAuthPeekLimit {
+			return nil, false
+		}
+		return out, true
+	default:
+		return nil, false
 	}
-	pathLower := strings.ToLower(r.URL.Path)
-	if !strings.Contains(pathLower, "/users/authenticatebyname") {
-		return ""
-	}
-	limited := io.LimitReader(r.Body, watchBanAuthPeekLimit+1)
-	buf, err := io.ReadAll(limited)
-	if err != nil {
-		r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(buf), r.Body))
-		return ""
-	}
-	r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(buf), r.Body))
-	if len(buf) == 0 || len(buf) > watchBanAuthPeekLimit {
-		return ""
-	}
-	var payload struct {
-		Username string `json:"Username"`
-		UserName string `json:"username"`
-	}
-	if err := json.Unmarshal(buf, &payload); err != nil {
-		return ""
-	}
-	if payload.Username != "" {
-		return sanitizeEmbyUserName(payload.Username)
-	}
-	return sanitizeEmbyUserName(payload.UserName)
 }
 
-// linkWatchBanObservedIdentity persists newly observed device_id / token_hash /
-// user_id onto an already-matched ban rule so follow-up video stream requests
-// that omit Username remain blocked across restarts and Agent syncs.
+type watchBanBodyRestoreCloser struct {
+	io.Reader
+	io.Closer
+}
+
+func extractJSONTopLevelUserNames(trimmed []byte) ([]string, bool) {
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, false
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return nil, false
+	}
+	var names []string
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, false
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, false
+		}
+		var val any
+		if err := dec.Decode(&val); err != nil {
+			return nil, false
+		}
+		if strings.EqualFold(key, "username") {
+			if str, isStr := val.(string); isStr {
+				if cleaned := sanitizeEmbyUserName(str); cleaned != "" {
+					names = append(names, cleaned)
+				}
+			}
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return nil, false
+	}
+	// Reject trailing garbage after the closing brace.
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, false
+	}
+	return names, true
+}
+
+func isEmbyAuthenticateByNamePath(rawPath string) bool {
+	checkSegments := func(p string) bool {
+		parts := splitNonEmptyPathSegments(strings.ToLower(p))
+		for i := 0; i < len(parts); i++ {
+			if parts[i] == "authenticateuserbyname" || strings.HasPrefix(parts[i], "authenticateuserbyname.") {
+				return true
+			}
+			if i+1 < len(parts) && parts[i] == "users" &&
+				(parts[i+1] == "authenticatebyname" || strings.HasPrefix(parts[i+1], "authenticatebyname.")) {
+				return true
+			}
+		}
+		return false
+	}
+	if checkSegments(rawPath) {
+		return true
+	}
+	cleaned := cleanUpstreamDotSegments(rawPath)
+	return cleaned != rawPath && checkSegments(cleaned)
+}
+
+func peekAuthenticateByNameUserNames(r *http.Request) ([]string, bool) {
+	if r == nil || r.URL == nil {
+		return nil, false
+	}
+	if r.Method == http.MethodOptions || r.Method == http.MethodHead {
+		return nil, false
+	}
+	if !isEmbyAuthenticateByNamePath(r.URL.Path) {
+		return nil, false
+	}
+	// Emby ServiceStack accepts X-Http-Method-Override and non-POST verbs on
+	// AuthenticateByName / AuthenticateUserByName DTO routes; fail closed when
+	// a non-POST request targets a login path on a host with active bans.
+	if r.Method != http.MethodPost {
+		return nil, true
+	}
+	var candidates []string
+	seen := make(map[string]struct{})
+	addCandidate := func(raw string) {
+		cleaned := sanitizeEmbyUserName(raw)
+		if cleaned == "" {
+			return
+		}
+		norm := strings.ToLower(cleaned)
+		if _, exists := seen[norm]; exists {
+			return
+		}
+		seen[norm] = struct{}{}
+		candidates = append(candidates, cleaned)
+	}
+	// Emby ServiceStack DTO binding also accepts query parameters on POST.
+	// Fail closed on malformed query strings (e.g. ';' separators or invalid
+	// escapes) so they cannot bypass query username inspection.
+	if r.URL.RawQuery != "" {
+		qValues, qErr := url.ParseQuery(r.URL.RawQuery)
+		for k, vals := range qValues {
+			if strings.EqualFold(k, "username") {
+				for _, v := range vals {
+					addCandidate(v)
+				}
+			}
+		}
+		if qErr != nil {
+			return candidates, true
+		}
+	}
+	if r.Body == nil || r.Body == http.NoBody {
+		return candidates, false
+	}
+	origBody := r.Body
+	limited := io.LimitReader(origBody, watchBanAuthPeekLimit+1)
+	buf, err := io.ReadAll(limited)
+	r.Body = &watchBanBodyRestoreCloser{
+		Reader: io.MultiReader(bytes.NewReader(buf), origBody),
+		Closer: origBody,
+	}
+	if err != nil {
+		return candidates, true
+	}
+	if len(buf) == 0 {
+		return candidates, false
+	}
+	if len(buf) > watchBanAuthPeekLimit {
+		// Reject oversized login payloads when active watch bans exist on this
+		// backend host so padded JSON cannot fail-open past the login check.
+		return candidates, true
+	}
+	encodings := r.Header.Values("Content-Encoding")
+	if len(encodings) > 1 {
+		return candidates, true
+	}
+	encoding := ""
+	if len(encodings) == 1 {
+		encoding = encodings[0]
+	}
+	decoded, ok := decodeBoundedWatchBanAuthBody(buf, encoding)
+	if !ok {
+		return candidates, true
+	}
+	// Strip UTF-8 BOM before trimming so BOM-prefixed JSON cannot fail-open.
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(decoded, []byte{0xEF, 0xBB, 0xBF}))
+	if len(trimmed) == 0 {
+		return candidates, false
+	}
+	contentTypes := r.Header.Values("Content-Type")
+	if len(contentTypes) > 1 {
+		return candidates, true
+	}
+	contentType := ""
+	if len(contentTypes) == 1 {
+		contentType = strings.ToLower(strings.TrimSpace(contentTypes[0]))
+	}
+	mediaType := contentType
+	if semi := strings.IndexByte(mediaType, ';'); semi >= 0 {
+		mediaType = strings.TrimSpace(mediaType[:semi])
+	}
+	isForm := trimmed[0] != '{' && (mediaType == "application/x-www-form-urlencoded" ||
+		((mediaType == "" || mediaType == "text/plain") && trimmed[0] != '<' && !bytes.HasPrefix(trimmed, []byte("--")) && bytes.Contains(trimmed, []byte("="))))
+	if isForm {
+		values, parseErr := url.ParseQuery(string(trimmed))
+		if parseErr != nil {
+			return candidates, true
+		}
+		for k, vals := range values {
+			if strings.EqualFold(k, "username") {
+				for _, v := range vals {
+					addCandidate(v)
+				}
+			}
+		}
+		if len(candidates) == 0 {
+			return candidates, true
+		}
+		return candidates, false
+	}
+	isJSONType := mediaType == "" || mediaType == "application/json" || mediaType == "text/json" || mediaType == "text/plain" || strings.HasSuffix(mediaType, "+json")
+	if !isJSONType || trimmed[0] != '{' {
+		// Fail closed on XML, multipart/form-data, JSV, or other alternate
+		// ServiceStack body encodings when active bans exist on this host.
+		return candidates, true
+	}
+	jsonNames, jsonOK := extractJSONTopLevelUserNames(trimmed)
+	if !jsonOK {
+		return candidates, true
+	}
+	for _, n := range jsonNames {
+		addCandidate(n)
+	}
+	if len(candidates) == 0 {
+		return candidates, true
+	}
+	return candidates, false
+}
+
+// linkWatchBanObservedIdentity persists newly observed, server-verified
+// identities onto an already-matched ban rule so follow-up video stream
+// requests that omit Username remain blocked across restarts and Agent syncs.
+// Execution is strictly bounded by watchBanLinkSem to prevent goroutine storms.
 func (d *DB) linkWatchBanObservedIdentity(banID int64, userID, deviceID, tokenHash string) {
 	if d == nil || d.db == nil || d.edgeEphemeral || banID <= 0 {
 		return
@@ -940,7 +1285,13 @@ func (d *DB) linkWatchBanObservedIdentity(banID int64, userID, deviceID, tokenHa
 	if userID == "" && deviceID == "" && tokenHash == "" {
 		return
 	}
+	select {
+	case watchBanLinkSem <- struct{}{}:
+	default:
+		return
+	}
 	go func() {
+		defer func() { <-watchBanLinkSem }()
 		d.watchBanMu.Lock()
 		defer d.watchBanMu.Unlock()
 		var userIDsJSON, deviceIDsJSON, tokenHashesJSON string
@@ -968,6 +1319,9 @@ func (d *DB) linkWatchBanObservedIdentity(banID int64, userID, deviceID, tokenHa
 			banID,
 		)
 		if err == nil {
+			if len(nextTokenHashes) > 0 && !jwtSecretEphemeral {
+				d.persistWatchBanTokenKey(d.db, d.watchBanTokenKey())
+			}
 			_ = d.reloadWatchBanSnapshotLocked(true)
 		}
 	}()
@@ -975,7 +1329,9 @@ func (d *DB) linkWatchBanObservedIdentity(banID int64, userID, deviceID, tokenHa
 
 // matchWatchBanRequest evaluates whether an inbound proxy request matches any
 // active (user_name + backend_host) ban directly or via linked user_id,
-// device_id, or token digest. It runs in O(1) memory on the hot path.
+// device_id, or token digest. It checks both server-resolved and client-supplied
+// identities so untrusted headers can neither shadow a banned session nor
+// inject victim identities into ban rules pre-auth.
 func (d *DB) matchWatchBanRequest(siteID int64, sourceKey string, backendHosts []string, r *http.Request) bool {
 	if d == nil || r == nil || len(backendHosts) == 0 {
 		return false
@@ -999,57 +1355,162 @@ func (d *DB) matchWatchBanRequest(siteID int64, sourceKey string, backendHosts [
 		return false
 	}
 
-	creds := extractEmbyRequestCredentials(r)
+	allCreds := extractAllEmbyRequestCredentials(r)
+	if len(allCreds.tokens) > 1 || allCreds.truncated || allCreds.malformedQuery || allCreds.malformedAuth {
+		// Conflicting distinct bearer tokens, overflowed multi-credential lists,
+		// malformed query strings (e.g. ';' separators), or malformed auth
+		// quotes on a host with active watch bans cannot be unambiguously
+		// verified; fail closed.
+		return true
+	}
 	resolvedUserID, resolvedUserName := d.resolveRequestUserIdentity(siteID, sourceKey, r)
-	userName := creds.userName
-	if userName == "" {
-		userName = resolvedUserName
-	}
-	if userName == "" {
-		userName = peekAuthenticateByNameUserName(r)
-	}
-	_, userNorm := normalizeWatchBanUserName(userName)
-	userID := creds.userID
-	if userID == "" {
-		userID = resolvedUserID
-	}
-	userID = normalizeEmbyUserID(userID)
-	deviceID := normalizeWatchBanDeviceID(creds.deviceID)
-	tokenHash := watchBanTokenHashWithKey(snap.tokenKey, creds.token)
+	altKey := userIdentityAlternateSourceKeyFromRequest(r)
 
+	authLoginNames, authFailClosed := peekAuthenticateByNameUserNames(r)
+	if authFailClosed {
+		return true
+	}
+
+	type verifiedTokenCandidate struct {
+		tokenHash    string
+		tokenUID     string
+		tokenUserNorm string
+		verified     bool
+	}
+	tokenCandidates := make([]verifiedTokenCandidate, 0, len(allCreds.tokens))
+	appendTokenCandidate := func(tok string) {
+		th := watchBanTokenHashWithKey(snap.tokenKey, tok)
+		tUID, tName, ok := d.resolveTrustedTokenUserIdentity(siteID, sourceKey, tok)
+		if !ok && altKey != "" && altKey != sourceKey {
+			tUID, tName, ok = d.resolveTrustedTokenUserIdentity(siteID, altKey, tok)
+		}
+		_, tNorm := normalizeWatchBanUserName(tName)
+		tokenCandidates = append(tokenCandidates, verifiedTokenCandidate{
+			tokenHash:     th,
+			tokenUID:      normalizeEmbyUserID(tUID),
+			tokenUserNorm: tNorm,
+			verified:      ok,
+		})
+	}
+	for _, rawTok := range allCreds.tokens {
+		appendTokenCandidate(rawTok)
+		// Jellyfin calls WebUtility.UrlDecode on parsed Authorization header
+		// values; also evaluate the URL-unescaped form without inflating
+		// len(allCreds.tokens) (so base64 tokens with '+' stay valid).
+		if strings.ContainsAny(rawTok, "%+") {
+			if decoded, err := url.QueryUnescape(rawTok); err == nil && decoded != "" && decoded != rawTok {
+				appendTokenCandidate(decoded)
+			}
+		}
+	}
+
+	_, resolvedUserNorm := normalizeWatchBanUserName(resolvedUserName)
+	resolvedUID := normalizeEmbyUserID(resolvedUserID)
+
+	userNameNorms := make([]string, 0, len(allCreds.userNames)+len(authLoginNames)+1)
+	if resolvedUserNorm != "" {
+		userNameNorms = append(userNameNorms, resolvedUserNorm)
+	}
+	for _, u := range allCreds.userNames {
+		if _, norm := normalizeWatchBanUserName(u); norm != "" {
+			userNameNorms = append(userNameNorms, norm)
+		}
+	}
+	for _, u := range authLoginNames {
+		if _, norm := normalizeWatchBanUserName(u); norm != "" {
+			userNameNorms = append(userNameNorms, norm)
+		}
+	}
+
+	userIDs := make([]string, 0, len(allCreds.userIDs)+1)
+	if resolvedUID != "" {
+		userIDs = append(userIDs, resolvedUID)
+	}
+	for _, uid := range allCreds.userIDs {
+		if norm := normalizeEmbyUserID(uid); norm != "" {
+			userIDs = append(userIDs, norm)
+		}
+	}
+
+	deviceIDs := make([]string, 0, len(allCreds.deviceIDs))
+	for _, dev := range allCreds.deviceIDs {
+		if norm := normalizeWatchBanDeviceID(dev); norm != "" {
+			deviceIDs = append(deviceIDs, norm)
+		}
+	}
+
+	// Server-verified match means the request carried a token already proven to
+	// belong to the banned user via watch_bans.token_hashes_json or a verified
+	// (AuthenticateByName AccessToken / GET /Users/Me) token->user cache entry.
+	// Never auto-link untrusted client headers (UserId/DeviceId/UserName)
+	// pre-auth so an attacker cannot poison a ban rule with another user's IDs.
 	for _, bucket := range buckets {
 		var matched *watchBanRuleIndex
-		if userNorm != "" {
-			matched = bucket.byUserName[userNorm]
+		var matchedVerified *verifiedTokenCandidate
+		for i := range tokenCandidates {
+			tc := &tokenCandidates[i]
+			if tc.tokenHash != "" {
+				if m := bucket.byTokenHash[tc.tokenHash]; m != nil {
+					matched = m
+					matchedVerified = tc
+					break
+				}
+			}
+			if tc.verified && tc.tokenUserNorm != "" {
+				if m := bucket.byUserName[tc.tokenUserNorm]; m != nil {
+					matched = m
+					matchedVerified = tc
+					break
+				}
+			}
+			if tc.verified && tc.tokenUID != "" {
+				if m := bucket.byUserID[tc.tokenUID]; m != nil {
+					matched = m
+					matchedVerified = tc
+					break
+				}
+			}
 		}
-		if matched == nil && userID != "" {
-			matched = bucket.byUserID[userID]
+		if matched == nil {
+			for _, uNorm := range userNameNorms {
+				if m := bucket.byUserName[uNorm]; m != nil {
+					matched = m
+					break
+				}
+			}
 		}
-		if matched == nil && tokenHash != "" {
-			matched = bucket.byTokenHash[tokenHash]
+		if matched == nil {
+			for _, uid := range userIDs {
+				if m := bucket.byUserID[uid]; m != nil {
+					matched = m
+					break
+				}
+			}
 		}
-		if matched == nil && deviceID != "" {
-			matched = bucket.byDeviceID[deviceID]
+		if matched == nil {
+			for _, dev := range deviceIDs {
+				if m := bucket.byDeviceID[dev]; m != nil {
+					matched = m
+					break
+				}
+			}
 		}
 		if matched != nil {
-			needsLink := false
-			if userID != "" {
-				if _, ok := matched.userIDs[userID]; !ok {
-					needsLink = true
+			if matchedVerified != nil && matched.banID > 0 {
+				var linkUID, linkTok string
+				if matchedVerified.verified && matchedVerified.tokenUID != "" && len(matched.userIDs) < watchBanMaxLinkedIDs {
+					if _, ok := matched.userIDs[matchedVerified.tokenUID]; !ok {
+						linkUID = matchedVerified.tokenUID
+					}
 				}
-			}
-			if deviceID != "" {
-				if _, ok := matched.deviceIDs[deviceID]; !ok {
-					needsLink = true
+				if matchedVerified.tokenHash != "" && len(matched.tokenHashes) < watchBanMaxLinkedIDs {
+					if _, ok := matched.tokenHashes[matchedVerified.tokenHash]; !ok {
+						linkTok = matchedVerified.tokenHash
+					}
 				}
-			}
-			if tokenHash != "" {
-				if _, ok := matched.tokenHashes[tokenHash]; !ok {
-					needsLink = true
+				if linkUID != "" || linkTok != "" {
+					d.linkWatchBanObservedIdentity(matched.banID, linkUID, "", linkTok)
 				}
-			}
-			if needsLink && matched.banID > 0 {
-				d.linkWatchBanObservedIdentity(matched.banID, userID, deviceID, tokenHash)
 			}
 			return true
 		}
@@ -1148,10 +1609,11 @@ func (d *DB) getWatchHistoryStatsAt(filter WatchHistoryStatsFilter, now time.Tim
 		args = append(args, filter.SiteID)
 	}
 
+	d.flushDynamicObservationsIfSmall()
 	d.watchHistoryWriteMu.RLock()
 	// #nosec G202 -- conditions contains only fixed SQL fragments; all values are bound parameters.
-	rows, err := d.db.Query(`SELECT ws.site_id, s.name, s.target_url, COALESCE(whs.source_address,''),
-		ws.media_item_id, ws.started_at_ms, ws.last_seen_at_ms, ws.stopped_at_ms, ws.completed, ws.position_ticks, ws.runtime_ticks, ws.watched_ms,
+	rows, err := d.db.Query(`SELECT ws.site_id, ws.session_hash, s.name, s.target_url, COALESCE(whs.source_address,''),
+		ws.media_item_id, ws.started_at_ms, ws.last_seen_at_ms, ws.stopped_at_ms, ws.client_stop_requested_at_ms, ws.client_stop_outcome, ws.completed, ws.position_ticks, ws.runtime_ticks, ws.watched_ms,
 		COALESCE(NULLIF(ws.user_name, ''), su.user_name, ''), ws.device_id
 		FROM watch_sessions ws
 		JOIN media_items mi ON mi.id=ws.media_item_id
@@ -1184,15 +1646,25 @@ func (d *DB) getWatchHistoryStatsAt(filter WatchHistoryStatsFilter, now time.Tim
 
 	byUser := make(map[string]*userAgg)
 	for rows.Next() {
-		var siteID, mediaItemID, startedAtMS, lastSeenAtMS, stoppedAtMS, positionTicks, runtimeTicks, watchedMS int64
+		var siteID, mediaItemID, startedAtMS, lastSeenAtMS, stoppedAtMS, clientStopRequestedAtMS, positionTicks, runtimeTicks, watchedMS int64
 		var completed int
-		var siteName, targetURL, sourceAddr, userName, deviceID string
-		if err := rows.Scan(&siteID, &siteName, &targetURL, &sourceAddr,
-			&mediaItemID, &startedAtMS, &lastSeenAtMS, &stoppedAtMS, &completed, &positionTicks, &runtimeTicks, &watchedMS,
+		var sessionHash, siteName, targetURL, sourceAddr, clientStopOutcome, userName, deviceID string
+		if err := rows.Scan(&siteID, &sessionHash, &siteName, &targetURL, &sourceAddr,
+			&mediaItemID, &startedAtMS, &lastSeenAtMS, &stoppedAtMS, &clientStopRequestedAtMS, &clientStopOutcome, &completed, &positionTicks, &runtimeTicks, &watchedMS,
 			&userName, &deviceID); err != nil {
 			return WatchHistoryStatsResponse{}, err
 		}
-		_ = siteID
+		entry := WatchHistoryEntry{
+			SiteID:                  siteID,
+			sessionHash:             sessionHash,
+			LastSeenAtMS:            lastSeenAtMS,
+			StoppedAtMS:             stoppedAtMS,
+			ClientStopRequestedAtMS: clientStopRequestedAtMS,
+			ClientStopOutcome:       clientStopOutcome,
+		}
+		if d.watchHistoryStops != nil {
+			d.watchHistoryStops.overlay(&entry)
+		}
 		display, norm := normalizeWatchBanUserName(userName)
 		canBan := true
 		if norm == "" {
@@ -1233,7 +1705,7 @@ func (d *DB) getWatchHistoryStatsAt(filter WatchHistoryStatsFilter, now time.Tim
 			agg.lastSeenAtMS = lastSeenAtMS
 		}
 		agg.watchedSeconds += watchSessionWatchedSeconds(watchedMS, startedAtMS, lastSeenAtMS, positionTicks, runtimeTicks, completed == 1)
-		if stoppedAtMS == 0 && completed == 0 && lastSeenAtMS >= activeCutoffMS {
+		if entry.StoppedAtMS == 0 && completed == 0 && entry.LastSeenAtMS >= activeCutoffMS && !watchHistoryEntryHasStopIntent(entry) {
 			agg.activeCount++
 		}
 	}
@@ -1329,6 +1801,11 @@ func (d *DB) getWatchHistoryStatsAt(filter WatchHistoryStatsFilter, now time.Tim
 }
 
 func watchSessionWatchedSeconds(watchedMS, startedAtMS, lastSeenAtMS, positionTicks, runtimeTicks int64, completed bool) int64 {
+	if watchedMS < 0 {
+		// Explicitly tracked session with zero active playback duration (for
+		// example opened/resumed and left paused); never fall back to wall span.
+		return 0
+	}
 	if watchedMS > 0 {
 		return watchedMS / 1000
 	}

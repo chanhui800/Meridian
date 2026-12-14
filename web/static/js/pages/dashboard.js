@@ -7,6 +7,8 @@ let dashboardSecondaryPromise = null;
 let dashboardTrendAbortController = null;
 let dashboardSecondaryRefreshTimer = null;
 let dashboardTrendRefreshTimer = null;
+let dashboardVisibilityUnsub = null;
+let dashboardLastSecondaryRefreshMS = 0;
 let dashboardTrendThemeObserver = null;
 let dashboardTrendChartInstance = null;
 let dashboardTrendState = { siteId: 'all', range: 'realtime', customStart: '', customEnd: '' };
@@ -143,12 +145,22 @@ function setupDashboardTrendControls() {
       dashboardSetCustomError('');
       dashboardSyncRangeButtons();
       if (value === 'custom') {
+        if (dashboardTrendAbortController) {
+          dashboardTrendAbortController.abort();
+          dashboardTrendAbortController = null;
+        }
+        if (dashboardRealtimeRecoveryAbortController) {
+          dashboardRealtimeRecoveryAbortController.abort();
+          dashboardRealtimeRecoveryAbortController = null;
+        }
+        const loading = document.getElementById('console-trend-loading');
+        if (loading) loading.hidden = true;
         const startInput = document.getElementById('dashboard-trend-start');
         const endInput = document.getElementById('dashboard-trend-end');
         if (startInput && endInput && (!startInput.value || !endInput.value)) {
           const def = dashboardDefaultCustomRange();
-          startInput.value = dashboardTrendState.customStart || def.start;
-          endInput.value = dashboardTrendState.customEnd || def.end;
+          if (!startInput.value) startInput.value = dashboardTrendState.customStart || def.start;
+          if (!endInput.value) endInput.value = dashboardTrendState.customEnd || def.end;
         }
         return;
       }
@@ -242,6 +254,24 @@ function setupDashboardConsoleControls() {
   }, true);
 }
 
+function mergeDashboardSiteLive(site, live, speed) {
+  const { _liveSpeed, ...base } = site;
+  const merged = {
+    ...base,
+    ...live,
+    agent_runtime: live.agent_runtime === true,
+    agent_node_id: Number(live.agent_node_id || 0),
+    agent_sampled_at_ms: Number(live.agent_sampled_at_ms || 0),
+    agent_received_at_ms: Number(live.agent_received_at_ms || 0),
+    agent_rate_received_at_ms: Number(live.agent_rate_received_at_ms || 0),
+    agent_rate_valid: live.agent_rate_valid === true,
+    agent_download_bps: Number(live.agent_download_bps || 0),
+    agent_upload_bps: Number(live.agent_upload_bps || 0),
+  };
+  if (speed) merged._liveSpeed = speed;
+  return merged;
+}
+
 function dashboardUpdateConsoleRates() {
   const downEl = document.getElementById('console-current-download');
   const upEl = document.getElementById('console-current-upload');
@@ -251,10 +281,7 @@ function dashboardUpdateConsoleRates() {
     if (!site.running) return;
     runningCount++;
     const speed = site._liveSpeed;
-    const gaugeReceived = Number(site.agent_rate_received_at_ms || site.agent_received_at_ms || 0);
-    const snapshotMS = dashboardLastSnapshotMS || Date.now();
-    const agentGaugeUnavailable = Number(site.agent_received_at_ms || 0) > 0 &&
-      (site.agent_rate_valid !== true || gaugeReceived <= 0 || snapshotMS < gaugeReceived || snapshotMS - gaugeReceived > 6000);
+    const agentGaugeUnavailable = dashboardSiteRateUnavailable(site);
     if (!speed || agentGaugeUnavailable) {
       unavailableCount++;
       return;
@@ -455,6 +482,37 @@ function reconcileDashboardTrendSiteSelection() {
   return true;
 }
 
+const DASHBOARD_LIVE_TELEMETRY_FIELDS = [
+  '_liveSpeed',
+  'running',
+  'monthly_traffic',
+  'traffic_used',
+  'agent_runtime',
+  'agent_node_id',
+  'agent_sampled_at_ms',
+  'agent_received_at_ms',
+  'agent_rate_received_at_ms',
+  'agent_rate_valid',
+  'agent_download_bps',
+  'agent_upload_bps',
+  'cache_size_bytes',
+];
+
+function dashboardBootstrapSnapshotIsStale(snapshot) {
+  if (!snapshot) {
+    return dashboardRealtimeRevision > 0 || dashboardLastSnapshotMS > 0;
+  }
+  const metadata = dashboardRealtimeMetadata(snapshot);
+  if (!metadata && dashboardRealtimeProtocolObserved) return true;
+  if (metadata) {
+    if (dashboardRealtimeRetiredEpochs.has(metadata.epoch)) return true;
+    if (dashboardRealtimeEpoch === metadata.epoch && metadata.revision < dashboardRealtimeRevision) return true;
+  }
+  const generatedAt = Number(snapshot.generated_at_ms || 0);
+  if (generatedAt > 0 && generatedAt < dashboardLastSnapshotMS) return true;
+  return false;
+}
+
 async function loadDashboardBootstrap() {
   if (dashboardBootstrapPromise) return dashboardBootstrapPromise;
   const loadError = document.getElementById('console-bootstrap-error');
@@ -463,11 +521,20 @@ async function loadDashboardBootstrap() {
   const signal = dashboardBootstrapAbortController.signal;
   dashboardBootstrapPromise = API.dashboardBootstrap(signal).then(data => {
     if (signal.aborted || !data || Router.current !== 'dashboard') return data;
-    const currentSites = new Map(dashboardSites.map(site => [Number(site.id), site]));
+    const prevByID = new Map(dashboardSites.map(site => [Number(site.id), site]));
+    const preserveLiveTelemetry = dashboardBootstrapSnapshotIsStale(data.snapshot);
     dashboardSites = Array.isArray(data.sites) ? data.sites.map(site => {
-      const current = currentSites.get(Number(site.id));
-      const speed = dashboardLiveSpeeds.get(Number(site.id)) || current?._liveSpeed;
-      return speed ? { ...site, _liveSpeed: speed } : site;
+      const siteID = Number(site.id);
+      const current = prevByID.get(siteID);
+      const merged = { ...site };
+      if (preserveLiveTelemetry && current) {
+        for (const field of DASHBOARD_LIVE_TELEMETRY_FIELDS) {
+          if (current[field] !== undefined) merged[field] = current[field];
+        }
+      }
+      const speed = dashboardLiveSpeeds.get(siteID) || current?._liveSpeed;
+      if (speed) merged._liveSpeed = speed;
+      return merged;
     }) : [];
     dashboardSitesInitialized = true;
     const selectionReset = reconcileDashboardTrendSiteSelection();
@@ -1012,23 +1079,35 @@ async function loadDashboardTrends() {
     dashboardRealtimeRecoveryAbortController.abort();
     dashboardRealtimeRecoveryAbortController = null;
   }
-  dashboardTrendAbortController = dashboardCreateAbortController();
-  const signal = dashboardTrendAbortController.signal;
   const loadError = document.getElementById('console-trend-load-error');
   const loading = document.getElementById('console-trend-loading');
   if (loadError) loadError.hidden = true;
+  if (dashboardTrendState.range === 'custom' && (!dashboardTrendState.customStart || !dashboardTrendState.customEnd)) {
+    if (loading) loading.hidden = true;
+    const startInput = document.getElementById('dashboard-trend-start');
+    const endInput = document.getElementById('dashboard-trend-end');
+    if (startInput && endInput && (!startInput.value || !endInput.value)) {
+      const def = dashboardDefaultCustomRange();
+      startInput.value = dashboardTrendState.customStart || def.start;
+      endInput.value = dashboardTrendState.customEnd || def.end;
+    }
+    return;
+  }
+  dashboardTrendAbortController = dashboardCreateAbortController();
+  const signal = dashboardTrendAbortController.signal;
   if (loading) loading.hidden = Boolean(dashboardTrendData);
   const requestedEpoch = dashboardRealtimeEpoch;
   const requestedKey = String(dashboardTrendState.siteId || 'all');
+  const requestedRange = dashboardTrendState.range;
   try {
     const data = await API.dashboardTrends(
       dashboardTrendState.siteId,
-      dashboardTrendState.range,
+      requestedRange,
       dashboardTrendState.customStart,
       dashboardTrendState.customEnd,
       signal,
     );
-    if (signal.aborted || !data || Router.current !== 'dashboard') return;
+    if (signal.aborted || !data || Router.current !== 'dashboard' || dashboardTrendState.range !== requestedRange) return;
     if (typeof meridianSetTimezoneOffset === 'function') meridianSetTimezoneOffset(data.timezone_offset_minutes);
     const timezone = document.getElementById('dashboard-trend-timezone');
     if (timezone && typeof meridianTimezoneLabel === 'function') timezone.textContent = meridianTimezoneLabel(data.timezone_offset_minutes);
@@ -1037,10 +1116,10 @@ async function loadDashboardTrends() {
     if (dashboardTrendState.customStart || dashboardTrendState.customEnd) {
       if (startInput && !startInput.value && dashboardTrendState.customStart) startInput.value = dashboardTrendState.customStart;
       if (endInput && !endInput.value && dashboardTrendState.customEnd) endInput.value = dashboardTrendState.customEnd;
-    } else {
+    } else if (startInput && endInput && (!startInput.value || !endInput.value)) {
       const customDefault = dashboardDefaultCustomRange();
-      if (startInput) startInput.value = customDefault.start;
-      if (endInput) endInput.value = customDefault.end;
+      if (!startInput.value) startInput.value = customDefault.start;
+      if (!endInput.value) endInput.value = customDefault.end;
     }
     if (!dashboardMergeServerRealtimePoints(data, requestedEpoch, requestedKey)) return;
     dashboardTrendData = data;
@@ -1054,7 +1133,7 @@ async function loadDashboardTrends() {
     renderDashboardTrendChart();
   } catch (error) {
     if (error && error.name === 'AbortError') return;
-    if (signal.aborted || Router.current !== 'dashboard') return;
+    if (signal.aborted || Router.current !== 'dashboard' || dashboardTrendState.range !== requestedRange) return;
     console.warn('Dashboard trends load error', error);
     if (loadError) loadError.hidden = false;
   } finally {
@@ -1239,6 +1318,8 @@ function updateDashboardSiteSpeeds(liveSites, snapshotMS, billingModeOverride) {
     const sourceTimestamp = Number(site.sampled_at_ms || snapshotValue || Date.now());
     const running = site.running === undefined ? true : site.running === true;
     const fresh = running && sourceTimestamp > 0 && (snapshotValue <= 0 || (sourceTimestamp <= snapshotValue + 5000 && snapshotValue - sourceTimestamp <= freshnessWindowMS));
+    const gaugeReceivedAt = Number(site.agent_rate_received_at_ms || site.agent_received_at_ms || 0);
+    const hasAgentGauge = gaugeReceivedAt > 0;
     const current = {
       trafficUsed: Number(site.monthly_traffic != null ? site.monthly_traffic : (site.traffic_used || 0)),
       bytesIn: Number(site.cumulative_bytes_in != null ? site.cumulative_bytes_in : (site.bytes_in || site.bytes_in_total || 0)),
@@ -1247,10 +1328,14 @@ function updateDashboardSiteSpeeds(liveSites, snapshotMS, billingModeOverride) {
       timestamp: sourceTimestamp,
       running,
       fresh,
+      agentRuntime: site.agent_runtime === true || hasAgentGauge,
+      agentNodeID: Number(site.agent_node_id || 0),
     };
     const previous = dashboardSpeedSamples.get(siteID);
-    const gaugeReceivedAt = Number(site.agent_rate_received_at_ms || 0);
-    const hasAgentGauge = gaugeReceivedAt > 0 || Number(site.agent_received_at_ms || 0) > 0;
+    const sourceChanged = Boolean(previous) && (
+      current.agentRuntime !== Boolean(previous.agentRuntime) ||
+      (current.agentRuntime && current.agentNodeID !== Number(previous.agentNodeID || 0))
+    );
     if (!previous) {
       dashboardLiveSpeeds.set(siteID, { down: 0, up: 0 });
       changedSiteIDs.add(siteID);
@@ -1263,6 +1348,11 @@ function updateDashboardSiteSpeeds(liveSites, snapshotMS, billingModeOverride) {
         trendDeltas.set(siteID, { bytesIn: 0, bytesOut: 0, requests: 0 });
       }
       dashboardLiveSpeeds.set(siteID, { down: 0, up: 0 });
+    } else if (sourceChanged) {
+      dashboardLiveSpeeds.set(siteID, { down: 0, up: 0 });
+      changedSiteIDs.add(siteID);
+      rateSamples.set(String(siteID), { download_bps: 0, upload_bps: 0 });
+      trendDeltas.set(siteID, { bytesIn: 0, bytesOut: 0, requests: 0 });
     } else if (current.timestamp > previous.timestamp) {
       changedSiteIDs.add(siteID);
       const recovering = previous.running !== true || previous.fresh !== true;
@@ -1294,7 +1384,7 @@ function updateDashboardSiteSpeeds(liveSites, snapshotMS, billingModeOverride) {
     }
     if (hasAgentGauge) {
       const gaugeFresh = site.agent_rate_valid === true && gaugeReceivedAt > 0 &&
-        (snapshotValue <= 0 || (snapshotValue >= gaugeReceivedAt && snapshotValue - gaugeReceivedAt <= 6000));
+        (snapshotValue <= 0 || (snapshotValue - gaugeReceivedAt >= -500 && snapshotValue - gaugeReceivedAt <= 6000));
       const measuredDown = Number(site.agent_download_bps || 0);
       const measuredUp = Number(site.agent_upload_bps || 0);
       const down = gaugeFresh && Number.isFinite(measuredDown) && measuredDown >= 0 ? measuredDown : 0;
@@ -1303,7 +1393,7 @@ function updateDashboardSiteSpeeds(liveSites, snapshotMS, billingModeOverride) {
       changedSiteIDs.add(siteID);
       rateSamples.set(String(siteID), { download_bps: down, upload_bps: up });
     }
-    if (!previous || current.timestamp >= previous.timestamp) dashboardSpeedSamples.set(siteID, current);
+    if (!previous || sourceChanged || current.timestamp >= previous.timestamp) dashboardSpeedSamples.set(siteID, current);
     const speed = dashboardLiveSpeeds.get(siteID) || { down: 0, up: 0 };
     dashboardLatestRatesBySite.set(siteID, { down: speed.down || 0, up: speed.up || 0, sampledAt: current.timestamp, running: current.running, fresh: current.fresh });
   }
@@ -1344,12 +1434,7 @@ function updateDashboardSiteSpeeds(liveSites, snapshotMS, billingModeOverride) {
       const siteID = Number(site.id);
       const live = liveMap.get(siteID);
       if (!live) return site;
-      const speed = dashboardLiveSpeeds.get(siteID);
-      if (!speed) {
-        const { _liveSpeed, ...siteWithoutSpeed } = site;
-        return { ...siteWithoutSpeed, ...live };
-      }
-      return { ...site, ...live, _liveSpeed: speed };
+      return mergeDashboardSiteLive(site, live, dashboardLiveSpeeds.get(siteID));
     });
     renderDashboardTableRows();
     return;
@@ -1429,12 +1514,7 @@ function updateDashboardSiteSpeeds(liveSites, snapshotMS, billingModeOverride) {
     const siteID = Number(site.id);
     const live = liveMap.get(siteID);
     if (!live) return site;
-    const speed = dashboardLiveSpeeds.get(siteID);
-    if (!speed) {
-      const { _liveSpeed, ...siteWithoutSpeed } = site;
-      return { ...siteWithoutSpeed, ...live };
-    }
-    return { ...site, ...live, _liveSpeed: speed };
+    return mergeDashboardSiteLive(site, live, dashboardLiveSpeeds.get(siteID));
   });
   renderDashboardTableRows();
 }
@@ -1595,9 +1675,12 @@ function dashboardTableStructureSignature(sites) {
 }
 
 function dashboardSiteRateUnavailable(s) {
-  return Number(s.agent_received_at_ms || 0) > 0 &&
-    (s.agent_rate_valid !== true || (dashboardLastSnapshotMS > 0 &&
-      dashboardLastSnapshotMS - Number(s.agent_rate_received_at_ms || s.agent_received_at_ms || 0) > 6000));
+  const received = Number(s.agent_received_at_ms || 0);
+  if (received <= 0) return false;
+  const gaugeReceived = Number(s.agent_rate_received_at_ms || received || 0);
+  const snapshotMS = dashboardLastSnapshotMS || Date.now();
+  return s.agent_rate_valid !== true || gaugeReceived <= 0 ||
+    snapshotMS - gaugeReceived < -500 || snapshotMS - gaugeReceived > 6000;
 }
 
 function updateDashboardTableRowsInPlace(tbody, visible) {
@@ -1743,17 +1826,38 @@ function refreshDashboardSecondary() {
 function startDashboardRefreshTimers() {
   if (dashboardSecondaryRefreshTimer) clearInterval(dashboardSecondaryRefreshTimer);
   if (dashboardTrendRefreshTimer) clearInterval(dashboardTrendRefreshTimer);
+  if (dashboardVisibilityUnsub) dashboardVisibilityUnsub();
+  dashboardLastSecondaryRefreshMS = Date.now();
   dashboardSecondaryRefreshTimer = setInterval(() => {
-    if (Router.current === 'dashboard') void refreshDashboardSecondary();
+    if (Router.current !== 'dashboard') return;
+    if (typeof meridianIsPageHidden === 'function' && meridianIsPageHidden()) return;
+    dashboardLastSecondaryRefreshMS = Date.now();
+    void refreshDashboardSecondary();
   }, 60000);
   dashboardTrendRefreshTimer = setInterval(() => {
-    if (Router.current === 'dashboard' && dashboardTrendState.range === 'realtime') void loadDashboardTrends();
+    if (Router.current !== 'dashboard' || dashboardTrendState.range !== 'realtime') return;
+    if (typeof meridianIsPageHidden === 'function' && meridianIsPageHidden()) return;
+    void loadDashboardTrends();
   }, 15000);
+  dashboardVisibilityUnsub = typeof meridianOnPageVisible === 'function'
+    ? meridianOnPageVisible(() => {
+      if (Router.current !== 'dashboard') return;
+      if (dashboardTrendState.range === 'realtime') void loadDashboardTrends();
+      if (Date.now() - dashboardLastSecondaryRefreshMS >= 30000) {
+        dashboardLastSecondaryRefreshMS = Date.now();
+        void refreshDashboardSecondary();
+      }
+    })
+    : null;
 }
 
 function stopDashboardRefreshTimers() {
   if (dashboardSecondaryRefreshTimer) clearInterval(dashboardSecondaryRefreshTimer);
   if (dashboardTrendRefreshTimer) clearInterval(dashboardTrendRefreshTimer);
+  if (dashboardVisibilityUnsub) {
+    dashboardVisibilityUnsub();
+    dashboardVisibilityUnsub = null;
+  }
   dashboardSecondaryRefreshTimer = null;
   dashboardTrendRefreshTimer = null;
 }

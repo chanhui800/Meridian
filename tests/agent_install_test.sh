@@ -32,6 +32,7 @@ echo '=== agent-install.sh: init system structure ==='
 
 echo '[1] init detection covers systemd and OpenRC, and names both on refusal'
 assert_present "init_system='systemd'" 'systemd is not detected'
+assert_present '/run/systemd/system' 'systemd detection does not verify /run/systemd/system'
 assert_present "init_system='openrc'" 'OpenRC is not detected'
 assert_present 'command -v openrc' 'OpenRC is not probed by command name'
 assert_present 'command -v rc-service' 'rc-service is not probed'
@@ -193,7 +194,7 @@ STUB
 chmod 0755 "$download_fixture/tools/"*
 for download_scenario in public protected redirect; do
     scenario_root="$download_fixture/$download_scenario"
-    mkdir -p "$scenario_root/state" "$scenario_root/tokens" "$scenario_root/bin" "$scenario_root/tmp" "$scenario_root/services"
+    mkdir -p "$scenario_root/state" "$scenario_root/tokens" "$scenario_root/bin" "$scenario_root/tmp" "$scenario_root/services" "$scenario_root/systemd-runtime"
     printf '#!/bin/sh\nexit 0\n' > "$scenario_root/payload"
     printf 'old binary\n' > "$scenario_root/bin/meridian-agent"
     printf '{"node_guid":"synthetic-node","agent_token":"synthetic-agent-credential"}\n' > "$scenario_root/state/state.json"
@@ -206,6 +207,7 @@ for download_scenario in public protected redirect; do
     scenario_sha=$(sha256sum "$scenario_root/payload" | awk '{print $1}')
     scenario_code=0
     AGENT_TEST_ROOT="$scenario_root" AGENT_TEST_SCENARIO="$download_scenario" AGENT_TEST_SHA="$scenario_sha" \
+        MERIDIAN_SYSTEMD_RUNTIME_DIR="$scenario_root/systemd-runtime" \
         PATH="$download_fixture/tools:$PATH" TMPDIR="$scenario_root/tmp" \
         sh "$scenario_root/installer.sh" -e https://controller.example.test/base -t synthetic-enrollment-credential \
         > "$scenario_root/run.log" 2>&1 || scenario_code=$?
@@ -219,5 +221,17 @@ for download_scenario in public protected redirect; do
         cmp -s "$scenario_root/payload" "$scenario_root/bin/meridian-agent" || fail "downloaded binary was not installed: $download_scenario"
     fi
 done
+
+echo '[10] systemctl without /run/systemd/system does not select systemd'
+inactive_systemd_root="$download_fixture/inactive-systemd"
+mkdir -p "$inactive_systemd_root/tmp"
+inactive_code=0
+MERIDIAN_SYSTEMD_RUNTIME_DIR="$inactive_systemd_root/missing-runtime" \
+    PATH="$download_fixture/tools:/usr/bin:/bin" TMPDIR="$inactive_systemd_root/tmp" \
+    sh "$download_fixture/public/installer.sh" -e https://controller.example.test/base -t synthetic-enrollment-credential \
+    > "$inactive_systemd_root/run.log" 2>&1 || inactive_code=$?
+[ "$inactive_code" -ne 0 ] || fail 'installer accepted systemd without /run/systemd/system'
+grep -Fq 'supports systemd and OpenRC only' "$inactive_systemd_root/run.log" \
+    || fail 'installer did not report unsupported init when /run/systemd/system is absent'
 
 echo 'agent installer structure tests passed'

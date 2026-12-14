@@ -4,6 +4,7 @@ package main
 
 import (
 	"testing"
+	"time"
 )
 
 // TestEdgeCounterWindowsAggregate exercises the real IP Helper API path so a
@@ -32,6 +33,11 @@ func TestEdgeCounterWindowsAggregate(t *testing.T) {
 	}
 	epoch := edgeCounterEpoch(edgeWindowsInterfaceName)
 	if epoch == "" || epoch == "unknown:"+edgeWindowsInterfaceName {
-		t.Fatalf("edgeCounterEpoch = %q, want a boot-tick based epoch", epoch)
+		t.Fatalf("edgeCounterEpoch = %q, want a boot-session epoch", epoch)
+	}
+	time.Sleep(25 * time.Millisecond)
+	epochAgain := edgeCounterEpoch(edgeWindowsInterfaceName)
+	if epochAgain != epoch {
+		t.Fatalf("edgeCounterEpoch drifted across calls: %q -> %q", epoch, epochAgain)
 	}
 }

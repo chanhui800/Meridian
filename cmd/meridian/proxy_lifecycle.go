@@ -166,14 +166,17 @@ func (pm *ProxyManager) flushProxyTraffic(inst *ProxyInstance) error {
 // transaction commits, and all counters are restored verbatim on any error.
 func (pm *ProxyManager) flushProxyTrafficLocked(inst *ProxyInstance) error {
 	in := inst.trafficBytesIn().Swap(0)
-	out := inst.trafficBytesOut().Swap(0)
+	proxiedOut := inst.trafficBytesOut().Swap(0)
+	cacheOut := inst.trafficCacheBytesOut().Swap(0)
 	requests := inst.trafficPendingRequests().Swap(0)
-	if in == 0 && out == 0 && requests == 0 {
+	if in == 0 && proxiedOut == 0 && cacheOut == 0 && requests == 0 {
 		return nil
 	}
-	if err := pm.database.addTrafficWithRequests(inst.Site.ID, in, out, requests); err != nil {
+	out := saturatingAddInt64(proxiedOut, cacheOut)
+	if err := pm.database.addTrafficWithRequestsAndCache(inst.Site.ID, in, out, cacheOut, requests); err != nil {
 		inst.trafficBytesIn().Add(in)
-		inst.trafficBytesOut().Add(out)
+		inst.trafficBytesOut().Add(proxiedOut)
+		inst.trafficCacheBytesOut().Add(cacheOut)
 		inst.trafficPendingRequests().Add(requests)
 		return err
 	}
@@ -184,14 +187,16 @@ func (pm *ProxyManager) flushProxyTrafficLocked(inst *ProxyInstance) error {
 	inst.persistedTraffic.Store(saturatingAddInt64(inst.persistedTraffic.Load(), delta))
 	inst.persistedBytesIn.Store(saturatingAddInt64(inst.persistedBytesIn.Load(), in))
 	inst.persistedBytesOut.Store(saturatingAddInt64(inst.persistedBytesOut.Load(), out))
+	inst.persistedCacheBytesOut.Store(saturatingAddInt64(inst.persistedCacheBytesOut.Load(), cacheOut))
 	inst.Site.TrafficUsed = saturatingAddInt64(inst.Site.TrafficUsed, delta)
 	inst.Site.TrafficUsedIn = saturatingAddInt64(inst.Site.TrafficUsedIn, in)
 	inst.Site.TrafficUsedOut = saturatingAddInt64(inst.Site.TrafficUsedOut, out)
+	inst.Site.TrafficUsedCacheOut = saturatingAddInt64(inst.Site.TrafficUsedCacheOut, cacheOut)
 	settings := pm.database.currentSystemSettings()
 	cycleStart := trafficCycleStart(time.Now(), settings.TrafficResetDay, timezoneLocation(settings.ScheduleTimezone))
 	cycleMode := trafficBillingModeLabel(settings.TrafficBillingMode)
 	if !inst.trafficCycleAuthoritative && inst.trafficCycleMode == cycleMode && inst.trafficCycleStart.Equal(cycleStart) {
-		inst.trafficCycleUsage = saturatingAddInt64(inst.trafficCycleUsage, trafficBillableBytes(cycleMode, in, out))
+		inst.trafficCycleUsage = saturatingAddInt64(inst.trafficCycleUsage, trafficBillableBytesWithCache(cycleMode, in, out, cacheOut))
 	}
 	if generation := inst.trafficFlushGeneration(); generation != nil {
 		generation.Add(1)
@@ -201,8 +206,9 @@ func (pm *ProxyManager) flushProxyTrafficLocked(inst *ProxyInstance) error {
 
 // currentTrafficCycleUsage returns one consistent view of the persisted and
 // pending usage for the active billing cycle. The persisted portion is loaded
-// once per reset boundary or billing-mode change, then advanced by successful
-// traffic flushes while trafficMu prevents a swap/query race.
+// once per reset boundary, billing-mode change, or remote Agent traffic commit,
+// then advanced by successful traffic flushes while trafficMu prevents a
+// swap/query race.
 func (pm *ProxyManager) currentTrafficCycleUsage(inst *ProxyInstance, now time.Time) (int64, error) {
 	inst.trafficMu.Lock()
 	defer inst.trafficMu.Unlock()
@@ -210,20 +216,26 @@ func (pm *ProxyManager) currentTrafficCycleUsage(inst *ProxyInstance, now time.T
 	// billing mode, and persisted baseline. Never replace those values with the
 	// Agent's local in-memory database defaults.
 	if inst.trafficCycleAuthoritative && (inst.trafficCycleMode == trafficBillingModeOutbound || inst.trafficCycleMode == trafficBillingModeBidirectional) {
+		totalCumOut, cumCacheOut := inst.totalCumulativeOut()
 		localIn := inst.trafficCumulativeIn().Load() - inst.trafficAckedCumulativeIn
-		localOut := inst.trafficCumulativeOut().Load() - inst.trafficAckedCumulativeOut
+		localOut := totalCumOut - inst.trafficAckedCumulativeOut
+		localCacheOut := cumCacheOut - inst.trafficAckedCumulativeCacheOut
 		if localIn < 0 {
 			localIn = inst.trafficCumulativeIn().Load()
 		}
 		if localOut < 0 {
-			localOut = inst.trafficCumulativeOut().Load()
+			localOut = totalCumOut
 		}
-		return saturatingAddInt64(inst.trafficCycleUsage, trafficBillableBytes(inst.trafficCycleMode, localIn, localOut)), nil
+		if localCacheOut < 0 {
+			localCacheOut = cumCacheOut
+		}
+		return saturatingAddInt64(inst.trafficCycleUsage, trafficBillableBytesWithCache(inst.trafficCycleMode, localIn, localOut, localCacheOut)), nil
 	}
 	settings := pm.database.currentSystemSettings()
 	cycleStart := trafficCycleStart(now, settings.TrafficResetDay, timezoneLocation(settings.ScheduleTimezone))
 	cycleMode := trafficBillingModeLabel(settings.TrafficBillingMode)
-	if inst.trafficCycleMode != cycleMode || !inst.trafficCycleStart.Equal(cycleStart) {
+	nodeGen := pm.database.nodeTrafficCommitGeneration()
+	if inst.trafficCycleMode != cycleMode || !inst.trafficCycleStart.Equal(cycleStart) || inst.trafficCycleNodeGen != nodeGen {
 		persisted, err := pm.database.SumTrafficSinceForSite(inst.Site.ID, cycleStart, cycleMode)
 		if err != nil {
 			return 0, err
@@ -231,10 +243,14 @@ func (pm *ProxyManager) currentTrafficCycleUsage(inst *ProxyInstance, now time.T
 		inst.trafficCycleStart = cycleStart
 		inst.trafficCycleMode = cycleMode
 		inst.trafficCycleUsage = persisted
+		inst.trafficCycleNodeGen = nodeGen
+		totalCumOut, cumCacheOut := inst.totalCumulativeOut()
 		inst.trafficAckedCumulativeIn = inst.trafficCumulativeIn().Load()
-		inst.trafficAckedCumulativeOut = inst.trafficCumulativeOut().Load()
+		inst.trafficAckedCumulativeOut = totalCumOut
+		inst.trafficAckedCumulativeCacheOut = cumCacheOut
 	}
-	return saturatingAddInt64(inst.trafficCycleUsage, trafficBillableBytes(cycleMode, inst.trafficBytesIn().Load(), inst.trafficBytesOut().Load())), nil
+	pendingOut, pendingCacheOut := inst.totalPendingBytesOut()
+	return saturatingAddInt64(inst.trafficCycleUsage, trafficBillableBytesWithCache(cycleMode, inst.trafficBytesIn().Load(), pendingOut, pendingCacheOut)), nil
 }
 
 func (inst *ProxyInstance) persistedDirections() (int64, int64) {
@@ -243,6 +259,26 @@ func (inst *ProxyInstance) persistedDirections() (int64, int64) {
 		return legacyTrafficDirections(inst.persistedTraffic.Load())
 	}
 	return in, out
+}
+
+func (inst *ProxyInstance) mergedPersistedDirectionsWithCache(site Site) (int64, int64, int64) {
+	instIn, instOut := inst.persistedDirections()
+	instCacheOut := inst.persistedCacheBytesOut.Load()
+	dbIn, dbOut := siteTrafficDirections(site)
+	dbCacheOut := site.TrafficUsedCacheOut
+	instTotal := saturatingAddInt64(instIn, instOut)
+	dbTotal := saturatingAddInt64(dbIn, dbOut)
+	if dbTotal > instTotal || (dbTotal == instTotal && (site.TrafficUsedIn > 0 || site.TrafficUsedOut > 0) && inst.persistedBytesIn.Load() == 0 && inst.persistedBytesOut.Load() == 0) {
+		// DB has newer persisted traffic (for example committed by an Edge Agent)
+		// or exact directional columns where inst only held a legacy total.
+		// Catch inst up under trafficMu so subsequent local flushes build on it.
+		inst.persistedTraffic.Store(dbTotal)
+		inst.persistedBytesIn.Store(dbIn)
+		inst.persistedBytesOut.Store(dbOut)
+		inst.persistedCacheBytesOut.Store(dbCacheOut)
+		return dbIn, dbOut, dbCacheOut
+	}
+	return instIn, instOut, instCacheOut
 }
 
 // sameTrafficMinute reports whether a persisted recorded_at value falls in the
@@ -279,17 +315,26 @@ func sameTrafficMinute(recordedAt string, now time.Time) bool {
 // current local wall minute stamped as UTC, exactly the representation the next
 // addTraffic row will carry after the driver re-serializes it, with ID 0.
 func mergePendingIntoLogs(logs []TrafficLog, siteID, pendingIn, pendingOut, pendingRequests int64) []TrafficLog {
-	return mergePendingIntoLogsAt(logs, siteID, pendingIn, pendingOut, pendingRequests, time.Now())
+	return mergePendingIntoLogsWithCacheAt(logs, siteID, pendingIn, pendingOut, 0, pendingRequests, time.Now())
+}
+
+func mergePendingIntoLogsWithCache(logs []TrafficLog, siteID, pendingIn, pendingOut, pendingCacheOut, pendingRequests int64) []TrafficLog {
+	return mergePendingIntoLogsWithCacheAt(logs, siteID, pendingIn, pendingOut, pendingCacheOut, pendingRequests, time.Now())
 }
 
 func mergePendingIntoLogsAt(logs []TrafficLog, siteID, pendingIn, pendingOut, pendingRequests int64, now time.Time) []TrafficLog {
-	if pendingIn == 0 && pendingOut == 0 && pendingRequests == 0 {
+	return mergePendingIntoLogsWithCacheAt(logs, siteID, pendingIn, pendingOut, 0, pendingRequests, now)
+}
+
+func mergePendingIntoLogsWithCacheAt(logs []TrafficLog, siteID, pendingIn, pendingOut, pendingCacheOut, pendingRequests int64, now time.Time) []TrafficLog {
+	if pendingIn == 0 && pendingOut == 0 && pendingCacheOut == 0 && pendingRequests == 0 {
 		return logs
 	}
 	for i := range logs {
 		if sameTrafficMinute(logs[i].RecordedAt, now) {
 			logs[i].BytesIn += pendingIn
 			logs[i].BytesOut += pendingOut
+			logs[i].CacheBytesOut += pendingCacheOut
 			logs[i].Requests += pendingRequests
 			if logs[i].RecordedAtMS <= 0 {
 				logs[i].RecordedAtMS = trafficWallClockMillis(logs[i].RecordedAt)
@@ -299,13 +344,14 @@ func mergePendingIntoLogsAt(logs []TrafficLog, siteID, pendingIn, pendingOut, pe
 	}
 	nowLocal := now.In(time.Local)
 	return append(logs, TrafficLog{
-		ID:           0,
-		SiteID:       siteID,
-		BytesIn:      pendingIn,
-		BytesOut:     pendingOut,
-		Requests:     pendingRequests,
-		RecordedAt:   time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), nowLocal.Hour(), nowLocal.Minute(), 0, 0, time.UTC).Format(time.RFC3339),
-		RecordedAtMS: time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), nowLocal.Hour(), nowLocal.Minute(), 0, 0, time.Local).UnixMilli(),
+		ID:            0,
+		SiteID:        siteID,
+		BytesIn:       pendingIn,
+		BytesOut:      pendingOut,
+		CacheBytesOut: pendingCacheOut,
+		Requests:      pendingRequests,
+		RecordedAt:    time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), nowLocal.Hour(), nowLocal.Minute(), 0, 0, time.UTC).Format(time.RFC3339),
+		RecordedAtMS:  time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), nowLocal.Hour(), nowLocal.Minute(), 0, 0, time.Local).UnixMilli(),
 	})
 }
 
@@ -322,8 +368,8 @@ func (pm *ProxyManager) SiteTrafficHistory(site Site, hours int) (*TrafficHistor
 		ID:               site.ID,
 		Name:             site.Name,
 		TrafficQuota:     site.TrafficQuota,
-		PersistedTraffic: trafficBillableBytes(billingMode, persistedIn, persistedOut),
-		TrafficUsed:      trafficBillableBytes(billingMode, persistedIn, persistedOut),
+		PersistedTraffic: trafficBillableBytesWithCache(billingMode, persistedIn, persistedOut, site.TrafficUsedCacheOut),
+		TrafficUsed:      trafficBillableBytesWithCache(billingMode, persistedIn, persistedOut, site.TrafficUsedCacheOut),
 	}
 	// An applied Agent is the runtime authority for the site. Keep the
 	// per-site history endpoint on the same model as dashboard/overview instead
@@ -340,6 +386,7 @@ func (pm *ProxyManager) SiteTrafficHistory(site Site, hours int) (*TrafficHistor
 		snap.Running = remote.Running
 		snap.CumulativeBytesIn = remote.CumulativeBytesIn
 		snap.CumulativeBytesOut = remote.CumulativeBytesOut
+		snap.CumulativeCacheBytesOut = remote.CumulativeCacheBytesOut
 		snap.Requests = remote.Requests
 		snap.SampledAtMS = remote.SampledAtMS
 		snap.CacheSizeBytes = remote.CacheSizeBytes
@@ -368,15 +415,19 @@ func (pm *ProxyManager) SiteTrafficHistory(site Site, hours int) (*TrafficHistor
 		return nil, err
 	}
 	snap.Running = inst.isOperational()
-	persistedIn, persistedOut = inst.persistedDirections()
-	snap.PersistedTraffic = trafficBillableBytes(billingMode, persistedIn, persistedOut)
+	mergedIn, mergedOut, mergedCacheOut := inst.mergedPersistedDirectionsWithCache(site)
+	snap.PersistedTraffic = trafficBillableBytesWithCache(billingMode, mergedIn, mergedOut, mergedCacheOut)
+	pendingOut, pendingCacheOut := inst.totalPendingBytesOut()
+	cumOut, cumCacheOut := inst.totalCumulativeOut()
 	snap.BytesIn = inst.trafficBytesIn().Load()
-	snap.BytesOut = inst.trafficBytesOut().Load()
+	snap.BytesOut = pendingOut
+	snap.CacheBytesOut = pendingCacheOut
 	snap.CumulativeBytesIn = inst.trafficCumulativeIn().Load()
-	snap.CumulativeBytesOut = inst.trafficCumulativeOut().Load()
-	snap.TrafficUsed = snap.PersistedTraffic + trafficBillableBytes(billingMode, snap.BytesIn, snap.BytesOut)
+	snap.CumulativeBytesOut = cumOut
+	snap.CumulativeCacheBytesOut = cumCacheOut
+	snap.TrafficUsed = snap.PersistedTraffic + trafficBillableBytesWithCache(billingMode, snap.BytesIn, snap.BytesOut, snap.CacheBytesOut)
 	snap.Requests = inst.trafficRequests().Load()
-	logs = mergePendingIntoLogs(logs, site.ID, snap.BytesIn, snap.BytesOut, inst.trafficPendingRequests().Load())
+	logs = mergePendingIntoLogsWithCache(logs, site.ID, snap.BytesIn, snap.BytesOut, snap.CacheBytesOut, inst.trafficPendingRequests().Load())
 	return &TrafficHistory{Snapshot: snap, Logs: logs, BillingMode: billingMode}, nil
 }
 
@@ -390,14 +441,18 @@ func (pm *ProxyManager) overlaySiteTrafficLocked(s Site, st *SiteTraffic) {
 	if inst, ok := pm.proxies[s.ID]; ok {
 		inst.trafficMu.Lock()
 		st.Running = inst.isOperational()
-		persistedIn, persistedOut := inst.persistedDirections()
+		persistedIn, persistedOut, persistedCacheOut := inst.mergedPersistedDirectionsWithCache(s)
 		billingMode := pm.database.currentSystemSettings().TrafficBillingMode
-		st.PersistedTraffic = trafficBillableBytes(billingMode, persistedIn, persistedOut)
+		st.PersistedTraffic = trafficBillableBytesWithCache(billingMode, persistedIn, persistedOut, persistedCacheOut)
+		pendingOut, pendingCacheOut := inst.totalPendingBytesOut()
+		cumOut, cumCacheOut := inst.totalCumulativeOut()
 		st.BytesIn = inst.trafficBytesIn().Load()
-		st.BytesOut = inst.trafficBytesOut().Load()
+		st.BytesOut = pendingOut
+		st.CacheBytesOut = pendingCacheOut
 		st.CumulativeBytesIn = inst.trafficCumulativeIn().Load()
-		st.CumulativeBytesOut = inst.trafficCumulativeOut().Load()
-		st.TrafficUsed = st.PersistedTraffic + trafficBillableBytes(billingMode, st.BytesIn, st.BytesOut)
+		st.CumulativeBytesOut = cumOut
+		st.CumulativeCacheBytesOut = cumCacheOut
+		st.TrafficUsed = st.PersistedTraffic + trafficBillableBytesWithCache(billingMode, st.BytesIn, st.BytesOut, st.CacheBytesOut)
 		st.Requests = inst.trafficRequests().Load()
 		inst.trafficMu.Unlock()
 	}
@@ -442,26 +497,27 @@ func (pm *ProxyManager) dashboardSnapshotFromSites(sites []Site, monthlyBySite m
 	defer pm.mu.RUnlock()
 	for _, s := range sites {
 		persistedIn, persistedOut := siteTrafficDirections(s)
+		persistedBillable := trafficBillableBytesWithCache(billingMode, persistedIn, persistedOut, s.TrafficUsedCacheOut)
 		st := SiteTraffic{
 			ID:               s.ID,
 			Name:             s.Name,
 			TrafficQuota:     s.TrafficQuota,
 			MonthlyTraffic:   monthlyBySite[s.ID],
-			PersistedTraffic: trafficBillableBytes(billingMode, persistedIn, persistedOut),
-			TrafficUsed:      trafficBillableBytes(billingMode, persistedIn, persistedOut),
+			PersistedTraffic: persistedBillable,
+			TrafficUsed:      persistedBillable,
 		}
 		if s.Enabled {
 			snap.OnlineSites++
 		}
-		pm.overlaySiteTrafficLocked(s, &st)
 		if remote, ok := nodeLiveBySite[s.ID]; ok {
 			// Once a site is applied to an Agent, that Agent is the authoritative
-			// runtime source. Its cumulative counters are already represented by
-			// node_site_traffic_logs in the persisted monthly/lifetime totals, so
-			// never add them again as local pending bytes.
+			// runtime source. Do not overwrite PersistedTraffic with a stale
+			// boot-time Controller-local ProxyInstance; DB sites.traffic_used*
+			// already reflects every committed Agent report.
 			st.Running = remote.Running
 			st.CumulativeBytesIn = remote.CumulativeBytesIn
 			st.CumulativeBytesOut = remote.CumulativeBytesOut
+			st.CumulativeCacheBytesOut = remote.CumulativeCacheBytesOut
 			st.Requests = remote.Requests
 			st.SampledAtMS = remote.SampledAtMS
 			st.AgentSampledAtMS = remote.AgentSampledAtMS
@@ -472,18 +528,35 @@ func (pm *ProxyManager) dashboardSnapshotFromSites(sites []Site, monthlyBySite m
 			st.AgentRateReceivedAtMS = remote.RateReceivedAtMS
 			st.AgentCounterDomain = remote.CounterDomain
 			st.AgentNodeID = remote.NodeID
-			st.AgentReportSessionID = remote.ReportSessionID
-			st.AgentCounterEpoch = remote.CounterEpoch
+			if remote.ReportSessionID != "" {
+				st.AgentReportSessionID = remote.ReportSessionID
+				st.AgentCounterEpoch = remote.CounterEpoch
+			} else {
+				st.AgentReportSessionID = remote.PersistedReportSessionID
+				st.AgentCounterEpoch = remote.PersistedCounterEpoch
+			}
+			// Keep GeneratedAtMS at or ahead of any live Agent sample that
+			// arrived concurrently while TrafficSnapshot ran DB queries, so
+			// freshness checks never mistake a brand-new sample for future skew.
+			if remote.ReceivedAtMS > snap.GeneratedAtMS {
+				snap.GeneratedAtMS = remote.ReceivedAtMS
+			}
+			if remote.RateReceivedAtMS > snap.GeneratedAtMS {
+				snap.GeneratedAtMS = remote.RateReceivedAtMS
+			}
 			st.CacheSizeBytes = remote.CacheSizeBytes
 			st.AgentRuntime = true
 			st.BytesIn = 0
 			st.BytesOut = 0
+			st.CacheBytesOut = 0
 			st.TrafficUsed = st.PersistedTraffic
 		} else {
+			pm.overlaySiteTrafficLocked(s, &st)
 			// Controller-local pending bytes are not in the monthly query yet;
 			// merge them into the current snapshot exactly once.
-			st.MonthlyTraffic = saturatingAddInt64(st.MonthlyTraffic, trafficBillableBytes(billingMode, st.BytesIn, st.BytesOut))
-			snap.MonthlyTraffic = saturatingAddInt64(snap.MonthlyTraffic, trafficBillableBytes(billingMode, st.BytesIn, st.BytesOut))
+			pendingBillable := trafficBillableBytesWithCache(billingMode, st.BytesIn, st.BytesOut, st.CacheBytesOut)
+			st.MonthlyTraffic = saturatingAddInt64(st.MonthlyTraffic, pendingBillable)
+			snap.MonthlyTraffic = saturatingAddInt64(snap.MonthlyTraffic, pendingBillable)
 			st.SampledAtMS = now.UnixMilli()
 		}
 		if st.Running {
