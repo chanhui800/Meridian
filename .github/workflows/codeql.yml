@@ -76,7 +76,7 @@ jobs:
               --policy .github/codeql-reviewed-alerts.json \
               --base-sha "$BASE_SHA" --head-sha "$PR_HEAD_SHA" \
               --repo "$GITHUB_REPOSITORY" --pr "$PR_NUMBER" \
-              --actor "$GITHUB_ACTOR" --action "$PR_ACTION" --root "$GITHUB_WORKSPACE"
+              --actor "$GITHUB_ACTOR" --root "$GITHUB_WORKSPACE"
           else
             # The first introduction has no prior policy. Its baseline is an
             # explicit maintainer-reviewed bootstrap; subsequent PRs use base.

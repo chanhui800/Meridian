@@ -557,6 +557,12 @@ done
 printf 'PASS fix_database_permissions refuses symlinks on database and sidecar files\n'
 
 for panel_target in env env-restore nginx nginx-restore; do
+  case "$panel_target" in
+    env) expected_panel_symlink="/srv/panel-data/.env" ;;
+    env-restore) expected_panel_symlink="/srv/panel-data/.env.restore" ;;
+    nginx) expected_panel_symlink="/etc/nginx/conf.d/meridian-panel.conf" ;;
+    nginx-restore) expected_panel_symlink="/etc/nginx/conf.d/meridian-panel.conf.restore" ;;
+  esac
   set +e
   audit_output=$( (
     # shellcheck disable=SC1091
@@ -570,12 +576,7 @@ for panel_target in env env-restore nginx nginx-restore; do
       case "$op" in
         test)
           if [ "$1" = -L ]; then
-            case "$panel_target" in
-              env) [ "$target" = "${DATA_DIR}/.env" ] ;;
-              env-restore) [ "$target" = "${DATA_DIR}/.env.restore" ] ;;
-              nginx) [ "$target" = "$NGINX_CONFIG" ] ;;
-              nginx-restore) [ "$target" = "${NGINX_CONFIG}.restore" ] ;;
-            esac
+            [ "$target" = "$expected_panel_symlink" ]
             return
           fi
           return 0
@@ -601,6 +602,12 @@ done
 printf 'PASS restore_panel_state refuses symlinks on env and nginx restore paths\n'
 
 for auth_target in env env-restore db wal; do
+  case "$auth_target" in
+    env) expected_auth_symlink="/srv/auth-data/.env" ;;
+    env-restore) expected_auth_symlink="/srv/auth-data/.env.restore" ;;
+    db) expected_auth_symlink="/srv/auth-data/meridian.db" ;;
+    wal) expected_auth_symlink="/srv/auth-data/meridian.db-wal" ;;
+  esac
   set +e
   audit_output=$( (
     # shellcheck disable=SC1091
@@ -612,12 +619,7 @@ for auth_target in env env-restore db wal; do
       case "$op" in
         test)
           if [ "$1" = -L ]; then
-            case "$auth_target" in
-              env) [ "$target" = "${DATA_DIR}/.env" ] ;;
-              env-restore) [ "$target" = "${DATA_DIR}/.env.restore" ] ;;
-              db) [ "$target" = "${DATA_DIR}/meridian.db" ] ;;
-              wal) [ "$target" = "${DATA_DIR}/meridian.db-wal" ] ;;
-            esac
+            [ "$target" = "$expected_auth_symlink" ]
             return
           fi
           return 0
