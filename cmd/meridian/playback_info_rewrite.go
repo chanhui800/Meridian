@@ -556,7 +556,7 @@ func rewritePlaybackInfoResponse(payload []byte, session *dynamicRewriteSession)
 		// playbackInfoRequiredHeadersUnsupported below.
 		var requiredHeaders []dynamicCapabilityHeaderClaim
 		for _, field := range []string{"TranscodingUrl", "DirectStreamUrl"} {
-			_, value, exists, err := playbackInfoField(source, field)
+			fieldKey, value, exists, err := playbackInfoField(source, field)
 			if err != nil {
 				return nil, err
 			}
@@ -587,9 +587,9 @@ func rewritePlaybackInfoResponse(payload []byte, session *dynamicRewriteSession)
 					if rewriteErr != nil {
 						return nil, rewriteErr
 					}
-					source[field] = route
+					source[fieldKey] = route
 				} else if session.rewriteRelative && session.issuer != nil && session.issuer.pathPrefix != "" {
-					source[field] = addIngressPathPrefix(text, session.issuer.pathPrefix)
+					source[fieldKey] = addIngressPathPrefix(text, session.issuer.pathPrefix)
 				}
 			}
 			shouldRewrite := exists && isString && !relativeMainURL && playbackInfoShouldRewriteURL(text, session)
@@ -610,9 +610,6 @@ func rewritePlaybackInfoResponse(payload []byte, session *dynamicRewriteSession)
 			}
 		}
 		protocol, protocolExists, protocolErr := playbackInfoString(source, "Protocol")
-		if protocolErr != nil {
-			return nil, protocolErr
-		}
 		pathKey, pathValue, pathExists, pathErr := playbackInfoField(source, "Path")
 		if pathErr != nil {
 			return nil, pathErr

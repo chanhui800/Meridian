@@ -8,7 +8,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -371,5 +373,189 @@ func TestPathTargetSourceNameBackgroundLookupAndConditionalStrip(t *testing.T) {
 	logs, err := database.ListRequestLogs(RequestLogFilter{Query: "Background Probed Emby", Limit: 10})
 	if err != nil || len(logs) == 0 {
 		t.Fatalf("expected logs with Background Probed Emby, got=%#v err=%v", logs, err)
+	}
+}
+
+func TestPathTargetSourceNameLookupForwardsClientUAInPassthroughMode(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Cookie") != "" || r.Header.Get("Authorization") != "" || r.Header.Get("X-Emby-Token") != "" {
+			t.Errorf("probe leaked credentials: %v", r.Header)
+		}
+		if r.Header.Get("User-Agent") != "SenPlayer/1.0.0" {
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("<html>WAF blocked Go-http-client</html>"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_, _ = w.Write([]byte(`{"ServerName":"WAF Protected Emby"}`))
+	}))
+	defer upstream.Close()
+
+	app := newTestApp(t)
+	site, err := app.db.CreateSite("Generic UA Site", 19220, upstream.URL, "passthrough", "", "", "", 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetURL, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inbound := httptest.NewRequest(http.MethodGet, "https://edge.example.test/emby/Items/Counts", nil)
+	inbound.Header.Set("User-Agent", "SenPlayer/1.0.0")
+	inbound.Header.Set("Cookie", "sid=secret")
+	inbound.Header.Set("X-Emby-Token", "tok-secret")
+
+	passthroughHeaders := buildPathTargetSourceNameLookupHeaders(inbound, targetURL, UAHeaderPolicy{Rewrite: false}, *site, nil, upstreamHeaderPolicy{})
+	if got := passthroughHeaders.Get("User-Agent"); got != "SenPlayer/1.0.0" {
+		t.Fatalf("passthrough probe User-Agent=%q, want SenPlayer/1.0.0", got)
+	}
+	if passthroughHeaders.Get("Cookie") != "" || passthroughHeaders.Get("X-Emby-Token") != "" {
+		t.Fatalf("probe headers leaked credentials: %v", passthroughHeaders)
+	}
+
+	rewriteHeaders := buildPathTargetSourceNameLookupHeaders(inbound, targetURL, UAHeaderPolicy{Rewrite: true, Profile: UAProfile{UserAgent: "CustomProfile/2.0"}}, *site, nil, upstreamHeaderPolicy{})
+	if got := rewriteHeaders.Get("User-Agent"); got != "CustomProfile/2.0" {
+		t.Fatalf("rewrite probe User-Agent=%q, want CustomProfile/2.0", got)
+	}
+
+	authority := watchHistorySourceAuthority(targetURL)
+	sourceKey := watchHistorySourceDigest(authority, "/emby")
+	executePathTargetSourceNameLookup(pathTargetSourceNameLookupRequest{
+		ctx:       context.Background(),
+		database:  app.db,
+		transport: upstream.Client().Transport,
+		siteID:    site.ID,
+		upstream:  targetURL,
+		authority: authority,
+		mount:     "/emby",
+		headers:   passthroughHeaders,
+	})
+	if got := app.db.resolvePathTargetSourceName(site.ID, sourceKey, upstream.URL); got != "WAF Protected Emby" {
+		t.Fatalf("resolved source name=%q, want WAF Protected Emby", got)
+	}
+}
+
+func TestRecentRequestLogBackfillsOnSourceNameAndUserNameDiscovery(t *testing.T) {
+	app := newTestApp(t)
+	site, err := app.db.CreateSite("Backfill Site", 19221, "https://bf.example.test", "passthrough", "", "", "", 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sourceKey := strings.Repeat("a", 64)
+	userID := "0123456789abcdef0123456789abcdef"
+	nowMS := time.Now().UnixMilli()
+	oldMS := nowMS - int64((20*time.Minute)/time.Millisecond)
+
+	// Insert one recent log (empty source_name & user_name) and one old log (>10m ago).
+	for _, ts := range []int64{nowMS, oldMS} {
+		if _, err := app.db.db.Exec(`INSERT INTO request_logs(site_id,site_name,source_name,final_node,user_name,user_id,source_key,resource_category,status_code,client_ip,user_agent,upstream_user_agent,backend_address,inbound_colo,outbound_colo,method,path,recorded_at_ms,timeline_at_ms,diagnostics_json)
+			VALUES(?,?,'','主控','',?,?,'metadata',200,'203.0.113.10','SenPlayer/1.0','','https://bf.example.test','','','GET','/emby/Items',?,?,?)`,
+			site.ID, site.Name, userID, sourceKey, ts, ts, "{}"); err != nil {
+			t.Fatalf("insert request_log: %v", err)
+		}
+	}
+
+	if err := app.db.upsertPathTargetSourceName(pathTargetSourceNameEvent{
+		SiteID:     site.ID,
+		SourceKey:  sourceKey,
+		SourceName: "Backfilled Emby",
+	}); err != nil {
+		t.Fatalf("upsertPathTargetSourceName: %v", err)
+	}
+	if err := app.db.upsertSiteUserIdentity(siteUserIdentityEvent{
+		SiteID:       site.ID,
+		SourceKey:    sourceKey,
+		UserID:       userID,
+		UserName:     "alice_bf",
+		ObservedAtMS: nowMS,
+	}); err != nil {
+		t.Fatalf("upsertSiteUserIdentity: %v", err)
+	}
+
+	var recentSrc, recentUser, oldSrc, oldUser string
+	if err := app.db.db.QueryRow(`SELECT source_name, user_name FROM request_logs WHERE site_id=? AND recorded_at_ms=?`, site.ID, nowMS).Scan(&recentSrc, &recentUser); err != nil {
+		t.Fatal(err)
+	}
+	if recentSrc != "Backfilled Emby" || recentUser != "alice_bf" {
+		t.Fatalf("recent row = (%q, %q), want (Backfilled Emby, alice_bf)", recentSrc, recentUser)
+	}
+	if err := app.db.db.QueryRow(`SELECT source_name, user_name FROM request_logs WHERE site_id=? AND recorded_at_ms=?`, site.ID, oldMS).Scan(&oldSrc, &oldUser); err != nil {
+		t.Fatal(err)
+	}
+	if oldSrc != "" || oldUser != "" {
+		t.Fatalf("old row outside backfill window was modified: (%q, %q)", oldSrc, oldUser)
+	}
+}
+
+func TestUserIdentityCrossSourceUniqueFallbackAndSessionsProbe(t *testing.T) {
+	app := newTestApp(t)
+	site, err := app.db.CreateSite("CrossSource Site", 19222, "https://cs.example.test", "passthrough", "", "", "", 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcEmbyA := strings.Repeat("1", 64)
+	srcEmbyB := strings.Repeat("2", 64)
+	nowMS := time.Now().UnixMilli()
+
+	// Unique user_id across sources resolves for auxiliary CDN/stream hosts.
+	if err := app.db.upsertSiteUserIdentity(siteUserIdentityEvent{
+		SiteID: site.ID, SourceKey: srcEmbyA, UserID: "uid_unique_001", UserName: "alice", ObservedAtMS: nowMS,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := app.db.resolveUniqueUserNameByIDForSite(site.ID, "uid_unique_001"); got != "alice" {
+		t.Fatalf("unique cross-source fallback=%q, want alice", got)
+	}
+
+	// Ambiguous user_id (different usernames on two sources) must return empty string.
+	if err := app.db.upsertSiteUserIdentity(siteUserIdentityEvent{
+		SiteID: site.ID, SourceKey: srcEmbyA, UserID: "uid_shared_002", UserName: "alice", ObservedAtMS: nowMS,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.db.upsertSiteUserIdentity(siteUserIdentityEvent{
+		SiteID: site.ID, SourceKey: srcEmbyB, UserID: "uid_shared_002", UserName: "bob", ObservedAtMS: nowMS,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := app.db.resolveUniqueUserNameByIDForSite(site.ID, "uid_shared_002"); got != "" {
+		t.Fatalf("ambiguous cross-source fallback=%q, want empty", got)
+	}
+
+	// Native Emby /Sessions fallback when /Users/Me returns 404 and userID is absent.
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/Users/Me", "/emby/Users/Me":
+			http.NotFound(w, r)
+		case "/Sessions", "/emby/Sessions":
+			if r.URL.Query().Get("DeviceId") != "dev-capy-01" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"DeviceId":"dev-capy-01","UserId":"abcdef0123456789abcdef0123456789","UserName":"native_emby_user"}]`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+	targetURL, _ := url.Parse(upstream.URL)
+	executeEmbyUserIdentityLookup(embyUserIdentityLookupRequest{
+		ctx:          context.Background(),
+		database:     app.db,
+		transport:    upstream.Client().Transport,
+		siteID:       site.ID,
+		sourceKey:    "",
+		upstream:     targetURL,
+		mount:        "",
+		userID:       "",
+		token:        "emby-tok-01",
+		deviceID:     "dev-capy-01",
+		headers:      http.Header{"X-Emby-Token": []string{"emby-tok-01"}},
+		observedAtMS: nowMS,
+	})
+	if got := app.db.resolveUserNameByID(site.ID, "", "abcdef0123456789abcdef0123456789"); got != "native_emby_user" {
+		t.Fatalf("sessions fallback resolved=%q, want native_emby_user", got)
 	}
 }

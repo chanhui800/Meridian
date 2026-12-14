@@ -466,32 +466,83 @@ func (a *App) handleAgentClientAccessWatch(w http.ResponseWriter, r *http.Reques
 // the full authenticated configuration, then independently ACKs application.
 func edgeClientAccessWatchLoop(ctx context.Context, client *http.Client, controller, token, sessionID string, epoch int64, runtime *edgeAgentRuntime, wake chan<- struct{}) {
 	headers := http.Header{agentSessionHeader: []string{sessionID}, agentEpochHeader: []string{strconv.FormatInt(epoch, 10)}, agentVersionHeader: []string{appVersion}}
+	errBackoff := time.Duration(0)
+	lastWatchRevision := int64(-1)
+	notifiedRevision := int64(0)
+	sleepCtx := func(d time.Duration) bool {
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return false
+		case <-timer.C:
+			return true
+		}
+	}
 	for ctx.Err() == nil {
+		if runtime.isQuiesced() {
+			if !sleepCtx(2 * time.Second) {
+				return
+			}
+			continue
+		}
 		runtime.mu.RLock()
 		revision := runtime.clientAccessRevision
+		attempted := runtime.clientAccessAttemptedRevision
+		applyErr := runtime.clientAccessError
 		runtime.mu.RUnlock()
+		watchRevision := revision
+		if attempted > watchRevision && applyErr != "" {
+			// When a revision already failed to apply, watch for a newer
+			// revision rather than triggering a 1s tight-loop wake storm; the
+			// 15s/60s config refresh path handles retrying the failed revision.
+			watchRevision = attempted
+		}
+		if watchRevision != lastWatchRevision {
+			lastWatchRevision = watchRevision
+			if watchRevision > notifiedRevision {
+				notifiedRevision = watchRevision
+			}
+		}
+		queryRevision := watchRevision
+		if notifiedRevision > queryRevision {
+			// Once we already woke the config loop for a pending revision,
+			// long-poll for revisions newer than it so a failing runtime.apply()
+			// does not turn into a 1/sec config-fetch & full-report storm.
+			queryRevision = notifiedRevision
+		}
 		var response struct {
 			Revision int64 `json:"revision"`
 			Changed  bool  `json:"changed"`
 		}
 		requestCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		err := edgeAPIRequestWithHeaders(requestCtx, client, http.MethodGet, controller+"/api/agent/client-access/watch?revision="+strconv.FormatInt(revision, 10), token, nil, &response, headers)
+		err := edgeAPIRequestWithHeaders(requestCtx, client, http.MethodGet, controller+"/api/agent/client-access/watch?revision="+strconv.FormatInt(queryRevision, 10), token, nil, &response, headers)
 		cancel()
-		if err == nil && (response.Changed || response.Revision != revision) {
+		if err != nil {
+			if isEdgeAgentRevoked(err) {
+				return
+			}
+			if errBackoff < 2*time.Second {
+				errBackoff = 2 * time.Second
+			} else {
+				errBackoff = min(errBackoff*2, 30*time.Second)
+			}
+			if !sleepCtx(errBackoff) {
+				return
+			}
+			continue
+		}
+		errBackoff = 0
+		if response.Changed || response.Revision != queryRevision {
+			if response.Revision > notifiedRevision {
+				notifiedRevision = response.Revision
+			}
 			select {
 			case wake <- struct{}{}:
 			default:
 			}
-		}
-		// A changed policy remains different until the config loop applies it;
-		// cap both retries and repeated notifications to one per second.
-		if err != nil || response.Changed || response.Revision != revision {
-			timer := time.NewTimer(time.Second)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
+			if !sleepCtx(time.Second) {
 				return
-			case <-timer.C:
 			}
 		}
 	}

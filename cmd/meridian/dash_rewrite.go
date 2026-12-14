@@ -174,6 +174,10 @@ func restoreDASHTemplateClaimMarkers(value string, markers []dashTemplateMarker)
 }
 
 func restoreDASHLocalTemplateMarkers(value string, markers []dashTemplateMarker) (string, error) {
+	// Re-escape any literal '$' (including decoded '$$' or literal dollars in
+	// BaseURL/RepresentationID) back to '$$' before restoring $Identifier$
+	// expressions, as required by ISO/IEC 23009-1 §5.3.9.4.4.
+	value = strings.ReplaceAll(value, "$", "$$")
 	for _, marker := range markers {
 		if marker.literal || marker.fixed {
 			continue
@@ -228,14 +232,37 @@ func rewriteDASHTemplate(value string, base *url.URL, session *dynamicRewriteSes
 		if session.urlCount > session.maxURLsPerResponse() {
 			return "", newDynamicPolicyDenialError(fmt.Errorf("discovered URL count exceeds its limit"))
 		}
-		localTemplate, err := restoreDASHLocalTemplateMarkers(resolvedValidation.RequestURI(), markers)
+		resolvedCopy := *resolvedValidation
+		resolvedCopy.Scheme = strings.ToLower(resolvedCopy.Scheme)
+		routeStr := pathTargetRouteURL(&resolvedCopy)
+		if routeStr == "" {
+			return "", newDynamicPolicyDenialError(fmt.Errorf("invalid DASH URL template"))
+		}
+		routeURL, parseErr := url.Parse(routeStr)
+		if parseErr != nil {
+			return "", newDynamicPolicyDenialError(fmt.Errorf("invalid DASH URL template"))
+		}
+		finalTarget, finalPath, finalRawPath, parsedCredentialless, targetErr := parsePathTargetRequestDetailed(routeURL)
+		if targetErr != nil {
+			return "", newDynamicPolicyDenialError(fmt.Errorf("invalid DASH URL template"))
+		}
+		finalTarget.Path, finalTarget.RawPath = finalPath, finalRawPath
+		finalTarget.RawQuery, finalTarget.ForceQuery = resolvedValidation.RawQuery, resolvedValidation.ForceQuery
+		if pathTargetRoutePathHasDotSegments(finalTarget.EscapedPath()) {
+			return "", newDynamicPolicyDenialError(fmt.Errorf("DASH path-target URL contains dot segments"))
+		}
+		localTemplate, err := restoreDASHLocalTemplateMarkers(finalTarget.RequestURI(), markers)
 		if err != nil {
 			return "", err
 		}
-		scheme := strings.ToLower(resolvedValidation.Scheme)
-		if (scheme == "http" || scheme == "https") && resolvedValidation.Host != "" {
-			credentialless := session.pathTargetCredentialless || !sameRedirectAuthority(base, resolvedValidation)
-			return pathTargetRoutePrefixForCredentials(credentialless) + scheme + "/" + resolvedValidation.Host + localTemplate, nil
+		scheme := strings.ToLower(finalTarget.Scheme)
+		if (scheme == "http" || scheme == "https") && finalTarget.Host != "" {
+			credentialless := session.pathTargetCredentialless ||
+				parsedCredentialless ||
+				strings.Contains(routeURL.EscapedPath(), pathTargetRedirectRoutePrefix) ||
+				(session.base != nil && !sameRedirectAuthority(session.base, finalTarget)) ||
+				!sameRedirectAuthority(base, finalTarget)
+			return pathTargetRoutePrefixForCredentials(credentialless) + scheme + "/" + finalTarget.Host + localTemplate, nil
 		}
 		return "", newDynamicPolicyDenialError(fmt.Errorf("invalid DASH URL template"))
 	}

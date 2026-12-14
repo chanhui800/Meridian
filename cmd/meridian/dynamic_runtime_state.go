@@ -358,6 +358,9 @@ func (s *dynamicSiteState) learnPlaybackPath(pathValue string, now time.Time) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed.Load() {
+		return
+	}
 	if s.learnedPlaybackPaths == nil {
 		s.learnedPlaybackPaths = make(map[string]dynamicLearnedPlaybackPath)
 	}
@@ -392,6 +395,9 @@ func (s *dynamicSiteState) hasLearnedPlaybackPath(pathValue string, now time.Tim
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed.Load() {
+		return false
+	}
 	s.pruneLearnedPlaybackPathsLocked(now)
 	entry, exists := s.learnedPlaybackPaths[pathValue]
 	return exists && now.Before(entry.expiresAt)
@@ -755,6 +761,9 @@ func (s *dynamicSiteState) reuseCapability(cacheKey string, now time.Time) (stri
 	runtime.pruneCapabilitiesLocked(now)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed.Load() || s.capabilities == nil || s.capabilityByTarget == nil {
+		return "", false
+	}
 	token := s.capabilityByTarget[cacheKey]
 	key := sha256.Sum256([]byte(token))
 	entry, exists := s.capabilities[key]
@@ -781,6 +790,9 @@ func (s *dynamicSiteState) registerCapability(token, cacheKey string, expiresAt,
 	runtime.pruneCapabilitiesLocked(now)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed.Load() || s.capabilities == nil || s.capabilityByTarget == nil {
+		return "", false
+	}
 	if existingToken := s.capabilityByTarget[cacheKey]; existingToken != "" {
 		key := sha256.Sum256([]byte(existingToken))
 		idleExpiry := time.Duration(s.limits.IdleExpirySeconds) * time.Second
@@ -821,6 +833,9 @@ func (s *dynamicSiteState) settleCapabilities(tokens []string, publish bool, now
 	defer runtime.mu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed.Load() || s.capabilities == nil {
+		return false
+	}
 
 	counts := make(map[[sha256.Size]byte]int, len(tokens))
 	valid := true
@@ -867,6 +882,9 @@ func (s *dynamicSiteState) hasCapability(token string, now time.Time) bool {
 	runtime.pruneCapabilitiesLocked(now)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed.Load() || s.capabilities == nil {
+		return false
+	}
 	key := sha256.Sum256([]byte(token))
 	entry, exists := s.capabilities[key]
 	valid := exists && entry.token == token && entry.published && dynamicCapabilityEntryValid(entry, now, time.Duration(s.limits.IdleExpirySeconds)*time.Second)
@@ -886,6 +904,9 @@ func (s *dynamicSiteState) useCapability(token string, now time.Time) bool {
 	runtime.pruneCapabilitiesLocked(now)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed.Load() || s.capabilities == nil {
+		return false
+	}
 	key := sha256.Sum256([]byte(token))
 	entry, exists := s.capabilities[key]
 	if !exists || entry.token != token || !entry.published || !dynamicCapabilityEntryValid(entry, now, time.Duration(s.limits.IdleExpirySeconds)*time.Second) {
@@ -908,6 +929,9 @@ func (s *dynamicSiteState) removeCapability(token string) {
 	defer runtime.mu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed.Load() || s.capabilities == nil {
+		return
+	}
 	key := sha256.Sum256([]byte(token))
 	if entry, exists := s.capabilities[key]; exists {
 		s.deleteCapabilityLocked(key, entry)

@@ -208,7 +208,7 @@ func (resolver *clientCountryResolver) lookup(ctx context.Context, ip string) st
 // unknown-country policy until the bounded worker obtains a result.
 func (resolver *clientCountryResolver) lookupWithMode(ctx context.Context, ip, mode string) string {
 	address, err := netip.ParseAddr(strings.TrimSpace(ip))
-	if resolver == nil || err != nil || !dynamicIPIsPublic(address.Unmap()) || ctx.Err() != nil {
+	if resolver == nil || err != nil || address.Zone() != "" || !dynamicIPIsPublic(address.Unmap()) || ctx.Err() != nil {
 		return ""
 	}
 	ip = address.Unmap().String()
@@ -304,7 +304,7 @@ func (resolver *clientCountryResolver) resolve(ip string, lookup *clientCountryL
 	resolver.mu.Unlock()
 }
 func (resolver *clientCountryResolver) fetch(ctx context.Context, ip string) string {
-	target := strings.Replace(resolver.endpoint, "{ip}", url.PathEscape(ip), 1)
+	target := formatClientIPLookupURL(resolver.endpoint, ip)
 	// #nosec G704 -- Canonical public IP only replaces path/query data in a locally configured, fixed-authority endpoint; redirects are disabled.
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
@@ -329,18 +329,34 @@ func (resolver *clientCountryResolver) fetch(ctx context.Context, ip string) str
 		return ""
 	}
 	var payload struct {
-		Success bool   `json:"success"`
-		IP      string `json:"ip"`
-		Country string `json:"country_code"`
+		Success     bool   `json:"success"`
+		IP          string `json:"ip"`
+		CountryCode string `json:"country_code"`
+		Ret         int    `json:"ret"`
+		Data        *struct {
+			IP          string `json:"ip"`
+			CountryCode string `json:"country_code"`
+		} `json:"data"`
 	}
-	if json.Unmarshal(body, &payload) != nil || !payload.Success {
+	if json.Unmarshal(body, &payload) != nil {
 		return ""
 	}
-	address, err := netip.ParseAddr(payload.IP)
+	var rawIP, rawCountry string
+	switch {
+	case payload.Ret == 200 && payload.Data != nil:
+		rawIP = payload.Data.IP
+		rawCountry = payload.Data.CountryCode
+	case payload.Success:
+		rawIP = payload.IP
+		rawCountry = payload.CountryCode
+	default:
+		return ""
+	}
+	address, err := netip.ParseAddr(strings.TrimSpace(rawIP))
 	if err != nil || address.Unmap().String() != ip {
 		return ""
 	}
-	country := strings.ToUpper(strings.TrimSpace(payload.Country))
+	country := strings.ToUpper(strings.TrimSpace(rawCountry))
 	if !validClientCountry(country) {
 		return ""
 	}

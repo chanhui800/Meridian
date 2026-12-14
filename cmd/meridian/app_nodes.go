@@ -798,7 +798,7 @@ func (a *App) handleAgentReport(w http.ResponseWriter, r *http.Request) {
 		a.jsonErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	configChanged := nodeReportConfigChanged(result.Node, report.AppliedConfigHash, report.AppliedConfigRevision) || a.db.clientAccessPolicyNeedsRefresh(report) || a.db.watchBanPolicyNeedsRefresh(report)
+	configChanged, policyChanged := nodeReportAckRefreshFlags(result.Node, report, a.db)
 	a.jsonOK(w, map[string]interface{}{
 		"accepted": true, "node_id": result.Node.ID, "next_report_seconds": int(agentFullReportInterval / time.Second),
 		"accepted_site_ids": result.AcceptedSiteIDs, "discarded_site_ids": result.DiscardedSiteIDs,
@@ -810,6 +810,7 @@ func (a *App) handleAgentReport(w http.ResponseWriter, r *http.Request) {
 		"discarded_event_ids": result.DiscardedEventIDs, "discarded_event_uids": result.DiscardedEventUIDs,
 		"config_hash":    result.Node.DesiredConfigHash,
 		"config_changed": configChanged,
+		"policy_changed": policyChanged,
 	})
 }
 
@@ -982,6 +983,38 @@ func nodeReportConfigChanged(node ControlNode, appliedHash string, appliedRevisi
 	return node.ConfigDirty || desired == "" || desired != applied
 }
 
+// agentSupportsPolicyChangedAck reports whether the Agent handles the separate
+// policy_changed ACK field introduced in v1.11.25 so policy-only refreshes do
+// not invalidate the applied route snapshot or cancel binary self-updates.
+func agentSupportsPolicyChangedAck(version string) bool {
+	trimmed := strings.SplitN(strings.TrimSpace(version), "+", 2)[0]
+	if strings.EqualFold(trimmed, "dev") {
+		return true
+	}
+	major, minor, patch, ok := parseAgentVersion(trimmed)
+	if !ok {
+		return false
+	}
+	if major != 1 {
+		return major > 1
+	}
+	if minor != 11 {
+		return minor > 11
+	}
+	return patch >= 25
+}
+
+func nodeReportAckRefreshFlags(node ControlNode, report NodeReport, db *DB) (configChanged, policyChanged bool) {
+	routeChanged := nodeReportConfigChanged(node, report.AppliedConfigHash, report.AppliedConfigRevision)
+	if db != nil {
+		policyChanged = db.clientAccessPolicyNeedsRefresh(report) || db.watchBanPolicyNeedsRefresh(report)
+	}
+	if agentSupportsPolicyChangedAck(report.AgentVersion) {
+		return routeChanged, policyChanged
+	}
+	return routeChanged || policyChanged, policyChanged
+}
+
 type agentWebSocketNodeContextKey struct{}
 
 func withAgentWebSocketNode(r *http.Request, node ControlNode) *http.Request {
@@ -1055,17 +1088,19 @@ func (a *App) handleAgentWebSocket(ws *websocket.Conn) {
 			}
 			return
 		}
+		configChanged, policyChanged := nodeReportAckRefreshFlags(result.Node, report, a.db)
 		ack := map[string]interface{}{
 			"accepted": true, "node_id": result.Node.ID, "next_report_seconds": int(agentFullReportInterval / time.Second),
 			"accepted_site_ids": result.AcceptedSiteIDs, "discarded_site_ids": result.DiscardedSiteIDs,
 			"accepted_media_site_ids": result.AcceptedMediaSiteIDs, "discarded_media_site_ids": result.DiscardedMediaSiteIDs,
 			"accepted_retention_site_ids": result.AcceptedRetentionSiteIDs, "discarded_retention_site_ids": result.DiscardedRetentionSiteIDs,
 			"accepted_observation_site_ids": result.AcceptedObservationSiteIDs, "discarded_observation_site_ids": result.DiscardedObservationSiteIDs,
-		"accepted_user_identity_site_ids": result.AcceptedUserIdentitySiteIDs, "discarded_user_identity_site_ids": result.DiscardedUserIdentitySiteIDs,
+			"accepted_user_identity_site_ids": result.AcceptedUserIdentitySiteIDs, "discarded_user_identity_site_ids": result.DiscardedUserIdentitySiteIDs,
 			"accepted_event_ids": result.AcceptedEventIDs, "accepted_event_uids": result.AcceptedEventUIDs,
 			"discarded_event_ids": result.DiscardedEventIDs, "discarded_event_uids": result.DiscardedEventUIDs,
 			"config_hash":    result.Node.DesiredConfigHash,
-			"config_changed": nodeReportConfigChanged(result.Node, report.AppliedConfigHash, report.AppliedConfigRevision) || a.db.clientAccessPolicyNeedsRefresh(report) || a.db.watchBanPolicyNeedsRefresh(report),
+			"config_changed": configChanged,
+			"policy_changed": policyChanged,
 		}
 		if err := ws.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
 			return

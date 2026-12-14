@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"log"
@@ -141,6 +143,43 @@ func ensureEdgeCertificateForNode(ctx context.Context, settings PanelSettings, t
 	return ensureEdgeCertificateForNodeGuarded(ctx, settings, token, manager, node, nil, nil)
 }
 
+func edgeCertificatePairReusable(certFile, keyFile, wildcard, uniqueHost string, trustedRoots *x509.CertPool) bool {
+	certificatePairFilesMu.RLock()
+	data, keyPEM, err, keyErr := readCertificatePairFilesLocked(certFile, keyFile)
+	certificatePairFilesMu.RUnlock()
+	if err != nil || keyErr != nil {
+		return false
+	}
+	block, _ := pem.Decode(data)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return false
+	}
+	certificate, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return false
+	}
+	now := time.Now()
+	if now.Before(certificate.NotBefore) || !now.Before(certificate.NotAfter) {
+		return false
+	}
+	if int(time.Until(certificate.NotAfter).Hours()/24) <= int(panelCertificateRenewalWindow.Hours()/24) {
+		return false
+	}
+	if !certificateHasExactDNSName(certificate, wildcard) {
+		return false
+	}
+	if err := certificate.VerifyHostname(strings.TrimSpace(uniqueHost)); err != nil {
+		return false
+	}
+	if _, err := tls.X509KeyPair(data, keyPEM); err != nil {
+		return false
+	}
+	if err := verifyCertificateChainPEMForHost(data, uniqueHost, trustedRoots); err != nil {
+		return false
+	}
+	return true
+}
+
 func ensureEdgeCertificateForNodeGuarded(ctx context.Context, settings PanelSettings, token string, manager *panelCertificateManager, node ControlNode, mutationMu *sync.Mutex, verify func() error) (bool, error) {
 	if manager == nil || !edgeCertificateRequired(node) || strings.TrimSpace(node.GUID) == "" {
 		return false, nil
@@ -154,28 +193,44 @@ func ensureEdgeCertificateForNodeGuarded(ctx context.Context, settings PanelSett
 	}
 	wildcard := wildcardDomainForSettings(settings)
 	uniqueHost := edgeCertificateHost(settings.RouteDomain, node.GUID)
-	status := certificateStatusForFile(certFile, wildcard)
-	_, pairErr := tls.LoadX509KeyPair(certFile, keyFile)
-	hostErr := certificateCoversHost(certFile, uniqueHost)
-	chainErr := verifyCertificateChainForHost(certFile, uniqueHost)
-	if status.Configured && pairErr == nil && status.CertificateValid && status.CertificateCurrent && hostErr == nil && chainErr == nil && status.DaysRemaining > int(panelCertificateRenewalWindow.Hours()/24) {
+	isReusable := func() bool {
+		return edgeCertificatePairReusable(certFile, keyFile, wildcard, uniqueHost, manager.trustedRoots)
+	}
+	if isReusable() {
 		return false, nil
 	}
-	issued, issueErr := manager.issueCloudflareForIdentifiers(ctx, settings.ACMEEmail, token, settings.RouteDomain, edgeCertificateIdentifiers(settings.RouteDomain, node.GUID), settings.ACMEStaging)
+	installed := false
+	_, issueErr := manager.issueCloudflareForIdentifiersWithOptions(
+		ctx,
+		settings.ACMEEmail,
+		token,
+		settings.RouteDomain,
+		edgeCertificateIdentifiers(settings.RouteDomain, node.GUID),
+		settings.ACMEStaging,
+		false,
+		isReusable,
+		func(issued *issuedPanelCertificate) error {
+			if mutationMu != nil {
+				mutationMu.Lock()
+				defer mutationMu.Unlock()
+			}
+			if verify != nil {
+				if verifyErr := verify(); verifyErr != nil {
+					return verifyErr
+				}
+			}
+			if installErr := installCertificatePairAtomic(certFile, keyFile, issued.certPEM, issued.keyPEM); installErr != nil {
+				return installErr
+			}
+			installed = true
+			return nil
+		},
+	)
 	if issueErr != nil {
 		return false, issueErr
 	}
-	if mutationMu != nil {
-		mutationMu.Lock()
-		defer mutationMu.Unlock()
-	}
-	if verify != nil {
-		if verifyErr := verify(); verifyErr != nil {
-			return false, verifyErr
-		}
-	}
-	if installErr := installCertificatePairAtomic(certFile, keyFile, issued.certPEM, issued.keyPEM); installErr != nil {
-		return false, installErr
+	if !installed {
+		return false, nil
 	}
 	log.Printf("[edge-certificate] certificate provisioned for node %s (%s + %s)", node.Name, wildcard, uniqueHost)
 	return true, nil
@@ -240,7 +295,15 @@ func disableExpiredPanelTLSIfNeeded(db *DB, manager *panelCertificateManager) (b
 		return false, nil
 	}
 	status := manager.status(settings, settings.PanelDomain, settings.RouteDomain, settings.ListenPort, settings.TLSEnabled)
-	if status.Issuing || !status.Configured || status.CertificateValid {
+	if status.Issuing || !status.Available {
+		return false, nil
+	}
+	// Only fall back to plaintext HTTP when the installed certificate pair is
+	// actually missing, expired, or corrupt/mismatched with its private key.
+	// A time-valid, keypair-valid certificate that merely fails hostname match
+	// (e.g. mid-migration domain edit) or public CA trust (e.g. operator-managed
+	// private/self-signed PANEL_TLS_CERT_FILE) must keep HTTPS active.
+	if status.Configured && status.certificateTimeValid && status.certificateKeyPairValid {
 		return false, nil
 	}
 	if err := db.setPanelTLSExpiredFallback(); err != nil {

@@ -410,6 +410,45 @@ func requestLogSafeColo(value string) string {
 	return value
 }
 
+func (d *DB) notifyRequestLogClientIP(ip string) {
+	if d == nil || d.onRequestLogClientIP == nil || strings.TrimSpace(ip) == "" {
+		return
+	}
+	d.onRequestLogClientIP(ip)
+}
+
+func (d *DB) recentRequestLogClientIPs(scanLimit, maxUnique int) []string {
+	if d == nil || d.db == nil || scanLimit <= 0 || maxUnique <= 0 {
+		return nil
+	}
+	rows, err := d.db.Query(`SELECT client_ip FROM request_logs WHERE client_ip != '' ORDER BY id DESC LIMIT ?`, scanLimit)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	seen := make(map[string]struct{}, maxUnique)
+	ips := make([]string, 0, maxUnique)
+	for rows.Next() {
+		var ip string
+		if err := rows.Scan(&ip); err != nil {
+			continue
+		}
+		ip = strings.TrimSpace(ip)
+		if ip == "" {
+			continue
+		}
+		if _, ok := seen[ip]; ok {
+			continue
+		}
+		seen[ip] = struct{}{}
+		ips = append(ips, ip)
+		if len(ips) >= maxUnique {
+			break
+		}
+	}
+	return ips
+}
+
 // EnqueueRequestLog never waits for SQLite. Request logging is optional
 // operator telemetry and must not add latency or backpressure to media traffic.
 func (d *DB) EnqueueRequestLog(event requestLogEvent) {
@@ -440,6 +479,9 @@ func (d *DB) EnqueueRequestLog(event requestLogEvent) {
 			d.edgeRequestLogSink(event)
 		}
 		return
+	}
+	if settings.LogWriteClientIP {
+		d.notifyRequestLogClientIP(event.ClientIP)
 	}
 	command := dynamicObservationCommand{
 		kind: dynamicObservationCommandRequestLogWrite,
@@ -835,7 +877,7 @@ func classifyRequestLogResource(r *http.Request) string {
 		return requestLogCategorySegment
 	case strings.Contains(path, "/subtitles/"), strings.HasSuffix(path, "/subtitles"), strings.Contains(path, "/captions/"), strings.Contains(path, "/emya/subtitle"), requestLogPathHasSuffix(path, ".srt", ".ass", ".ssa", ".vtt", ".sub", ".idx", ".sup"):
 		return requestLogCategorySubtitle
-	case strings.Contains(path, "/images/"), strings.HasSuffix(path, "/images"), strings.Contains(path, "/image/"), strings.Contains(path, "/icons/"), strings.Contains(path, "/branding/"), strings.Contains(path, "/covers/"), requestLogPathHasSuffix(path, ".jpg", ".jpeg", ".gif", ".png", ".svg", ".ico", ".webp", ".avif"):
+	case strings.Contains(path, "/images/"), strings.HasSuffix(path, "/images"), strings.Contains(path, "/image/"), strings.Contains(path, "/icons/"), strings.Contains(path, "/branding/"), strings.Contains(path, "/covers/"), strings.Contains(path, "/trickplay/"), requestLogPathHasSuffix(path, ".jpg", ".jpeg", ".gif", ".png", ".svg", ".ico", ".webp", ".avif", ".bif"):
 		return requestLogCategoryImage
 	case requestLogPathHasSuffix(path, ".js", ".css", ".woff", ".woff2", ".ttf", ".otf", ".map", ".webmanifest"):
 		return requestLogCategoryAsset
@@ -1156,4 +1198,38 @@ func (a *App) handleRequestLogs(w http.ResponseWriter, r *http.Request) {
 	default:
 		a.jsonErr(w, http.StatusMethodNotAllowed, "method not allowed")
 	}
+}
+
+const requestLogRegionLookupMaxIPs = 128
+
+// POST /api/request-logs/regions
+func (a *App) handleRequestLogRegions(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		a.jsonErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var payload struct {
+		IPs []string `json:"ips"`
+	}
+	if err := decodeJSONBody(w, r, &payload); err != nil {
+		a.jsonErr(w, http.StatusBadRequest, "invalid request")
+		return
+	}
+	if len(payload.IPs) > requestLogRegionLookupMaxIPs {
+		payload.IPs = payload.IPs[:requestLogRegionLookupMaxIPs]
+	}
+	regions := make(map[string]string, len(payload.IPs))
+	for _, raw := range payload.IPs {
+		ip := strings.TrimSpace(raw)
+		if ip == "" {
+			continue
+		}
+		if _, seen := regions[ip]; seen {
+			continue
+		}
+		regions[ip] = a.clientIPRegions.lookup(ip)
+	}
+	a.jsonOK(w, map[string]interface{}{"regions": regions})
 }

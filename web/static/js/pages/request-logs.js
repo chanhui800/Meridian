@@ -3,10 +3,18 @@ let requestLogStatusFilter = 'all';
 let requestLogDatePreset = '24h';
 let requestLogSearchTimer = null;
 let requestLogRefreshTimer = null;
+let requestLogPendingRegionTimer = null;
+let requestLogPendingRegionAttempts = 0;
+let requestLogPendingRegionLoading = false;
+let requestLogConsecutiveFailures = 0;
+let requestLogBackoffUntilMS = 0;
+let requestLogVisibilityUnsub = null;
 let requestLogLoadGeneration = 0;
+let requestLogActiveLoadGeneration = 0;
 let requestLogRenderGeneration = 0;
 let requestLogLoading = false;
 let requestLogReloadQueued = false;
+let requestLogQueuedOptions = null;
 let requestLogLatestID = 0;
 let requestLogLatestCursor = '';
 let requestLogLatestCursorAtMS = 0;
@@ -17,6 +25,8 @@ let requestLogLastDisplaySettings = null;
 let requestLogEntries = new Map();
 let requestLogDetailEntry = null;
 const requestLogUAWidthStorageKey = 'meridian-request-log-ua-width';
+const REQUEST_LOG_PENDING_REGION_LABEL = '查询中';
+const REQUEST_LOG_PENDING_REGION_DELAYS_MS = [450, 800, 1200, 2000, 3000, 5000];
 
 function requestLogDateOnlyValue(value) {
   if (typeof meridianDateOnlyValue === 'function') return meridianDateOnlyValue(value);
@@ -390,8 +400,9 @@ function requestLogSyncFilterChrome() {
 }
 
 function renderRequestLogs() {
+  stopRequestLogRefresh();
   const page = document.getElementById('page-request-logs');
-  const renderGeneration = ++requestLogRenderGeneration;
+  const renderGeneration = requestLogRenderGeneration;
   requestLogApplyUAWidth();
   requestLogLatestID = 0;
   requestLogLatestCursor = '';
@@ -451,7 +462,7 @@ function renderRequestLogs() {
         </details>
       </section>
       <section class="console-panel management-log-results" aria-label="请求日志列表">
-        <div class="management-list-meta"><span class="request-log-summary" id="request-log-summary">正在读取日志…</span><span class="console-muted">每 5 秒更新 · 点击记录查看详情</span></div>
+        <div class="management-list-meta"><span class="request-log-summary" id="request-log-summary">正在读取日志…</span><span class="console-muted" id="request-log-refresh-state" role="status">每 5 秒更新 · 点击记录查看详情</span></div>
         <div class="request-log-table-scroll">
           <table class="request-log-table">
             <colgroup><col class="request-log-col-site" data-log-field="site"><col class="request-log-col-node" data-log-field="node"><col class="request-log-col-user" data-log-field="user"><col class="request-log-col-category" data-log-field="category"><col class="request-log-col-status" data-log-field="status"><col class="request-log-col-ip" data-log-field="ip"><col class="request-log-col-ua" data-log-field="ua"><col class="request-log-col-upstream-ua" data-log-field="upstream-ua"><col class="request-log-col-backend" data-log-field="backend-address"><col class="request-log-col-time" data-log-field="timeline"></colgroup>
@@ -578,8 +589,25 @@ function renderRequestLogs() {
   loadRequestLogs({ showLoading: true });
   if (requestLogRefreshTimer) clearInterval(requestLogRefreshTimer);
   requestLogRefreshTimer = setInterval(() => {
-    if (Router.current === 'request-logs') loadRequestLogs({ showLoading: false, incremental: true });
+    if (Router.current !== 'request-logs') return;
+    if (typeof meridianIsPageHidden === 'function' && meridianIsPageHidden()) return;
+    if (Date.now() < requestLogBackoffUntilMS) return;
+    loadRequestLogs({ showLoading: false, incremental: true, background: true });
+    if (!requestLogPendingRegionTimer && !requestLogPendingRegionLoading && requestLogCollectPendingRegionIPs().length > 0) {
+      void requestLogPollPendingRegions();
+    }
   }, 5000);
+  if (requestLogVisibilityUnsub) requestLogVisibilityUnsub();
+  requestLogVisibilityUnsub = typeof meridianOnPageVisible === 'function'
+    ? meridianOnPageVisible(() => {
+      if (Router.current !== 'request-logs' || requestLogRenderGeneration !== renderGeneration) return;
+      requestLogBackoffUntilMS = 0;
+      loadRequestLogs({ showLoading: false, incremental: true, background: true });
+      if (requestLogCollectPendingRegionIPs().length > 0) {
+        requestLogSchedulePendingRegionPoll(true);
+      }
+    })
+    : null;
 }
 
 function stopRequestLogRefresh() {
@@ -594,12 +622,129 @@ function stopRequestLogRefresh() {
     clearInterval(requestLogRefreshTimer);
     requestLogRefreshTimer = null;
   }
+  if (requestLogPendingRegionTimer) {
+    clearTimeout(requestLogPendingRegionTimer);
+    requestLogPendingRegionTimer = null;
+  }
+  if (requestLogVisibilityUnsub) {
+    requestLogVisibilityUnsub();
+    requestLogVisibilityUnsub = null;
+  }
   if (requestLogSearchTimer) {
     clearTimeout(requestLogSearchTimer);
     requestLogSearchTimer = null;
   }
+  requestLogPendingRegionAttempts = 0;
+  requestLogPendingRegionLoading = false;
+  requestLogConsecutiveFailures = 0;
+  requestLogBackoffUntilMS = 0;
+  requestLogLoading = false;
+  requestLogActiveLoadGeneration = 0;
   requestLogReloadQueued = false;
+  requestLogQueuedOptions = null;
   requestLogDetailEntry = null;
+}
+
+function requestLogUpdateRefreshState(isError = false) {
+  const stateEl = document.getElementById('request-log-refresh-state');
+  if (!stateEl) return;
+  stateEl.textContent = isError ? '自动刷新异常，稍后重试 · 点击记录查看详情' : '每 5 秒更新 · 点击记录查看详情';
+  stateEl.classList?.toggle('is-error', isError);
+}
+
+function requestLogCollectPendingRegionIPs() {
+  const seen = new Set();
+  const ips = [];
+  for (const entry of requestLogEntries.values()) {
+    if (!entry || entry.client_region !== REQUEST_LOG_PENDING_REGION_LABEL) continue;
+    const ip = String(entry.client_ip || '').trim();
+    if (!ip || seen.has(ip)) continue;
+    seen.add(ip);
+    ips.push(ip);
+    if (ips.length >= 128) break;
+  }
+  return ips;
+}
+
+function requestLogApplyResolvedRegions(regions) {
+  if (!regions || typeof regions !== 'object') return false;
+  let updated = false;
+  let detailUpdated = false;
+  const body = document.getElementById('request-log-body');
+  const updatedByID = new Map();
+  for (const [id, entry] of requestLogEntries.entries()) {
+    if (!entry) continue;
+    const ip = String(entry.client_ip || '').trim();
+    if (!ip || !Object.prototype.hasOwnProperty.call(regions, ip)) continue;
+    const nextRegion = String(regions[ip] || '');
+    if (!nextRegion || nextRegion === entry.client_region) continue;
+    entry.client_region = nextRegion;
+    updatedByID.set(id, nextRegion);
+    updated = true;
+    if (requestLogDetailEntry && Number(requestLogDetailEntry.id) === Number(id)) {
+      requestLogDetailEntry.client_region = nextRegion;
+      detailUpdated = true;
+    }
+  }
+  if (updatedByID.size > 0 && body && typeof body.querySelectorAll === 'function') {
+    body.querySelectorAll('tr[data-log-id]').forEach(row => {
+      const id = Number(row?.dataset?.logId || 0);
+      if (!updatedByID.has(id)) return;
+      const regionEl = row.querySelector?.('.request-log-region');
+      if (regionEl) regionEl.textContent = updatedByID.get(id);
+    });
+  }
+  if (detailUpdated) requestLogRefreshOpenDetails();
+  return updated;
+}
+
+function requestLogSchedulePendingRegionPoll(resetAttempts = false) {
+  if (requestLogPendingRegionTimer) {
+    clearTimeout(requestLogPendingRegionTimer);
+    requestLogPendingRegionTimer = null;
+  }
+  if (resetAttempts) requestLogPendingRegionAttempts = 0;
+  if (typeof Router === 'undefined' || Router.current !== 'request-logs') return;
+  if (typeof API === 'undefined' || typeof API.resolveRequestLogRegions !== 'function') return;
+  if (typeof meridianIsPageHidden === 'function' && meridianIsPageHidden()) return;
+  if (requestLogPendingRegionAttempts >= REQUEST_LOG_PENDING_REGION_DELAYS_MS.length) return;
+  if (!requestLogCollectPendingRegionIPs().length) return;
+  const delay = REQUEST_LOG_PENDING_REGION_DELAYS_MS[requestLogPendingRegionAttempts];
+  requestLogPendingRegionTimer = setTimeout(() => {
+    requestLogPendingRegionTimer = null;
+    void requestLogPollPendingRegions();
+  }, delay);
+}
+
+async function requestLogPollPendingRegions() {
+  if (requestLogPendingRegionLoading) return;
+  if (typeof Router === 'undefined' || Router.current !== 'request-logs') return;
+  if (typeof API === 'undefined' || typeof API.resolveRequestLogRegions !== 'function') return;
+  if (typeof meridianIsPageHidden === 'function' && meridianIsPageHidden()) return;
+  const pendingIPs = requestLogCollectPendingRegionIPs();
+  if (!pendingIPs.length) {
+    requestLogPendingRegionAttempts = 0;
+    return;
+  }
+  const renderGeneration = requestLogRenderGeneration;
+  requestLogPendingRegionLoading = true;
+  requestLogPendingRegionAttempts += 1;
+  try {
+    const response = await API.resolveRequestLogRegions(pendingIPs, { priority: 'low' });
+    if (renderGeneration !== requestLogRenderGeneration || Router.current !== 'request-logs') return;
+    if (response && response.regions) {
+      requestLogApplyResolvedRegions(response.regions);
+    }
+  } catch (_) {
+    // Silent fallback: the next 5s tick or manual refresh will retry.
+  } finally {
+    if (renderGeneration === requestLogRenderGeneration) {
+      requestLogPendingRegionLoading = false;
+      if (Router.current === 'request-logs' && requestLogCollectPendingRegionIPs().length > 0) {
+        requestLogSchedulePendingRegionPoll(false);
+      }
+    }
+  }
 }
 
 function setRequestLogActivePill(containerId, activeButton) {
@@ -677,13 +822,22 @@ function requestLogMergeAndRenderIncremental(body, incoming) {
 
 async function loadRequestLogs(options = {}) {
   const body = document.getElementById('request-log-body');
-  if (!body) return;
+  if ((typeof Router !== 'undefined' && Router.current !== 'request-logs') || !body) return;
   if (requestLogLoading) {
     requestLogReloadQueued = true;
+    const isIncrementalBackground = options.incremental === true && options.background === true;
+    if (!requestLogQueuedOptions) {
+      requestLogQueuedOptions = isIncrementalBackground
+        ? { showLoading: false, incremental: true, background: true }
+        : { showLoading: options.showLoading === true };
+    } else if (!isIncrementalBackground) {
+      requestLogQueuedOptions = { showLoading: options.showLoading === true || requestLogQueuedOptions.showLoading === true };
+    }
     if (options.incremental !== true) requestLogLoadGeneration += 1;
     return;
   }
   requestLogReloadQueued = false;
+  requestLogQueuedOptions = null;
   const from = document.getElementById('request-log-from').value;
   const to = document.getElementById('request-log-to').value;
   const range = requestLogRangeMilliseconds(from, to);
@@ -695,7 +849,12 @@ async function loadRequestLogs(options = {}) {
   const status = requestLogStatusFilter;
   const query = document.getElementById('request-log-search').value.trim();
   const filterKey = JSON.stringify([from, to, category, status, query]);
+  const background = options.background === true;
   const incremental = options.incremental === true && requestLogLatestID > 0 && requestLogAppliedFilters === filterKey;
+  if (!background) {
+    requestLogConsecutiveFailures = 0;
+    requestLogBackoffUntilMS = 0;
+  }
   if (!incremental) {
     requestLogLatestID = 0;
     requestLogLatestCursor = '';
@@ -707,6 +866,7 @@ async function loadRequestLogs(options = {}) {
     && category === requestLogCategoryFilter && status === requestLogStatusFilter
     && query === document.getElementById('request-log-search')?.value.trim();
   const generation = ++requestLogLoadGeneration;
+  requestLogActiveLoadGeneration = generation;
   requestLogLoading = true;
   if (options.showLoading === true && !body.querySelector('tr[data-log-id]')) {
     body.innerHTML = '<tr><td colspan="10" class="request-log-empty">正在加载…</td></tr>';
@@ -721,12 +881,16 @@ async function loadRequestLogs(options = {}) {
       // to its newest cursor, including bursts larger than the old 100-row page.
       limit: 500,
       ...(incremental ? (requestLogLatestCursor ? { after_cursor: requestLogLatestCursor, after_id: requestLogLatestID } : { after_id: requestLogLatestID }) : {}),
-    });
+    }, background ? { priority: 'low' } : undefined);
     if (generation !== requestLogLoadGeneration || Router.current !== 'request-logs' || !response) return;
     if (!filtersUnchanged()) {
       requestLogReloadQueued = true;
+      requestLogQueuedOptions = { showLoading: requestLogQueuedOptions?.showLoading === true };
       return;
     }
+    requestLogConsecutiveFailures = 0;
+    requestLogBackoffUntilMS = 0;
+    requestLogUpdateRefreshState(false);
     const rawIncoming = response.logs || [];
     if (incremental) {
       if (response.has_more === true) {
@@ -734,6 +898,7 @@ async function loadRequestLogs(options = {}) {
         // late-finishing streams past the 500-row page). Re-sync with a full
         // top-500 reload instead of advancing the watermark past unseen rows.
         requestLogReloadQueued = true;
+        requestLogQueuedOptions = { showLoading: requestLogQueuedOptions?.showLoading === true };
         return;
       }
       const incoming = rawIncoming.filter(entry => {
@@ -759,6 +924,9 @@ async function loadRequestLogs(options = {}) {
       requestLogAppliedFilters = filterKey;
     }
     for (const entry of rawIncoming) requestLogTrackLatestCursor(entry);
+    if (requestLogCollectPendingRegionIPs().length > 0) {
+      requestLogSchedulePendingRegionPoll(!incremental || rawIncoming.length > 0);
+    }
     const dropped = Number(response.dropped_logs || 0);
     const visibleCount = body.querySelectorAll('tr[data-log-id]').length;
     document.getElementById('request-log-summary').textContent = dropped > 0
@@ -768,17 +936,32 @@ async function loadRequestLogs(options = {}) {
     if (generation !== requestLogLoadGeneration || Router.current !== 'request-logs') return;
     if (!filtersUnchanged()) {
       requestLogReloadQueued = true;
+      requestLogQueuedOptions = { showLoading: requestLogQueuedOptions?.showLoading === true };
       return;
     }
     if (!body.querySelector('tr[data-log-id]')) {
       body.innerHTML = '<tr><td colspan="10" class="request-log-empty request-log-error">日志读取失败</td></tr>';
     }
-    Toast.error(error.message);
+    if (background) {
+      requestLogConsecutiveFailures += 1;
+      const delay = typeof meridianBackoffDelay === 'function'
+        ? meridianBackoffDelay(5000, requestLogConsecutiveFailures, 30000)
+        : Math.min(30000, 5000 * Math.pow(2, Math.min(requestLogConsecutiveFailures, 4)));
+      requestLogBackoffUntilMS = Date.now() + delay;
+      requestLogUpdateRefreshState(true);
+    } else {
+      Toast.error(error.message);
+    }
   } finally {
-    requestLogLoading = false;
-    if (requestLogReloadQueued && Router.current === 'request-logs') {
-      requestLogReloadQueued = false;
-      loadRequestLogs({ showLoading: false });
+    if (generation === requestLogActiveLoadGeneration) {
+      requestLogLoading = false;
+      requestLogActiveLoadGeneration = 0;
+      if (requestLogReloadQueued && Router.current === 'request-logs') {
+        const nextOptions = requestLogQueuedOptions || { showLoading: false };
+        requestLogReloadQueued = false;
+        requestLogQueuedOptions = null;
+        loadRequestLogs(nextOptions);
+      }
     }
   }
 }
@@ -1006,7 +1189,8 @@ function showRequestLogDetails(entry) {
 async function clearRequestLogs() {
   if (!confirm('确认清空全部请求日志？该操作不可撤销。')) return;
   try {
-    await API.clearRequestLogs();
+    const result = await API.clearRequestLogs();
+    if (!result || (typeof Router !== 'undefined' && Router.current !== 'request-logs')) return;
     Toast.success('请求日志已清空');
     requestLogLatestID = 0;
     requestLogLatestCursor = '';
@@ -1014,6 +1198,7 @@ async function clearRequestLogs() {
     requestLogLatestCursorID = 0;
     loadRequestLogs();
   } catch (error) {
+    if (typeof Router !== 'undefined' && Router.current !== 'request-logs') return;
     Toast.error(error.message);
   }
 }
@@ -1022,12 +1207,14 @@ async function clearAssetCache() {
   if (!confirm('确认清除所有站点的图片与静态资源缓存？站点配置和请求日志不会受到影响。')) return;
   try {
     const result = await API.clearAssetCache();
+    if (!result || (typeof Router !== 'undefined' && Router.current !== 'request-logs')) return;
     if (result?.status === 'pending' && Number(result.nodes_pending || 0) > 0) {
       Toast.success(`主控缓存已清除，${result.nodes_pending} 个节点将在下次配置同步后清除`);
     } else {
       Toast.success('资产缓存已清除');
     }
   } catch (error) {
+    if (typeof Router !== 'undefined' && Router.current !== 'request-logs') return;
     Toast.error(error.message);
   }
 }

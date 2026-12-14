@@ -12,12 +12,13 @@ import (
 )
 
 type TrafficLog struct {
-	ID         int64  `json:"id"`
-	SiteID     int64  `json:"site_id"`
-	BytesIn    int64  `json:"bytes_in"`
-	BytesOut   int64  `json:"bytes_out"`
-	Requests   int64  `json:"requests"`
-	RecordedAt string `json:"recorded_at"`
+	ID            int64  `json:"id"`
+	SiteID        int64  `json:"site_id"`
+	BytesIn       int64  `json:"bytes_in"`
+	BytesOut      int64  `json:"bytes_out"`
+	CacheBytesOut int64  `json:"cache_bytes_out,omitempty"`
+	Requests      int64  `json:"requests"`
+	RecordedAt    string `json:"recorded_at"`
 	// RecordedAtMS is the local wall-clock bucket represented as an epoch in
 	// the server's local timezone. traffic_logs intentionally stores wall-clock
 	// text for backwards compatibility, so clients must not interpret the
@@ -34,11 +35,13 @@ type SiteTraffic struct {
 	Running            bool   `json:"running"`
 	TrafficQuota       int64  `json:"traffic_quota"`
 	PersistedTraffic   int64  `json:"persisted_traffic"`
-	BytesIn            int64  `json:"bytes_in"`
-	BytesOut           int64  `json:"bytes_out"`
-	CumulativeBytesIn  int64  `json:"cumulative_bytes_in"`
-	CumulativeBytesOut int64  `json:"cumulative_bytes_out"`
-	TrafficUsed        int64  `json:"traffic_used"`
+	BytesIn                 int64  `json:"bytes_in"`
+	BytesOut                int64  `json:"bytes_out"`
+	CacheBytesOut           int64  `json:"cache_bytes_out,omitempty"`
+	CumulativeBytesIn       int64  `json:"cumulative_bytes_in"`
+	CumulativeBytesOut      int64  `json:"cumulative_bytes_out"`
+	CumulativeCacheBytesOut int64  `json:"cumulative_cache_bytes_out,omitempty"`
+	TrafficUsed             int64  `json:"traffic_used"`
 	MonthlyTraffic     int64  `json:"monthly_traffic"`
 	Requests           int64  `json:"requests"`
 	SampledAtMS        int64  `json:"sampled_at_ms,omitempty"`
@@ -49,11 +52,11 @@ type SiteTraffic struct {
 	AgentUploadBPS        float64 `json:"agent_upload_bps,omitempty"`
 	AgentRateValid        bool    `json:"agent_rate_valid,omitempty"`
 	CacheSizeBytes        int64   `json:"cache_size_bytes,omitempty"`
-	AgentRuntime          bool    `json:"-"`
+	AgentRuntime          bool    `json:"agent_runtime,omitempty"`
 	AgentReceivedAtMS     int64   `json:"agent_received_at_ms,omitempty"`
 	AgentRateReceivedAtMS int64   `json:"agent_rate_received_at_ms,omitempty"`
 	AgentCounterDomain    uint64  `json:"-"`
-	AgentNodeID           int64   `json:"-"`
+	AgentNodeID           int64   `json:"agent_node_id,omitempty"`
 	AgentReportSessionID  string  `json:"-"`
 	AgentCounterEpoch     uint64  `json:"-"`
 }
@@ -99,8 +102,10 @@ type NodeSiteLiveTraffic struct {
 	Running                  bool
 	CumulativeBytesIn        int64
 	CumulativeBytesOut       int64
+	CumulativeCacheBytesOut  int64
 	PersistedBytesIn         int64
 	PersistedBytesOut        int64
+	PersistedCacheBytesOut   int64
 	Requests                 int64
 	PersistedRequests        int64
 	PersistedReportSessionID string
@@ -160,10 +165,24 @@ func trafficWallClockMillis(recordedAt string) int64 {
 }
 
 func (d *DB) addTrafficWithRequests(siteID, bytesIn, bytesOut, requests int64) error {
-	return d.addTrafficWithRequestsAt(siteID, bytesIn, bytesOut, requests, time.Now())
+	return d.addTrafficWithRequestsAndCacheAt(siteID, bytesIn, bytesOut, 0, requests, time.Now())
+}
+
+func (d *DB) addTrafficWithRequestsAndCache(siteID, bytesIn, bytesOut, cacheBytesOut, requests int64) error {
+	return d.addTrafficWithRequestsAndCacheAt(siteID, bytesIn, bytesOut, cacheBytesOut, requests, time.Now())
 }
 
 func (d *DB) addTrafficWithRequestsAt(siteID, bytesIn, bytesOut, requests int64, now time.Time) error {
+	return d.addTrafficWithRequestsAndCacheAt(siteID, bytesIn, bytesOut, 0, requests, now)
+}
+
+func (d *DB) addTrafficWithRequestsAndCacheAt(siteID, bytesIn, bytesOut, cacheBytesOut, requests int64, now time.Time) error {
+	if cacheBytesOut < 0 {
+		cacheBytesOut = 0
+	}
+	if cacheBytesOut > bytesOut {
+		cacheBytesOut = bytesOut
+	}
 	minute := trafficMinuteBucket(now)
 	tx, err := d.db.Begin()
 	if err != nil {
@@ -172,13 +191,14 @@ func (d *DB) addTrafficWithRequestsAt(siteID, bytesIn, bytesOut, requests int64,
 	defer tx.Rollback()
 
 	if _, err := tx.Exec(
-		`INSERT INTO traffic_logs (site_id, bytes_in, bytes_out, requests, recorded_at, recorded_at_ms)
-		 VALUES (?,?,?,?,?,?)
+		`INSERT INTO traffic_logs (site_id, bytes_in, bytes_out, cache_bytes_out, requests, recorded_at, recorded_at_ms)
+		 VALUES (?,?,?,?,?,?,?)
 		 ON CONFLICT(site_id, recorded_at) DO UPDATE SET
-			bytes_in = traffic_logs.bytes_in + excluded.bytes_in,
-			bytes_out = traffic_logs.bytes_out + excluded.bytes_out,
-			requests = traffic_logs.requests + excluded.requests`,
-		siteID, bytesIn, bytesOut, requests, minute, trafficWallClockMillis(minute),
+			bytes_in = CASE WHEN traffic_logs.bytes_in > 9223372036854775807 - excluded.bytes_in THEN 9223372036854775807 ELSE traffic_logs.bytes_in + excluded.bytes_in END,
+			bytes_out = CASE WHEN traffic_logs.bytes_out > 9223372036854775807 - excluded.bytes_out THEN 9223372036854775807 ELSE traffic_logs.bytes_out + excluded.bytes_out END,
+			cache_bytes_out = CASE WHEN traffic_logs.cache_bytes_out > 9223372036854775807 - excluded.cache_bytes_out THEN 9223372036854775807 ELSE traffic_logs.cache_bytes_out + excluded.cache_bytes_out END,
+			requests = CASE WHEN traffic_logs.requests > 9223372036854775807 - excluded.requests THEN 9223372036854775807 ELSE traffic_logs.requests + excluded.requests END`,
+		siteID, bytesIn, bytesOut, cacheBytesOut, requests, minute, trafficWallClockMillis(minute),
 	); err != nil {
 		return err
 	}
@@ -187,10 +207,16 @@ func (d *DB) addTrafficWithRequestsAt(siteID, bytesIn, bytesOut, requests int64,
 	// addition to avoiding unnecessary writes, lifecycle shutdown relies on the
 	// pre-close request-count checkpoint remaining independent from a later
 	// byte-persistence failure after ingress has irreversibly closed.
-	if bytesIn != 0 || bytesOut != 0 {
+	if bytesIn != 0 || bytesOut != 0 || cacheBytesOut != 0 {
+		totalBytes := saturatingAddInt64(bytesIn, bytesOut)
 		if _, err := tx.Exec(
-			"UPDATE sites SET traffic_used=traffic_used+?+?, traffic_used_in=traffic_used_in+?, traffic_used_out=traffic_used_out+?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-			bytesIn, bytesOut, bytesIn, bytesOut, siteID,
+			`UPDATE sites SET
+				traffic_used=CASE WHEN traffic_used > 9223372036854775807 - ? THEN 9223372036854775807 ELSE traffic_used + ? END,
+				traffic_used_in=CASE WHEN traffic_used_in > 9223372036854775807 - ? THEN 9223372036854775807 ELSE traffic_used_in + ? END,
+				traffic_used_out=CASE WHEN traffic_used_out > 9223372036854775807 - ? THEN 9223372036854775807 ELSE traffic_used_out + ? END,
+				traffic_used_cache_out=CASE WHEN traffic_used_cache_out > 9223372036854775807 - ? THEN 9223372036854775807 ELSE traffic_used_cache_out + ? END,
+				updated_at=CURRENT_TIMESTAMP WHERE id=?`,
+			totalBytes, totalBytes, bytesIn, bytesIn, bytesOut, bytesOut, cacheBytesOut, cacheBytesOut, siteID,
 		); err != nil {
 			return err
 		}
@@ -201,7 +227,7 @@ func (d *DB) addTrafficWithRequestsAt(siteID, bytesIn, bytesOut, requests int64,
 
 func (d *DB) GetTrafficLogs(siteID int64, hours int) ([]TrafficLog, error) {
 	rows, err := d.db.Query(
-		"SELECT id, site_id, bytes_in, bytes_out, requests, recorded_at, recorded_at_ms FROM traffic_logs WHERE site_id=? AND (recorded_at_ms>=? OR (recorded_at_ms=0 AND recorded_at>=?)) ORDER BY recorded_at_ms, recorded_at",
+		"SELECT id, site_id, bytes_in, bytes_out, cache_bytes_out, requests, recorded_at, recorded_at_ms FROM traffic_logs WHERE site_id=? AND (recorded_at_ms>=? OR (recorded_at_ms=0 AND recorded_at>=?)) ORDER BY recorded_at_ms, recorded_at",
 		siteID, time.Now().Add(-time.Duration(hours)*time.Hour).UnixMilli(), time.Now().Add(-time.Duration(hours)*time.Hour).Format("2006-01-02 15:04:05"),
 	)
 	if err != nil {
@@ -211,7 +237,7 @@ func (d *DB) GetTrafficLogs(siteID int64, hours int) ([]TrafficLog, error) {
 	var logs []TrafficLog
 	for rows.Next() {
 		var l TrafficLog
-		if err := rows.Scan(&l.ID, &l.SiteID, &l.BytesIn, &l.BytesOut, &l.Requests, &l.RecordedAt, &l.RecordedAtMS); err != nil {
+		if err := rows.Scan(&l.ID, &l.SiteID, &l.BytesIn, &l.BytesOut, &l.CacheBytesOut, &l.Requests, &l.RecordedAt, &l.RecordedAtMS); err != nil {
 			return nil, err
 		}
 		if l.RecordedAtMS == 0 {
@@ -225,14 +251,14 @@ func (d *DB) GetTrafficLogs(siteID int64, hours int) ([]TrafficLog, error) {
 	if logs == nil {
 		logs = []TrafficLog{}
 	}
-	nodeRows, err := d.db.Query("SELECT id,site_id,bytes_in,bytes_out,requests,recorded_at_ms FROM node_site_traffic_logs WHERE site_id=? AND recorded_at_ms>=? ORDER BY recorded_at_ms", siteID, time.Now().Add(-time.Duration(hours)*time.Hour).UnixMilli())
+	nodeRows, err := d.db.Query("SELECT id,site_id,bytes_in,bytes_out,cache_bytes_out,requests,recorded_at_ms FROM node_site_traffic_logs WHERE site_id=? AND recorded_at_ms>=? ORDER BY recorded_at_ms", siteID, time.Now().Add(-time.Duration(hours)*time.Hour).UnixMilli())
 	if err != nil {
 		return nil, err
 	}
 	defer nodeRows.Close()
 	for nodeRows.Next() {
 		var l TrafficLog
-		if err := nodeRows.Scan(&l.ID, &l.SiteID, &l.BytesIn, &l.BytesOut, &l.Requests, &l.RecordedAtMS); err != nil {
+		if err := nodeRows.Scan(&l.ID, &l.SiteID, &l.BytesIn, &l.BytesOut, &l.CacheBytesOut, &l.Requests, &l.RecordedAtMS); err != nil {
 			return nil, err
 		}
 		l.RecordedAt = time.UnixMilli(l.RecordedAtMS).In(time.Local).Format("2006-01-02 15:04:05")
@@ -249,6 +275,16 @@ func (d *DB) GetTrafficLogs(siteID int64, hours int) ([]TrafficLog, error) {
 // lifetime counters, which remain intact after old history is pruned. The log
 // table stores local wall-clock buckets for backwards compatibility. Use the
 // same text format as trafficMinuteBucket instead of UTC serialization.
+// saturatingSQLSum builds an exact 64-bit saturating SUM expression for
+// non-negative SQLite INTEGER columns. Unlike binary '+', SQLite's SUM()
+// aggregate aborts with "integer overflow" instead of promoting to REAL when
+// summing multiple integer rows whose total exceeds math.MaxInt64.
+func saturatingSQLSum(col string) string {
+	hi := "COALESCE(SUM(CAST(" + col + " AS INTEGER) >> 32), 0)"
+	lo := "COALESCE(SUM(CAST(" + col + " AS INTEGER) & 4294967295), 0)"
+	return "CASE WHEN " + hi + " + (" + lo + " >> 32) > 2147483647 THEN 9223372036854775807 ELSE ((" + hi + " + (" + lo + " >> 32)) << 32) | (" + lo + " & 4294967295) END"
+}
+
 func (d *DB) SumTrafficSince(start time.Time, billingMode string) (int64, error) {
 	if start.IsZero() {
 		bySite, err := d.SumTrafficSinceBySite(start, billingMode)
@@ -261,23 +297,23 @@ func (d *DB) SumTrafficSince(start time.Time, billingMode string) (int64, error)
 		}
 		return total, nil
 	}
-	var bytesIn, bytesOut int64
+	var bytesIn, bytesOut, cacheBytesOut int64
 	startMS := start.UnixMilli()
 	startText := start.In(time.Local).Format("2006-01-02 15:04:05")
 	err := d.db.QueryRow(`
 		WITH source AS (
-			SELECT bytes_in, bytes_out
+			SELECT bytes_in, bytes_out, cache_bytes_out
 			FROM traffic_logs
 			WHERE recorded_at_ms >= ? OR (recorded_at_ms = 0 AND recorded_at >= ?)
 			UNION ALL
-			SELECT bytes_in, bytes_out
+			SELECT bytes_in, bytes_out, cache_bytes_out
 			FROM node_site_traffic_logs
 			WHERE recorded_at_ms >= ?
 		)
-		SELECT COALESCE(SUM(bytes_in), 0), COALESCE(SUM(bytes_out), 0)
+		SELECT ` + saturatingSQLSum("bytes_in") + `, ` + saturatingSQLSum("bytes_out") + `, ` + saturatingSQLSum("cache_bytes_out") + `
 		FROM source
-	`, startMS, startText, startMS).Scan(&bytesIn, &bytesOut)
-	return trafficBillableBytes(billingMode, bytesIn, bytesOut), err
+	`, startMS, startText, startMS).Scan(&bytesIn, &bytesOut, &cacheBytesOut)
+	return trafficBillableBytesWithCache(billingMode, bytesIn, bytesOut, cacheBytesOut), err
 }
 
 // SumTrafficSinceBySite returns the same billing-mode projection as
@@ -305,15 +341,15 @@ func queryTrafficSinceBySite(ctx context.Context, queryer trafficTotalsQueryer, 
 	startText := start.In(time.Local).Format("2006-01-02 15:04:05")
 	rows, err := queryer.QueryContext(ctx, `
 		WITH source AS (
-			SELECT site_id, bytes_in, bytes_out
+			SELECT site_id, bytes_in, bytes_out, cache_bytes_out
 			FROM traffic_logs
 			WHERE recorded_at_ms >= ? OR (recorded_at_ms = 0 AND recorded_at >= ?)
 			UNION ALL
-			SELECT site_id, bytes_in, bytes_out
+			SELECT site_id, bytes_in, bytes_out, cache_bytes_out
 			FROM node_site_traffic_logs
 			WHERE recorded_at_ms >= ?
 		)
-		SELECT site_id, COALESCE(SUM(bytes_in), 0), COALESCE(SUM(bytes_out), 0)
+		SELECT site_id, ` + saturatingSQLSum("bytes_in") + `, ` + saturatingSQLSum("bytes_out") + `, ` + saturatingSQLSum("cache_bytes_out") + `
 		FROM source
 		GROUP BY site_id
 	`, startMS, startText, startMS)
@@ -323,11 +359,11 @@ func queryTrafficSinceBySite(ctx context.Context, queryer trafficTotalsQueryer, 
 	defer rows.Close()
 	result := make(map[int64]int64)
 	for rows.Next() {
-		var siteID, bytesIn, bytesOut int64
-		if err := rows.Scan(&siteID, &bytesIn, &bytesOut); err != nil {
+		var siteID, bytesIn, bytesOut, cacheBytesOut int64
+		if err := rows.Scan(&siteID, &bytesIn, &bytesOut, &cacheBytesOut); err != nil {
 			return nil, err
 		}
-		result[siteID] = trafficBillableBytes(billingMode, bytesIn, bytesOut)
+		result[siteID] = trafficBillableBytesWithCache(billingMode, bytesIn, bytesOut, cacheBytesOut)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -336,7 +372,7 @@ func queryTrafficSinceBySite(ctx context.Context, queryer trafficTotalsQueryer, 
 }
 
 func queryLifetimeTrafficBySite(ctx context.Context, queryer trafficTotalsQueryer, billingMode string) (map[int64]int64, error) {
-	rows, err := queryer.QueryContext(ctx, "SELECT id, traffic_used, traffic_used_in, traffic_used_out FROM sites")
+	rows, err := queryer.QueryContext(ctx, "SELECT id, traffic_used, traffic_used_in, traffic_used_out, traffic_used_cache_out FROM sites")
 	if err != nil {
 		return nil, err
 	}
@@ -344,11 +380,11 @@ func queryLifetimeTrafficBySite(ctx context.Context, queryer trafficTotalsQuerye
 	result := make(map[int64]int64)
 	for rows.Next() {
 		var site Site
-		if err := rows.Scan(&site.ID, &site.TrafficUsed, &site.TrafficUsedIn, &site.TrafficUsedOut); err != nil {
+		if err := rows.Scan(&site.ID, &site.TrafficUsed, &site.TrafficUsedIn, &site.TrafficUsedOut, &site.TrafficUsedCacheOut); err != nil {
 			return nil, err
 		}
 		bytesIn, bytesOut := siteTrafficDirections(site)
-		result[site.ID] = trafficBillableBytes(billingMode, bytesIn, bytesOut)
+		result[site.ID] = trafficBillableBytesWithCache(billingMode, bytesIn, bytesOut, site.TrafficUsedCacheOut)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -381,8 +417,8 @@ type trafficQueryer interface {
 func sumTrafficSinceForSiteQuery(queryer trafficQueryer, siteID int64, start time.Time, billingMode string) (int64, error) {
 	if start.IsZero() {
 		var site Site
-		err := queryer.QueryRow("SELECT traffic_used, traffic_used_in, traffic_used_out FROM sites WHERE id=?", siteID).
-			Scan(&site.TrafficUsed, &site.TrafficUsedIn, &site.TrafficUsedOut)
+		err := queryer.QueryRow("SELECT traffic_used, traffic_used_in, traffic_used_out, traffic_used_cache_out FROM sites WHERE id=?", siteID).
+			Scan(&site.TrafficUsed, &site.TrafficUsedIn, &site.TrafficUsedOut, &site.TrafficUsedCacheOut)
 		if errors.Is(err, sql.ErrNoRows) {
 			return 0, nil
 		}
@@ -390,25 +426,25 @@ func sumTrafficSinceForSiteQuery(queryer trafficQueryer, siteID int64, start tim
 			return 0, err
 		}
 		bytesIn, bytesOut := siteTrafficDirections(site)
-		return trafficBillableBytes(billingMode, bytesIn, bytesOut), nil
+		return trafficBillableBytesWithCache(billingMode, bytesIn, bytesOut, site.TrafficUsedCacheOut), nil
 	}
-	var bytesIn, bytesOut int64
+	var bytesIn, bytesOut, cacheBytesOut int64
 	startMS := start.UnixMilli()
 	startText := start.In(time.Local).Format("2006-01-02 15:04:05")
 	err := queryer.QueryRow(`
 		WITH source AS (
-			SELECT bytes_in, bytes_out
+			SELECT bytes_in, bytes_out, cache_bytes_out
 			FROM traffic_logs
 			WHERE site_id=? AND (recorded_at_ms >= ? OR (recorded_at_ms = 0 AND recorded_at >= ?))
 			UNION ALL
-			SELECT bytes_in, bytes_out
+			SELECT bytes_in, bytes_out, cache_bytes_out
 			FROM node_site_traffic_logs
 			WHERE site_id=? AND recorded_at_ms >= ?
 		)
-		SELECT COALESCE(SUM(bytes_in), 0), COALESCE(SUM(bytes_out), 0)
+		SELECT ` + saturatingSQLSum("bytes_in") + `, ` + saturatingSQLSum("bytes_out") + `, ` + saturatingSQLSum("cache_bytes_out") + `
 		FROM source
-		`, siteID, startMS, startText, siteID, startMS).Scan(&bytesIn, &bytesOut)
-	return trafficBillableBytes(billingMode, bytesIn, bytesOut), err
+		`, siteID, startMS, startText, siteID, startMS).Scan(&bytesIn, &bytesOut, &cacheBytesOut)
+	return trafficBillableBytesWithCache(billingMode, bytesIn, bytesOut, cacheBytesOut), err
 }
 
 // NodeSiteLiveTrafficSnapshot returns the last Agent sample for each site
@@ -421,6 +457,7 @@ func (d *DB) NodeSiteLiveTrafficSnapshot(now time.Time) (map[int64]NodeSiteLiveT
 			sch.applied_node_id,
 			COALESCE(c.last_bytes_in, 0),
 			COALESCE(c.last_bytes_out, 0),
+			COALESCE(c.last_cache_bytes_out, 0),
 			COALESCE(c.last_request_count, sch.agent_request_count, 0),
 			COALESCE(c.last_request_count, 0),
 			COALESCE(c.report_session_id, ''),
@@ -451,11 +488,12 @@ func (d *DB) NodeSiteLiveTrafficSnapshot(now time.Time) (map[int64]NodeSiteLiveT
 		var nodeLastSeenMS int64
 		var nodeEnabled int
 		var listenerError, dnsStatus, activeSession, reportedSession, persistedBootID string
-		if err := rows.Scan(&value.SiteID, &value.NodeID, &value.CumulativeBytesIn, &value.CumulativeBytesOut, &value.Requests, &value.PersistedRequests, &value.PersistedReportSessionID, &persistedBootID, &value.CacheSizeBytes, &value.SampledAtMS, &nodeLastSeenMS, &nodeEnabled, &listenerError, &dnsStatus, &activeSession, &reportedSession); err != nil {
+		if err := rows.Scan(&value.SiteID, &value.NodeID, &value.CumulativeBytesIn, &value.CumulativeBytesOut, &value.CumulativeCacheBytesOut, &value.Requests, &value.PersistedRequests, &value.PersistedReportSessionID, &persistedBootID, &value.CacheSizeBytes, &value.SampledAtMS, &nodeLastSeenMS, &nodeEnabled, &listenerError, &dnsStatus, &activeSession, &reportedSession); err != nil {
 			return nil, err
 		}
 		value.PersistedBytesIn = value.CumulativeBytesIn
 		value.PersistedBytesOut = value.CumulativeBytesOut
+		value.PersistedCacheBytesOut = value.CumulativeCacheBytesOut
 		if separator := strings.LastIndexByte(persistedBootID, ':'); separator >= 0 {
 			value.PersistedCounterEpoch, _ = strconv.ParseUint(persistedBootID[separator+1:], 10, 64)
 		}
@@ -467,6 +505,7 @@ func (d *DB) NodeSiteLiveTrafficSnapshot(now time.Time) (map[int64]NodeSiteLiveT
 		if live, ok := liveOverlay[liveKey]; ok && (activeSession == "" || activeSession == live.reportSessionID) {
 			value.CumulativeBytesIn = live.CumulativeBytesIn
 			value.CumulativeBytesOut = live.CumulativeBytesOut
+			value.CumulativeCacheBytesOut = live.CumulativeCacheBytesOut
 			value.Requests = live.Requests
 			value.SampledAtMS = live.SampledAtMS
 			value.AgentSampledAtMS = live.AgentSampledAtMS
@@ -506,15 +545,15 @@ func queryTrafficTrendLogsGrouped(queryer trafficTrendRowsQueryer, siteID *int64
 	}
 	startMS, endMS := start.UnixMilli(), end.UnixMilli()
 	query := `WITH source AS (
-		SELECT site_id, bytes_in, bytes_out, requests, recorded_at_ms FROM traffic_logs WHERE recorded_at_ms>=? AND recorded_at_ms<?
+		SELECT site_id, bytes_in, bytes_out, cache_bytes_out, requests, recorded_at_ms FROM traffic_logs WHERE recorded_at_ms>=? AND recorded_at_ms<?
 		UNION ALL
-		SELECT site_id, bytes_in, bytes_out, requests, recorded_at_ms FROM node_site_traffic_logs WHERE recorded_at_ms>=? AND recorded_at_ms<?
+		SELECT site_id, bytes_in, bytes_out, cache_bytes_out, requests, recorded_at_ms FROM node_site_traffic_logs WHERE recorded_at_ms>=? AND recorded_at_ms<?
 	), bucketed AS (
-		SELECT site_id, bytes_in, bytes_out, requests,
+		SELECT site_id, bytes_in, bytes_out, cache_bytes_out, requests,
 			(? + ((recorded_at_ms - ?) / ?) * ?) AS bucket_ms
 		FROM source
 	)
-	SELECT site_id, COALESCE(SUM(bytes_in),0), COALESCE(SUM(bytes_out),0), COALESCE(SUM(requests),0), bucket_ms
+	SELECT site_id, ` + saturatingSQLSum("bytes_in") + `, ` + saturatingSQLSum("bytes_out") + `, ` + saturatingSQLSum("cache_bytes_out") + `, ` + saturatingSQLSum("requests") + `, bucket_ms
 	FROM bucketed`
 	args := []any{startMS, endMS, startMS, endMS, startMS, startMS, bucketMS, bucketMS}
 	if siteID != nil {
@@ -530,7 +569,7 @@ func queryTrafficTrendLogsGrouped(queryer trafficTrendRowsQueryer, siteID *int64
 	logs := make([]TrafficLog, 0)
 	for rows.Next() {
 		var l TrafficLog
-		if err := rows.Scan(&l.SiteID, &l.BytesIn, &l.BytesOut, &l.Requests, &l.RecordedAtMS); err != nil {
+		if err := rows.Scan(&l.SiteID, &l.BytesIn, &l.BytesOut, &l.CacheBytesOut, &l.Requests, &l.RecordedAtMS); err != nil {
 			return nil, err
 		}
 		l.RecordedAt = time.UnixMilli(l.RecordedAtMS).In(time.Local).Format("2006-01-02 15:04:05")
@@ -543,7 +582,7 @@ func queryTrafficTrendLogsGrouped(queryer trafficTrendRowsQueryer, siteID *int64
 	// historical trends match SumTrafficSince / SumRequestsSince exactly.
 	startText := start.In(time.Local).Format("2006-01-02 15:04:05")
 	endText := end.In(time.Local).Format("2006-01-02 15:04:05")
-	legacyQuery := "SELECT site_id, bytes_in, bytes_out, requests, recorded_at FROM traffic_logs WHERE recorded_at_ms=0 AND recorded_at>=? AND recorded_at<?"
+	legacyQuery := "SELECT site_id, bytes_in, bytes_out, cache_bytes_out, requests, recorded_at FROM traffic_logs WHERE recorded_at_ms=0 AND recorded_at>=? AND recorded_at<?"
 	legacyArgs := []any{startText, endText}
 	if siteID != nil {
 		legacyQuery += " AND site_id=?"
@@ -556,7 +595,7 @@ func queryTrafficTrendLogsGrouped(queryer trafficTrendRowsQueryer, siteID *int64
 	defer legacyRows.Close()
 	for legacyRows.Next() {
 		var l TrafficLog
-		if err := legacyRows.Scan(&l.SiteID, &l.BytesIn, &l.BytesOut, &l.Requests, &l.RecordedAt); err != nil {
+		if err := legacyRows.Scan(&l.SiteID, &l.BytesIn, &l.BytesOut, &l.CacheBytesOut, &l.Requests, &l.RecordedAt); err != nil {
 			return nil, err
 		}
 		wallMS := trafficWallClockMillis(l.RecordedAt)

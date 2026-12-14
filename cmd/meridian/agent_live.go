@@ -64,7 +64,7 @@ func validateNodeLiveReport(report NodeLiveReport, now time.Time) error {
 	}
 	for _, stat := range report.SiteStats {
 		invalidRate := stat.RateValid && (math.IsNaN(stat.DownloadBPS) || math.IsInf(stat.DownloadBPS, 0) || stat.DownloadBPS < 0 || math.IsNaN(stat.UploadBPS) || math.IsInf(stat.UploadBPS, 0) || stat.UploadBPS < 0)
-		if stat.SiteID <= 0 || strings.TrimSpace(stat.Host) == "" || len(stat.Host) > 255 || stat.CumulativeBytesIn < 0 || stat.CumulativeBytesOut < 0 || stat.Requests < 0 || invalidRate {
+		if stat.SiteID <= 0 || strings.TrimSpace(stat.Host) == "" || len(stat.Host) > 255 || stat.CumulativeBytesIn < 0 || stat.CumulativeBytesOut < 0 || stat.CumulativeCacheBytesOut < 0 || stat.Requests < 0 || invalidRate {
 			return errors.New("invalid live site traffic")
 		}
 	}
@@ -90,6 +90,12 @@ func nodeTrafficReportDomainMatches(previous nodeLiveTrafficState, sessionID, co
 // measurement still owns the gauge. Their database receive times cannot be
 // used to decide which counter snapshot was captured last.
 func mergeNodeTrafficSample(previous nodeLiveTrafficState, exists bool, sample NodeLiveSiteTraffic, sessionID, counterEpoch string, sequence, telemetrySequence int64, live bool, now time.Time) nodeLiveTrafficState {
+	if sample.CumulativeCacheBytesOut < 0 {
+		sample.CumulativeCacheBytesOut = 0
+	}
+	if sample.CumulativeCacheBytesOut > sample.CumulativeBytesOut {
+		sample.CumulativeCacheBytesOut = sample.CumulativeBytesOut
+	}
 	reportedCounterEpoch := sample.CounterEpoch
 	sameSiteEpoch := sample.CounterEpoch > 0 && sample.CounterEpoch == previous.CounterEpoch
 	sameReportDomain := exists && previous.reportSessionID == sessionID && (previous.counterEpoch == counterEpoch || sameSiteEpoch)
@@ -109,7 +115,8 @@ func mergeNodeTrafficSample(previous nodeLiveTrafficState, exists bool, sample N
 	}
 
 	epochChanged := sameReportDomain && previous.CounterEpoch > 0 && sample.CounterEpoch > 0 && previous.CounterEpoch != sample.CounterEpoch
-	countersDecreased := sameReportDomain && (sample.CumulativeBytesIn < previous.CumulativeBytesIn || sample.CumulativeBytesOut < previous.CumulativeBytesOut || sample.Requests < previous.Requests)
+	cacheDecreased := sample.CumulativeCacheBytesOut < previous.CumulativeCacheBytesOut && (!live || sample.CumulativeCacheBytesOut > 0)
+	countersDecreased := sameReportDomain && (sample.CumulativeBytesIn < previous.CumulativeBytesIn || sample.CumulativeBytesOut < previous.CumulativeBytesOut || cacheDecreased || sample.Requests < previous.Requests)
 	// A legacy live sample cannot name its new counter epoch. If its reset was
 	// already observed, the next full report supplies that name rather than
 	// starting a second reset and counting its initial bytes twice.
@@ -131,6 +138,15 @@ func mergeNodeTrafficSample(previous nodeLiveTrafficState, exists bool, sample N
 		next.implicitCounterReset = sameReportDomain && countersDecreased && (sample.CounterEpoch == 0 || previous.CounterEpoch == 0)
 	} else if promoteImplicitReset {
 		next.implicitCounterReset = false
+	}
+	if !reset && live && sample.CumulativeCacheBytesOut == 0 && previous.CumulativeCacheBytesOut > 0 {
+		// Older Agents omit cumulative_cache_bytes_out on /api/agent/live while
+		// still sending it on full reports. Preserve the known watermark within
+		// the same counter domain instead of zeroing and jumping back.
+		sample.CumulativeCacheBytesOut = previous.CumulativeCacheBytesOut
+		if sample.CumulativeCacheBytesOut > sample.CumulativeBytesOut {
+			sample.CumulativeCacheBytesOut = sample.CumulativeBytesOut
+		}
 	}
 	if sample.CounterEpoch == 0 && sameReportDomain {
 		sample.CounterEpoch = previous.CounterEpoch
@@ -323,12 +339,21 @@ func (d *DB) recordNodeFullTelemetry(nodeID int64, report NodeReport, acceptedSi
 		if host == "" {
 			continue
 		}
-		currentIn, currentOut := stat.CumulativeBytesIn, stat.CumulativeBytesOut
+		currentIn, currentOut, currentCacheOut := stat.CumulativeBytesIn, stat.CumulativeBytesOut, stat.CumulativeCacheBytesOut
 		if currentIn == 0 && stat.BytesIn > 0 {
 			currentIn = stat.BytesIn
 		}
 		if currentOut == 0 && stat.BytesOut > 0 {
 			currentOut = stat.BytesOut
+		}
+		if currentCacheOut == 0 && stat.CacheBytesOut > 0 {
+			currentCacheOut = stat.CacheBytesOut
+		}
+		if currentCacheOut < 0 {
+			currentCacheOut = 0
+		}
+		if currentCacheOut > currentOut {
+			currentCacheOut = currentOut
 		}
 		key := nodeLiveTrafficKey{nodeID: nodeID, siteID: stat.SiteID}
 		previous, exists := d.agentLive[key]
@@ -342,7 +367,7 @@ func (d *DB) recordNodeFullTelemetry(nodeID int64, report NodeReport, acceptedSi
 		}
 		sample := NodeLiveSiteTraffic{
 			SiteID: stat.SiteID, Host: host, CounterEpoch: stat.CounterEpoch,
-			CumulativeBytesIn: currentIn, CumulativeBytesOut: currentOut, Requests: stat.RequestCount,
+			CumulativeBytesIn: currentIn, CumulativeBytesOut: currentOut, CumulativeCacheBytesOut: currentCacheOut, Requests: stat.RequestCount,
 			SampledAtMS: now.UnixMilli(), AgentSampledAtMS: agentSampledAtMS, ReceivedAtMS: now.UnixMilli(),
 		}
 		d.agentLive[key] = mergeNodeTrafficSample(previous, exists, sample, sessionID, counterEpoch, report.Sequence, report.TelemetrySequence, false, now)
@@ -382,4 +407,17 @@ func (d *DB) nodeLiveTrafficOverlay(now time.Time) map[nodeLiveTrafficKey]nodeLi
 		result[key] = state
 	}
 	return result
+}
+
+func (d *DB) clearNodeLiveTraffic(nodeID int64) {
+	if d == nil || nodeID <= 0 {
+		return
+	}
+	d.agentLiveMu.Lock()
+	defer d.agentLiveMu.Unlock()
+	for key := range d.agentLive {
+		if key.nodeID == nodeID {
+			delete(d.agentLive, key)
+		}
+	}
 }

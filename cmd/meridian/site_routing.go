@@ -143,19 +143,29 @@ func joinURLPath(base, request *url.URL) (joinedPath, joinedRawPath string) {
 	}
 }
 
-func applyUpstreamURL(requestURL, upstream *url.URL) {
-	requestURL.Scheme = upstream.Scheme
-	requestURL.Host = upstream.Host
-	requestURL.Path, requestURL.RawPath = joinURLPath(upstream, requestURL)
-	// Collapse dot segments so a request path like /prefix/../admin cannot
-	// escape the administrator-configured upstream base path on hosts that
-	// normalize before routing. Emby/Jellyfin never emit dot segments; if the
-	// join changed the path, the stale RawPath is discarded by EscapedPath's
-	// consistency check and the cleaned path is re-encoded.
-	if cleaned := cleanUpstreamDotSegments(requestURL.Path); cleaned != requestURL.Path {
+// cleanInboundRequestDotSegments collapses dot segments on an inbound request
+// URL in-place so pre-upstream classifiers (reserved routes, dynamic redirect
+// eligibility, PlaybackInfo detection, watch-ban admission) observe the exact
+// same canonical path that applyUpstreamURL forwards upstream.
+func cleanInboundRequestDotSegments(requestURL *url.URL) {
+	if requestURL == nil || requestURL.Path == "" {
+		return
+	}
+	candidate := "/" + strings.TrimPrefix(requestURL.Path, "/")
+	if cleaned := cleanUpstreamDotSegments(candidate); cleaned != requestURL.Path {
 		requestURL.Path = cleaned
 		requestURL.RawPath = ""
 	}
+}
+
+func applyUpstreamURL(requestURL, upstream *url.URL) {
+	requestURL.Scheme = upstream.Scheme
+	requestURL.Host = upstream.Host
+	// Collapse dot segments on the client-supplied path BEFORE joining the
+	// administrator-configured upstream base path so a request like /../admin
+	// cannot pop off upstream.Path (e.g. /emby) and escape to /admin.
+	cleanInboundRequestDotSegments(requestURL)
+	requestURL.Path, requestURL.RawPath = joinURLPath(upstream, requestURL)
 	switch {
 	case upstream.RawQuery == "":
 	case requestURL.RawQuery == "":

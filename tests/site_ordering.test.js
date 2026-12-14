@@ -48,7 +48,7 @@ test('persistSiteOrder sends the current DOM order and records it after success'
   let saved = null;
   let message = '';
   const sandbox = loadSiteOrderingSandbox({
-    API: { reorderSites: async ids => { saved = ids; } },
+    API: { reorderSites: async ids => { saved = ids; return { status: 'ok' }; } },
     Toast: { success: value => { message = value; }, error() {} },
   });
   const cards = [2, 1, 3].map(id => ({ dataset: { siteId: String(id) } }));

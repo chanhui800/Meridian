@@ -180,10 +180,18 @@ async function paginated(fetchImpl, apiURL, token, endpoint, listKey) {
   throw new Error('GitHub CodeQL API pagination limit exceeded');
 }
 
+async function isMaintainer(fetchImpl, apiURL, token, repo, login) {
+  if (typeof login !== 'string' || !/^[A-Za-z0-9-]+$/.test(login)) return false;
+  const permission = await apiJSON(fetchImpl, apiURL, token, `/repos/${repo}/collaborators/${encodeURIComponent(login)}/permission`);
+  return permission.permission === 'admin' || ['admin', 'maintain'].includes(permission.role_name);
+}
+
 // A single-maintainer repository cannot require someone else to approve the
-// owner's own PR. Trust the actor's existing admin/maintain role, bound to the
-// exact current PR head; ordinary write access cannot refresh its own records.
-export async function verifyPullRequestScan({ repo, number, headSHA, actor, basePolicy, candidatePolicy,
+// owner's own PR. Trust EITHER (a) the PR author itself (pull.user.login, NOT
+// the workflow re-run triggering actor) having admin/maintain role bound to
+// the exact PR head, OR (b) an explicit GitHub PR APPROVED review by an
+// admin/maintain actor for the exact PR head SHA.
+export async function verifyPullRequestScan({ repo, number, headSHA, actor, prAuthor, action = 'synchronize', basePolicy, candidatePolicy,
   controlsChanged = false, documents, root = process.cwd(), token, now = new Date(),
   fetchImpl = fetch, apiURL = 'https://api.github.com' }) {
   validatePolicy(basePolicy);
@@ -192,16 +200,81 @@ export async function verifyPullRequestScan({ repo, number, headSHA, actor, base
   if (!changed) return { ...evaluateSarif(documents, basePolicy, { root, now }), policySource: 'base' };
   requireValue(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo ?? '')
     && /^[1-9][0-9]*$/.test(String(number)) && /^[a-f0-9]{40}$/.test(headSHA ?? '')
-    && /^[A-Za-z0-9-]+$/.test(actor ?? ''), 'Exact PR identity required for review-policy maintenance');
+    && (typeof actor === 'string' && /^[A-Za-z0-9-]+(?:\[bot\])?$/.test(actor))
+    && (prAuthor === undefined || /^[A-Za-z0-9-]+(?:\[bot\])?$/.test(prAuthor))
+    && (typeof action === 'string' && /^[a-z_]+$/.test(action)),
+    'Exact PR identity required for review-policy maintenance');
   requireValue(typeof token === 'string' && token.length > 0, 'GitHub token missing; review-policy maintenance cannot be authorized');
   const pull = await apiJSON(fetchImpl, apiURL, token, `/repos/${repo}/pulls/${number}`);
   requireValue(pull.head?.sha === headSHA && pull.base?.ref === 'main' && pull.base?.repo?.full_name?.toLowerCase() === repo.toLowerCase(),
     'Review-policy maintenance PR head or base changed');
-  const permission = await apiJSON(fetchImpl, apiURL, token, `/repos/${repo}/collaborators/${encodeURIComponent(actor)}/permission`);
-  requireValue(permission.permission === 'admin' || ['admin', 'maintain'].includes(permission.role_name),
-    'Only a repository admin or maintainer may refresh a CodeQL review policy');
-  return { ...evaluateSarif(documents, candidatePolicy, { root, now }), policySource: 'candidate-maintainer-review',
-    reviewedCommit: headSHA, reviewedActor: actor };
+  const author = pull.user?.login;
+  requireValue(typeof author === 'string' && author.length > 0, 'Review-policy maintenance PR author missing');
+  if (prAuthor !== undefined) {
+    requireValue(author.toLowerCase() === prAuthor.toLowerCase(), 'Review-policy maintenance PR author mismatch');
+  }
+  // Require the PR author, the workflow actor, AND every commit in the PR to
+  // hold admin/maintain provenance for the self-authored fast-path. When the
+  // event action is not 'opened'/'synchronize' (e.g. 'reopened'), also require
+  // cryptographic commit signature verification so an unverified spoofed Git
+  // email pushed by a non-maintainer collaborator cannot self-approve on reopen.
+  const permCache = new Map();
+  const checkMaintainer = async login => {
+    if (typeof login !== 'string' || !login) return false;
+    const key = login.toLowerCase();
+    if (!permCache.has(key)) {
+      permCache.set(key, await isMaintainer(fetchImpl, apiURL, token, repo, login));
+    }
+    return permCache.get(key);
+  };
+  const authorIsMaintainer = await checkMaintainer(author);
+  const actorIsMaintainer = await checkMaintainer(actor);
+  const requireVerifiedCommit = action !== 'opened' && action !== 'synchronize';
+  if (authorIsMaintainer && actorIsMaintainer) {
+    const prCommits = await paginated(fetchImpl, apiURL, token, `/repos/${repo}/pulls/${number}/commits`);
+    const hasExactHead = prCommits.length > 0 && prCommits[prCommits.length - 1]?.sha === headSHA;
+    let allCommitsTrusted = hasExactHead;
+    for (const commit of prCommits) {
+      if (!allCommitsTrusted) break;
+      const commitAuthor = commit?.author?.login;
+      const commitCommitter = commit?.committer?.login;
+      const verified = commit?.commit?.verification?.verified === true;
+      if (requireVerifiedCommit && !verified) {
+        allCommitsTrusted = false;
+        break;
+      }
+      const commitAuthorOK = await checkMaintainer(commitAuthor);
+      const commitCommitterOK = commitCommitter === 'web-flow'
+        ? verified
+        : await checkMaintainer(commitCommitter);
+      if (!commitAuthorOK || !commitCommitterOK) {
+        allCommitsTrusted = false;
+        break;
+      }
+    }
+    if (allCommitsTrusted) {
+      return { ...evaluateSarif(documents, candidatePolicy, { root, now }), policySource: 'candidate-maintainer-review',
+        reviewedCommit: headSHA, reviewedActor: author };
+    }
+  }
+  const reviews = await paginated(fetchImpl, apiURL, token, `/repos/${repo}/pulls/${number}/reviews`);
+  const latestReviewByUser = new Map();
+  for (const review of reviews) {
+    const reviewer = review?.user?.login;
+    const state = review?.state;
+    if (typeof reviewer !== 'string' || !reviewer) continue;
+    if (!['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(state)) continue;
+    if (review?.commit_id !== headSHA) continue;
+    latestReviewByUser.set(reviewer.toLowerCase(), { reviewer, state });
+  }
+  for (const { reviewer, state } of latestReviewByUser.values()) {
+    if (state !== 'APPROVED' || reviewer.toLowerCase() === author.toLowerCase()) continue;
+    if (await isMaintainer(fetchImpl, apiURL, token, repo, reviewer)) {
+      return { ...evaluateSarif(documents, candidatePolicy, { root, now }), policySource: 'candidate-maintainer-approval',
+        reviewedCommit: headSHA, reviewedActor: reviewer };
+    }
+  }
+  throw new Error('Only a repository admin or maintainer PR author, or an explicit admin/maintainer APPROVED review on the exact PR head, may refresh a CodeQL review policy');
 }
 
 export async function verifyReleaseScan({ repo, sha, policy, root = process.cwd(), token,
@@ -241,11 +314,11 @@ function sarifFiles(target) {
 
 async function main(args) {
   const [command, ...rest] = args;
-  requireValue(['sarif', 'pr', 'release'].includes(command), 'Usage: codeql-policy.mjs sarif --sarif <path> --policy <file> | pr --sarif <path> --base-policy <file> --policy <file> --base-sha <commit> --repo <owner/repo> --pr <number> --head-sha <commit> --actor <actor> | release --sha <commit> --repo <owner/repo> --policy <file>');
+  requireValue(['sarif', 'pr', 'release'].includes(command), 'Usage: codeql-policy.mjs sarif --sarif <path> --policy <file> | pr --sarif <path> --base-policy <file> --policy <file> --base-sha <commit> --repo <owner/repo> --pr <number> --head-sha <commit> --actor <actor> [--action <action>] | release --sha <commit> --repo <owner/repo> --policy <file>');
   const options = {};
   for (let index = 0; index < rest.length; index += 2) {
     const name = rest[index];
-    requireValue(['--sarif', '--policy', '--root', '--sha', '--repo', '--base-policy', '--base-sha', '--pr', '--head-sha', '--actor'].includes(name)
+    requireValue(['--sarif', '--policy', '--root', '--sha', '--repo', '--base-policy', '--base-sha', '--pr', '--head-sha', '--actor', '--action'].includes(name)
       && rest[index + 1] && !options[name], 'Invalid or duplicate CodeQL gate argument');
     options[name] = rest[index + 1];
   }
@@ -259,11 +332,13 @@ async function main(args) {
     if (command === 'sarif') report = evaluateSarif(documents, policy, { root });
     else {
       requireValue(options['--base-policy'] && /^[a-f0-9]{40}$/.test(options['--base-sha'] ?? ''), 'Trusted PR base policy and commit missing');
+      requireValue(options['--actor'], 'CodeQL PR actor missing');
       const basePolicy = JSON.parse(readFileSync(options['--base-policy'], 'utf8').replace(/^\uFEFF/, ''));
       const controls = ['scripts/codeql-policy.mjs', '.github/codeql-reviewed-alerts.json', '.github/codeql-review.schema.json',
         '.github/workflows/codeql.yml', '.github/workflows/release.yml', '.github/workflows/ci.yml', 'scripts/release-ci-gate.mjs'];
       const changes = execFileSync('git', ['diff', '--name-only', options['--base-sha'], '--', ...controls], { cwd: root, encoding: 'utf8' });
-      report = await verifyPullRequestScan({ repo: options['--repo'], number: options['--pr'], headSHA: options['--head-sha'], actor: options['--actor'],
+      report = await verifyPullRequestScan({ repo: options['--repo'], number: options['--pr'], headSHA: options['--head-sha'],
+        actor: options['--actor'], action: options['--action'] || process.env.PR_ACTION || 'synchronize', prAuthor: process.env.PR_AUTHOR || undefined,
         basePolicy, candidatePolicy: policy, controlsChanged: changes.trim().length > 0, documents, root,
         token: process.env.GH_TOKEN || process.env.GITHUB_TOKEN, apiURL: process.env.GITHUB_API_URL || 'https://api.github.com' });
     }

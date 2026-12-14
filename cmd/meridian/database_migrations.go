@@ -21,7 +21,7 @@ const (
 	// databaseSchemaVersion is independent from the application and backup
 	// format versions. It is persisted in SQLite so restores can reject a
 	// database whose columns/state are newer than this binary understands.
-	databaseSchemaVersion                      = 65
+	databaseSchemaVersion                      = 66
 	watchHistorySourceBackfillSiteLimit        = 128
 	watchHistorySourceBackfillSourceLimit      = 4096
 	watchHistorySourceBackfillPerCategoryLimit = 256
@@ -852,6 +852,7 @@ func (d *DB) migrateOnce() error {
 		{"upstream_mode", "ALTER TABLE sites ADD COLUMN upstream_mode TEXT NOT NULL DEFAULT 'fixed'"},
 		{"traffic_used_in", "ALTER TABLE sites ADD COLUMN traffic_used_in BIGINT NOT NULL DEFAULT -1"},
 		{"traffic_used_out", "ALTER TABLE sites ADD COLUMN traffic_used_out BIGINT NOT NULL DEFAULT -1"},
+		{"traffic_used_cache_out", "ALTER TABLE sites ADD COLUMN traffic_used_cache_out BIGINT NOT NULL DEFAULT 0"},
 	} {
 		var exists int
 		if err := conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM pragma_table_info('sites') WHERE name=?", migration.column).Scan(&exists); err != nil {
@@ -1394,6 +1395,22 @@ func (d *DB) migrateOnce() error {
 	if err := repairLegacyTMDBCredentialState(ctx, conn, previousSchemaVersion); err != nil {
 		return err
 	}
+	for _, migration := range []struct{ table, column, sql string }{
+		{"traffic_logs", "cache_bytes_out", "ALTER TABLE traffic_logs ADD COLUMN cache_bytes_out BIGINT NOT NULL DEFAULT 0"},
+		{"node_site_traffic_logs", "cache_bytes_out", "ALTER TABLE node_site_traffic_logs ADD COLUMN cache_bytes_out BIGINT NOT NULL DEFAULT 0"},
+		{"node_site_counters", "last_cache_bytes_out", "ALTER TABLE node_site_counters ADD COLUMN last_cache_bytes_out BIGINT NOT NULL DEFAULT 0"},
+		{"node_site_counter_epochs", "last_cache_bytes_out", "ALTER TABLE node_site_counter_epochs ADD COLUMN last_cache_bytes_out BIGINT NOT NULL DEFAULT 0"},
+	} {
+		var exists int
+		if err := conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM pragma_table_info(?) WHERE name=?", migration.table, migration.column).Scan(&exists); err != nil {
+			return err
+		}
+		if exists == 0 {
+			if _, err := conn.ExecContext(ctx, migration.sql); err != nil {
+				return err
+			}
+		}
+	}
 	if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", databaseSchemaVersion)); err != nil {
 		return err
 	}
@@ -1770,7 +1787,7 @@ func ensureAgentRouteRevocationsSchema(ctx context.Context, conn *sql.Conn) erro
 			PRIMARY KEY(node_id,site_id)
 		) WITHOUT ROWID;
 		INSERT OR REPLACE INTO agent_route_revocations_new(node_id,site_id,public_host,created_at_ms,acked_at_ms,finalization_expires_at_ms)
-			SELECT r.node_id,r.site_id,LOWER(TRIM(COALESCE(r.public_host,s.public_host,''))),r.created_at_ms,0,0
+			SELECT r.node_id,r.site_id,LOWER(TRIM(COALESCE(NULLIF(TRIM(r.public_host),''), NULLIF(TRIM(s.public_host),''), ''))),r.created_at_ms,0,0
 			FROM agent_route_revocations r LEFT JOIN sites s ON s.id=r.site_id;
 		DROP TABLE agent_route_revocations;
 		ALTER TABLE agent_route_revocations_new RENAME TO agent_route_revocations;

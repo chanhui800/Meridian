@@ -350,7 +350,13 @@ func cloneFailoverAttempt(req *http.Request, plan failoverRequestPlan, target *u
 	return clone, nil
 }
 
+const failoverPlaybackInfoReadTimeout = 15 * time.Second
+
 func prepareFailoverPlaybackInfoBody(r *http.Request, maxBodyBytes int64) error {
+	return prepareFailoverPlaybackInfoBodyWithWriter(nil, r, maxBodyBytes)
+}
+
+func prepareFailoverPlaybackInfoBodyWithWriter(w http.ResponseWriter, r *http.Request, maxBodyBytes int64) error {
 	if r == nil || r.Method != http.MethodPost || r.URL == nil || !isPlaybackInfoRequest(r.URL.Path) ||
 		r.Body == nil || r.Body == http.NoBody || r.ContentLength == 0 || r.GetBody != nil {
 		return nil
@@ -359,18 +365,27 @@ func prepareFailoverPlaybackInfoBody(r *http.Request, maxBodyBytes int64) error 
 		len(r.TransferEncoding) != 0 || len(r.Trailer) != 0 {
 		return nil
 	}
-	body := make([]byte, int(r.ContentLength))
-	if _, err := io.ReadFull(r.Body, body); err != nil {
+	if w != nil {
+		rc := http.NewResponseController(w)
+		if rc.SetReadDeadline(time.Now().Add(failoverPlaybackInfoReadTimeout)) == nil {
+			defer func() {
+				_ = rc.SetReadDeadline(time.Time{})
+			}()
+		}
+	}
+	declared := r.ContentLength
+	body, err := io.ReadAll(io.LimitReader(r.Body, declared+1))
+	if err != nil {
 		_ = r.Body.Close()
 		return fmt.Errorf("read replayable PlaybackInfo body: %w", err)
 	}
-	var extra [1]byte
-	if count, err := r.Body.Read(extra[:]); count != 0 || !errors.Is(err, io.EOF) {
+	if int64(len(body)) > declared {
 		_ = r.Body.Close()
-		if err == nil {
-			err = errors.New("request body exceeds its declared length")
-		}
-		return fmt.Errorf("validate replayable PlaybackInfo body: %w", err)
+		return fmt.Errorf("validate replayable PlaybackInfo body: request body exceeds its declared length")
+	}
+	if int64(len(body)) < declared {
+		_ = r.Body.Close()
+		return fmt.Errorf("read replayable PlaybackInfo body: %w", io.ErrUnexpectedEOF)
 	}
 	if err := r.Body.Close(); err != nil {
 		return fmt.Errorf("close replayable PlaybackInfo body: %w", err)

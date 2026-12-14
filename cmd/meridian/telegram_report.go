@@ -423,16 +423,16 @@ func (d *DB) buildTelegramReportStats(now time.Time) (telegramReportStats, error
 		// Agent-served sites account through node_site_traffic_logs; summing
 		// only traffic_logs made the report show ~0 traffic on agent
 		// deployments while the dashboard showed the real usage.
-		var bytesIn, bytesOut sql.NullInt64
-		err := d.db.QueryRow(`SELECT SUM(bytes_in), SUM(bytes_out) FROM (
-				SELECT bytes_in, bytes_out FROM traffic_logs WHERE (recorded_at_ms>=? AND recorded_at_ms<?) OR (recorded_at_ms=0 AND recorded_at>=? AND recorded_at<?)
+		var bytesIn, bytesOut, cacheBytesOut sql.NullInt64
+		err := d.db.QueryRow(`SELECT SUM(bytes_in), SUM(bytes_out), SUM(cache_bytes_out) FROM (
+				SELECT bytes_in, bytes_out, cache_bytes_out FROM traffic_logs WHERE (recorded_at_ms>=? AND recorded_at_ms<?) OR (recorded_at_ms=0 AND recorded_at>=? AND recorded_at<?)
 				UNION ALL
-				SELECT bytes_in, bytes_out FROM node_site_traffic_logs WHERE recorded_at_ms>=? AND recorded_at_ms<?
-			)`, start.UnixMilli(), tomorrow.UnixMilli(), trafficMinuteBucket(start), trafficMinuteBucket(tomorrow), start.UnixMilli(), tomorrow.UnixMilli()).Scan(&bytesIn, &bytesOut)
+				SELECT bytes_in, bytes_out, cache_bytes_out FROM node_site_traffic_logs WHERE recorded_at_ms>=? AND recorded_at_ms<?
+			)`, start.UnixMilli(), tomorrow.UnixMilli(), trafficMinuteBucket(start), trafficMinuteBucket(tomorrow), start.UnixMilli(), tomorrow.UnixMilli()).Scan(&bytesIn, &bytesOut, &cacheBytesOut)
 		if err != nil || !bytesIn.Valid || !bytesOut.Valid {
 			return 0, err
 		}
-		return trafficBillableBytes(billingMode, bytesIn.Int64, bytesOut.Int64), nil
+		return trafficBillableBytesWithCache(billingMode, bytesIn.Int64, bytesOut.Int64, cacheBytesOut.Int64), nil
 	}
 	var err error
 	if stats.TodayTraffic, err = trafficSum(todayStart); err != nil {
@@ -488,22 +488,22 @@ func (d *DB) buildTelegramReportStats(now time.Time) (telegramReportStats, error
 		return stats, err
 	}
 	requestRows.Close()
-	trafficRows, err := d.db.Query(`SELECT source.site_id, COALESCE(NULLIF(sites.name,''), '站点 ' || source.site_id), COALESCE(SUM(source.bytes_in),0), COALESCE(SUM(source.bytes_out),0) FROM (
-			SELECT site_id, bytes_in, bytes_out FROM traffic_logs WHERE (recorded_at_ms>=? AND recorded_at_ms<?) OR (recorded_at_ms=0 AND recorded_at>=? AND recorded_at<?)
+	trafficRows, err := d.db.Query(`SELECT source.site_id, COALESCE(NULLIF(sites.name,''), '站点 ' || source.site_id), COALESCE(SUM(source.bytes_in),0), COALESCE(SUM(source.bytes_out),0), COALESCE(SUM(source.cache_bytes_out),0) FROM (
+			SELECT site_id, bytes_in, bytes_out, cache_bytes_out FROM traffic_logs WHERE (recorded_at_ms>=? AND recorded_at_ms<?) OR (recorded_at_ms=0 AND recorded_at>=? AND recorded_at<?)
 			UNION ALL
-			SELECT site_id, bytes_in, bytes_out FROM node_site_traffic_logs WHERE recorded_at_ms>=? AND recorded_at_ms<?
+			SELECT site_id, bytes_in, bytes_out, cache_bytes_out FROM node_site_traffic_logs WHERE recorded_at_ms>=? AND recorded_at_ms<?
 		) AS source LEFT JOIN sites ON sites.id=source.site_id GROUP BY source.site_id, sites.name`, todayStart.UnixMilli(), tomorrow.UnixMilli(), trafficMinuteBucket(todayStart), trafficMinuteBucket(tomorrow), todayStart.UnixMilli(), tomorrow.UnixMilli())
 	if err != nil {
 		return stats, err
 	}
 	for trafficRows.Next() {
-		var id, bytesIn, bytesOut int64
+		var id, bytesIn, bytesOut, cacheBytesOut int64
 		var name string
-		if err := trafficRows.Scan(&id, &name, &bytesIn, &bytesOut); err != nil {
+		if err := trafficRows.Scan(&id, &name, &bytesIn, &bytesOut, &cacheBytesOut); err != nil {
 			trafficRows.Close()
 			return stats, err
 		}
-		traffic := trafficBillableBytes(billingMode, bytesIn, bytesOut)
+		traffic := trafficBillableBytesWithCache(billingMode, bytesIn, bytesOut, cacheBytesOut)
 		if stat := requestBySite[id]; stat != nil {
 			stat.Traffic = traffic
 		} else {
@@ -612,12 +612,16 @@ func (d *DB) buildTelegramReportStats(now time.Time) (telegramReportStats, error
 // as transmit only (outbound) and the manual offset is added on top. Running
 // them through trafficBillableBytes would charge every byte twice.
 func (d *DB) telegramReportNodeStats(localNow, todayStart, tomorrow time.Time, billingMode string, assignedOnly bool) ([]telegramReportNodeStat, error) {
+	if err := d.resetDueNodeCycles(localNow); err != nil {
+		return nil, err
+	}
 	todayStartMS, tomorrowMS := todayStart.UnixMilli(), tomorrow.UnixMilli()
 	query := `
 		SELECT n.id, n.name, n.billing_mode, n.traffic_quota, n.period_rx_bytes, n.period_tx_bytes,
 			n.traffic_manual_offset_bytes, n.cycle_started_at_ms, n.reset_day, COUNT(sch.site_id),
 			COALESCE((SELECT SUM(t.bytes_in) FROM node_site_traffic_logs t WHERE t.node_id=n.id AND t.recorded_at_ms>=? AND t.recorded_at_ms<?),0),
-			COALESCE((SELECT SUM(t.bytes_out) FROM node_site_traffic_logs t WHERE t.node_id=n.id AND t.recorded_at_ms>=? AND t.recorded_at_ms<?),0)
+			COALESCE((SELECT SUM(t.bytes_out) FROM node_site_traffic_logs t WHERE t.node_id=n.id AND t.recorded_at_ms>=? AND t.recorded_at_ms<?),0),
+			COALESCE((SELECT SUM(t.cache_bytes_out) FROM node_site_traffic_logs t WHERE t.node_id=n.id AND t.recorded_at_ms>=? AND t.recorded_at_ms<?),0)
 		FROM control_nodes n`
 	if assignedOnly {
 		query += `
@@ -632,21 +636,21 @@ func (d *DB) telegramReportNodeStats(localNow, todayStart, tomorrow time.Time, b
 			n.traffic_manual_offset_bytes, n.cycle_started_at_ms, n.reset_day
 		ORDER BY COUNT(sch.site_id) DESC, n.name`
 
-	rows, err := d.db.Query(query, todayStartMS, tomorrowMS, todayStartMS, tomorrowMS)
+	rows, err := d.db.Query(query, todayStartMS, tomorrowMS, todayStartMS, tomorrowMS, todayStartMS, tomorrowMS)
 	if err != nil {
 		return nil, err
 	}
 	nodes := make([]telegramReportNodeStat, 0)
 	for rows.Next() {
 		var node telegramReportNodeStat
-		var quota, periodIn, periodOut, manualOffset, sites, bytesIn, bytesOut int64
+		var quota, periodIn, periodOut, manualOffset, sites, bytesIn, bytesOut, cacheBytesOut int64
 		var nodeBillingMode string
-		if err := rows.Scan(&node.ID, &node.Name, &nodeBillingMode, &quota, &periodIn, &periodOut, &manualOffset, &node.CycleStartMS, &node.ResetDay, &sites, &bytesIn, &bytesOut); err != nil {
+		if err := rows.Scan(&node.ID, &node.Name, &nodeBillingMode, &quota, &periodIn, &periodOut, &manualOffset, &node.CycleStartMS, &node.ResetDay, &sites, &bytesIn, &bytesOut, &cacheBytesOut); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		node.SiteCount = int(sites)
-		node.TodayTraffic = trafficBillableBytes(billingMode, bytesIn, bytesOut)
+		node.TodayTraffic = trafficBillableBytesWithCache(trafficBillingModeLabel(nodeBillingMode), bytesIn, bytesOut, cacheBytesOut)
 		node.CycleTraffic = saturatingAddInt64(telegramReportNodeChargedBytes(nodeBillingMode, periodIn, periodOut), manualOffset)
 		if node.CycleTraffic < 0 {
 			node.CycleTraffic = 0

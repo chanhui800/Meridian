@@ -24,6 +24,7 @@ const (
 type dashboardRealtimeCounter struct {
 	BytesIn               int64
 	BytesOut              int64
+	CacheBytesOut         int64
 	Requests              int64
 	SampledAtMS           int64
 	AgentSampledAtMS      int64
@@ -174,6 +175,7 @@ func dashboardRealtimePointFromSnapshot(snapshot *TrafficSnapshot, previous map[
 		current := dashboardRealtimeCounter{
 			BytesIn:               maxNonNegativeInt64(site.CumulativeBytesIn),
 			BytesOut:              maxNonNegativeInt64(site.CumulativeBytesOut),
+			CacheBytesOut:         maxNonNegativeInt64(site.CumulativeCacheBytesOut),
 			Requests:              maxNonNegativeInt64(site.Requests),
 			SampledAtMS:           sampledAtMS,
 			AgentSampledAtMS:      site.AgentSampledAtMS,
@@ -188,6 +190,9 @@ func dashboardRealtimePointFromSnapshot(snapshot *TrafficSnapshot, previous map[
 			AgentUploadBPS:        site.AgentUploadBPS,
 			AgentRateValid:        site.AgentRateValid,
 		}
+		if current.CacheBytesOut > current.BytesOut {
+			current.CacheBytesOut = current.BytesOut
+		}
 		prior, exists := previous[site.ID]
 		if exists && current.AgentRuntime && prior.AgentRuntime && current.AgentNodeID == prior.AgentNodeID &&
 			current.AgentCounterDomain == 0 && prior.AgentCounterDomain > 0 {
@@ -195,7 +200,7 @@ func dashboardRealtimePointFromSnapshot(snapshot *TrafficSnapshot, previous map[
 			// cache, can expose an older durable counter. It is unavailable data,
 			// not evidence of a runtime reset. Retain the difference watermark
 			// until an authoritative counter sample arrives.
-			current.BytesIn, current.BytesOut, current.Requests = prior.BytesIn, prior.BytesOut, prior.Requests
+			current.BytesIn, current.BytesOut, current.CacheBytesOut, current.Requests = prior.BytesIn, prior.BytesOut, prior.CacheBytesOut, prior.Requests
 			current.AgentCounterDomain = prior.AgentCounterDomain
 			current.AgentReportSessionID, current.AgentCounterEpoch = prior.AgentReportSessionID, prior.AgentCounterEpoch
 			current.AgentSampledAtMS = prior.AgentSampledAtMS
@@ -203,7 +208,8 @@ func dashboardRealtimePointFromSnapshot(snapshot *TrafficSnapshot, previous map[
 		sourceChanged := exists && (current.AgentRuntime != prior.AgentRuntime ||
 			current.AgentRuntime && current.AgentNodeID != prior.AgentNodeID)
 		counterDomainChanged := !sourceChanged && exists && current.AgentRuntime && current.AgentCounterDomain > 0 &&
-			prior.AgentCounterDomain > 0 && current.AgentCounterDomain != prior.AgentCounterDomain &&
+			((prior.AgentCounterDomain > 0 && current.AgentCounterDomain != prior.AgentCounterDomain) ||
+				(prior.AgentCounterDomain == 0 && prior.AgentReportSessionID != "" && current.AgentReportSessionID != "")) &&
 			!dashboardAgentCounterIdentityMatches(prior, current)
 		if current.AgentRuntime {
 			totalAgentSites++
@@ -213,20 +219,24 @@ func dashboardRealtimePointFromSnapshot(snapshot *TrafficSnapshot, previous map[
 				current.LastAgentAdvanceMS = prior.LastAgentAdvanceMS
 			}
 		}
-		deltaIn, deltaOut, deltaRequests := int64(0), int64(0), int64(0)
+		deltaIn, deltaOut, deltaCacheOut, deltaRequests := int64(0), int64(0), int64(0), int64(0)
 		seconds := dashboardRealtimeServerInterval.Seconds()
 		if exists {
 			deltaIn = counterDelta(current.BytesIn, prior.BytesIn)
 			deltaOut = counterDelta(current.BytesOut, prior.BytesOut)
+			deltaCacheOut = counterDelta(current.CacheBytesOut, prior.CacheBytesOut)
 			deltaRequests = counterDelta(current.Requests, prior.Requests)
 			if counterDomainChanged {
-				deltaIn, deltaOut, deltaRequests = current.BytesIn, current.BytesOut, current.Requests
+				deltaIn, deltaOut, deltaCacheOut, deltaRequests = current.BytesIn, current.BytesOut, current.CacheBytesOut, current.Requests
 			}
 			if sourceChanged {
 				// A replacement node may already have large runtime counters.
 				// They establish its baseline rather than becoming this window's
 				// traffic. A reset on the same node is handled separately above.
-				deltaIn, deltaOut, deltaRequests = 0, 0, 0
+				deltaIn, deltaOut, deltaCacheOut, deltaRequests = 0, 0, 0, 0
+			}
+			if deltaCacheOut > deltaOut {
+				deltaCacheOut = deltaOut
 			}
 			if current.AgentRuntime && current.AgentSampledAtMS > prior.AgentSampledAtMS && prior.AgentSampledAtMS > 0 {
 				if elapsed := time.Duration(current.AgentSampledAtMS-prior.AgentSampledAtMS) * time.Millisecond; elapsed > 0 {
@@ -239,12 +249,13 @@ func dashboardRealtimePointFromSnapshot(snapshot *TrafficSnapshot, previous map[
 			}
 		}
 		sitePoint := dashboardTrendPoint{
-			TimestampMS: sampledAtMS,
-			BytesIn:     deltaIn,
-			BytesOut:    deltaOut,
-			Requests:    deltaRequests,
-			DownloadBPS: float64(deltaOut) / seconds,
-			UploadBPS:   float64(deltaIn) / seconds,
+			TimestampMS:   sampledAtMS,
+			BytesIn:       deltaIn,
+			BytesOut:      deltaOut,
+			CacheBytesOut: deltaCacheOut,
+			Requests:      deltaRequests,
+			DownloadBPS:   float64(deltaOut) / seconds,
+			UploadBPS:     float64(deltaIn) / seconds,
 		}
 		rateReceivedAtMS := current.AgentRateReceivedAtMS
 		if rateReceivedAtMS <= 0 && current.AgentCounterDomain == 0 {
@@ -252,7 +263,11 @@ func dashboardRealtimePointFromSnapshot(snapshot *TrafficSnapshot, previous map[
 			// did not separate gauge freshness from counter receive time.
 			rateReceivedAtMS = current.AgentReceivedAtMS
 		}
-		remoteFresh := rateReceivedAtMS > 0 && sampledAtMS >= rateReceivedAtMS && sampledAtMS-rateReceivedAtMS <= agentRealtimeRateHoldWindow.Milliseconds()
+		// Guard against sub-second concurrency skew when a live sample arrives
+		// just after sampledAtMS was captured.
+		const agentRateClockSkewToleranceMS = int64(500)
+		rateAgeMS := sampledAtMS - rateReceivedAtMS
+		remoteFresh := rateReceivedAtMS > 0 && rateAgeMS >= -agentRateClockSkewToleranceMS && rateAgeMS <= agentRealtimeRateHoldWindow.Milliseconds()
 		if current.AgentRuntime && remoteFresh && current.AgentRateValid {
 			sitePoint.DownloadBPS = current.AgentDownloadBPS
 			sitePoint.UploadBPS = current.AgentUploadBPS
@@ -269,10 +284,11 @@ func dashboardRealtimePointFromSnapshot(snapshot *TrafficSnapshot, previous map[
 		}
 		// Keep a per-site traffic value so the frontend can render a selected
 		// site from the same authoritative aggregate sample.
-		sitePoint.Traffic = trafficBillableBytes(snapshot.BillingMode, deltaIn, deltaOut)
+		sitePoint.Traffic = trafficBillableBytesWithCache(snapshot.BillingMode, deltaIn, deltaOut, deltaCacheOut)
 		point.SiteContributions[site.ID] = sitePoint
 		point.BytesIn += deltaIn
 		point.BytesOut += deltaOut
+		point.CacheBytesOut += deltaCacheOut
 		point.Requests += deltaRequests
 		point.DownloadBPS += sitePoint.DownloadBPS
 		point.UploadBPS += sitePoint.UploadBPS
@@ -291,7 +307,7 @@ func dashboardRealtimePointFromSnapshot(snapshot *TrafficSnapshot, previous map[
 	// One stale Agent must not wipe healthy sites' aggregate speed. Only mark
 	// the aggregate point unavailable when no site has a valid rate.
 	point.SpeedUnavailable = totalSites > 0 && availableSites == 0 && unavailableSites > 0
-	point.Traffic = trafficBillableBytes(snapshot.BillingMode, point.BytesIn, point.BytesOut)
+	point.Traffic = trafficBillableBytesWithCache(snapshot.BillingMode, point.BytesIn, point.BytesOut, point.CacheBytesOut)
 	if len(point.SiteContributions) == 0 {
 		point.SiteContributions = nil
 	}
@@ -353,7 +369,11 @@ func backfillDashboardRealtimeAgentTraffic(points []dashboardTrendPoint, current
 		for index, target := range targets {
 			bytesIn := distributedCounterPart(currentSite.BytesIn, len(targets), index)
 			bytesOut := distributedCounterPart(currentSite.BytesOut, len(targets), index)
-			setDashboardRealtimeSiteTraffic(target.point, siteID, billingMode, bytesIn, bytesOut)
+			cacheBytesOut := distributedCounterPart(currentSite.CacheBytesOut, len(targets), index)
+			if cacheBytesOut > bytesOut {
+				cacheBytesOut = bytesOut
+			}
+			setDashboardRealtimeSiteTraffic(target.point, siteID, billingMode, bytesIn, bytesOut, cacheBytesOut)
 			if target.index >= 0 && (bytesIn > 0 || bytesOut > 0) {
 				changed[target.index] = true
 			}
@@ -379,7 +399,7 @@ func distributedCounterPart(total int64, count, index int) int64 {
 	return value
 }
 
-func setDashboardRealtimeSiteTraffic(point *dashboardTrendPoint, siteID int64, billingMode string, bytesIn, bytesOut int64) {
+func setDashboardRealtimeSiteTraffic(point *dashboardTrendPoint, siteID int64, billingMode string, bytesIn, bytesOut, cacheBytesOut int64) {
 	if point == nil || point.SiteContributions == nil {
 		return
 	}
@@ -387,13 +407,21 @@ func setDashboardRealtimeSiteTraffic(point *dashboardTrendPoint, siteID int64, b
 	if !ok {
 		return
 	}
+	if cacheBytesOut < 0 {
+		cacheBytesOut = 0
+	}
+	if cacheBytesOut > bytesOut {
+		cacheBytesOut = bytesOut
+	}
 	point.BytesIn += bytesIn - contribution.BytesIn
 	point.BytesOut += bytesOut - contribution.BytesOut
+	point.CacheBytesOut += cacheBytesOut - contribution.CacheBytesOut
 	contribution.BytesIn = bytesIn
 	contribution.BytesOut = bytesOut
-	contribution.Traffic = trafficBillableBytes(billingMode, bytesIn, bytesOut)
+	contribution.CacheBytesOut = cacheBytesOut
+	contribution.Traffic = trafficBillableBytesWithCache(billingMode, bytesIn, bytesOut, cacheBytesOut)
 	point.SiteContributions[siteID] = contribution
-	point.Traffic = trafficBillableBytes(billingMode, point.BytesIn, point.BytesOut)
+	point.Traffic = trafficBillableBytesWithCache(billingMode, point.BytesIn, point.BytesOut, point.CacheBytesOut)
 }
 
 func dashboardRealtimeElapsedSeconds(sampledAtMS int64, previous map[int64]dashboardRealtimeCounter) float64 {

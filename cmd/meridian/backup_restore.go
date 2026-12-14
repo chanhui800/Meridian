@@ -7,11 +7,14 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"database/sql"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1802,7 +1805,90 @@ func reencryptRestoredSecrets(path string, oldJWT, oldHeaderKey, newJWT, newHead
 			}
 		}
 	}
+	if err := migrateRestoredWatchBanTokenHashesTx(tx, oldJWT, newJWT); err != nil {
+		return err
+	}
 	return tx.Commit()
+}
+
+func watchBanTokenKeyForSecret(secret []byte) []byte {
+	mac := hmac.New(sha256.New, secret)
+	_, _ = mac.Write([]byte("meridian-watch-ban-token-key-v1"))
+	return mac.Sum(nil)
+}
+
+func migrateRestoredWatchBanTokenHashesTx(tx *sql.Tx, oldJWT, newJWT []byte) error {
+	if bytes.Equal(oldJWT, newJWT) {
+		return nil
+	}
+	hasSecretsTable, err := backupSQLiteColumnExists(tx, "watch_ban_secrets", "token_key_ciphertext")
+	if err != nil {
+		return err
+	}
+	var existingCipher string
+	if hasSecretsTable {
+		if scanErr := tx.QueryRow(`SELECT token_key_ciphertext FROM watch_ban_secrets WHERE id=1`).Scan(&existingCipher); scanErr != nil && !errors.Is(scanErr, sql.ErrNoRows) {
+			return scanErr
+		}
+	}
+	hasBanTokens, err := backupSQLiteColumnExists(tx, "watch_bans", "token_hashes_json")
+	if err != nil {
+		return err
+	}
+	nonEmptyBans := 0
+	if hasBanTokens {
+		if scanErr := tx.QueryRow(`SELECT COUNT(*) FROM watch_bans WHERE TRIM(token_hashes_json)<>'' AND TRIM(token_hashes_json)<>'[]'`).Scan(&nonEmptyBans); scanErr != nil {
+			return scanErr
+		}
+	}
+	if nonEmptyBans == 0 {
+		if hasSecretsTable {
+			if _, err := tx.Exec(`DELETE FROM watch_ban_secrets`); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	var keyHex string
+	if strings.TrimSpace(existingCipher) != "" {
+		plainHex, decErr := decryptWatchHistoryTokenWithSecret(existingCipher, oldJWT)
+		if decErr != nil {
+			// Also tolerate a secret already encrypted under newJWT (matching
+			// panel_settings / tmdb_settings / watch_sessions re-encryption).
+			if newPlainHex, newDecErr := decryptWatchHistoryTokenWithSecret(existingCipher, newJWT); newDecErr == nil {
+				if decoded, normHex := decodeWatchBanTokenKey(newPlainHex); len(decoded) == sha256.Size && normHex != "" {
+					return nil
+				}
+			}
+			return fmt.Errorf("re-encrypt watch_ban_secrets token key: %w", decErr)
+		}
+		decoded, normHex := decodeWatchBanTokenKey(plainHex)
+		if len(decoded) != sha256.Size || normHex == "" {
+			return errors.New("restored watch_ban_secrets token key is invalid")
+		}
+		keyHex = normHex
+	} else {
+		// Legacy backup without watch_ban_secrets: preserve the exact one-way
+		// HMAC subkey that produced watch_bans.token_hashes_json under oldJWT,
+		// encrypted under newJWT, so 100% of token hashes survive rotation even
+		// if watch_sessions has already been pruned or cleared.
+		keyHex = hex.EncodeToString(watchBanTokenKeyForSecret(oldJWT))
+	}
+	if !hasSecretsTable {
+		if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS watch_ban_secrets (
+			id INTEGER PRIMARY KEY CHECK (id = 1),
+			token_key_ciphertext TEXT NOT NULL DEFAULT ''
+		)`); err != nil {
+			return err
+		}
+	}
+	reencrypted, err := encryptWatchHistoryTokenWithSecret(keyHex, newJWT)
+	if err != nil {
+		return fmt.Errorf("encrypt watch_ban_secrets token key: %w", err)
+	}
+	_, err = tx.Exec(`INSERT INTO watch_ban_secrets (id, token_key_ciphertext) VALUES (1, ?)
+		ON CONFLICT(id) DO UPDATE SET token_key_ciphertext=excluded.token_key_ciphertext`, reencrypted)
+	return err
 }
 
 func backupSQLiteColumnExists(queryer interface {
@@ -1894,6 +1980,17 @@ func backupHasJWTProtectedTokenFile(path string) (bool, error) {
 		// #nosec G202 -- table and column are fixed literals from the list above.
 		var nonEmpty int
 		if err := db.QueryRow("SELECT COUNT(*) FROM " + protected.table + " WHERE " + protected.column + "<>''").Scan(&nonEmpty); err != nil {
+			return false, err
+		}
+		if nonEmpty > 0 {
+			return true, nil
+		}
+	}
+	if hasWatchBanTokenHashes, err := backupSQLiteColumnExists(db, "watch_bans", "token_hashes_json"); err != nil {
+		return false, err
+	} else if hasWatchBanTokenHashes {
+		var nonEmpty int
+		if err := db.QueryRow("SELECT COUNT(*) FROM watch_bans WHERE TRIM(token_hashes_json)<>'' AND TRIM(token_hashes_json)<>'[]'").Scan(&nonEmpty); err != nil {
 			return false, err
 		}
 		if nonEmpty > 0 {

@@ -53,6 +53,7 @@ func TestEnrollHandlerUsesRealIPFromConfiguredTrustedProxy(t *testing.T) {
 		t.Fatalf("parseTrustedProxyCIDRs: %v", err)
 	}
 	app.trustedProxies = trusted
+	app.panelExternalProxyEnabled = true
 	now := time.Now().UTC()
 	_, token, err := app.db.CreateControlNode(NodeCreateInput{
 		Name: "proxied-source", Address: "", Priority: 100, BillingMode: "outbound", ResetDay: 1,

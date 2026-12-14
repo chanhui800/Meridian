@@ -447,20 +447,21 @@ func watchHistoryStopEventFromCapture(capture *watchHistoryBodyCapture, site Sit
 	return event, validWatchHistoryEvent(event)
 }
 
-func finishWatchHistoryCapture(capture *watchHistoryBodyCapture, database *DB, site Site, request *http.Request, trustedProxies []*net.IPNet, upstreamStatusCode int, observedAt time.Time) {
+func finishWatchHistoryCapture(capture *watchHistoryBodyCapture, database *DB, site Site, request *http.Request, trustedProxies []*net.IPNet, upstreamStatusCode int, observedAt time.Time) (watchHistoryEvent, bool) {
 	if database == nil || !site.Enabled || !site.WatchHistoryEnabled || request == nil || request.URL == nil {
-		return
+		return watchHistoryEvent{}, false
 	}
 	if watchHistoryEventType(request.URL.Path) != "stopped" {
 		if event, ok := watchHistoryEventFromCapture(capture, database, site, request, trustedProxies, upstreamStatusCode, observedAt); ok {
 			event.ResponseStatusCode = upstreamStatusCode
 			database.EnqueueWatchHistory(event)
+			return event, true
 		}
-		return
+		return watchHistoryEvent{}, false
 	}
 	event, ok := watchHistoryStopEventFromCapture(capture, site, request, trustedProxies, observedAt)
 	if !ok || database.watchHistoryStops == nil {
-		return
+		return watchHistoryEvent{}, false
 	}
 	event.ResponseStatusCode = upstreamStatusCode
 	switch upstreamStatusCode {
@@ -476,6 +477,7 @@ func finishWatchHistoryCapture(capture *watchHistoryBodyCapture, database *DB, s
 		event.ClientStopOutcome = "unconfirmed"
 	}
 	_ = database.watchHistoryStops.submit(event)
+	return event, false
 }
 
 // writeWatchHistoryStopTx updates existing sessions only. It cannot create a
@@ -533,6 +535,10 @@ func (d *DB) writeWatchHistoryStopTx(tx *sql.Tx, event watchHistoryEvent, succes
 	}
 	if resolved.ClientStopOutcome == "confirmed" {
 		stoppedMS = resolved.StopResponseAtMS
+		finalDeltaMS := int64(0)
+		if !resolved.IsPaused && resolved.ObservedAtMS > lastSeenMS && resolved.ObservedAtMS-lastSeenMS <= watchHistoryMaxActiveStepMS {
+			finalDeltaMS = resolved.ObservedAtMS - lastSeenMS
+		}
 		if resolved.ObservedAtMS > lastSeenMS || resolved.PositionTicks >= positionTicks {
 			positionTicks = resolved.PositionTicks
 			if resolved.RunTimeTicks > 0 {
@@ -543,8 +549,10 @@ func (d *DB) writeWatchHistoryStopTx(tx *sql.Tx, event watchHistoryEvent, succes
 			}
 		}
 		_, err = tx.Exec(`UPDATE watch_sessions SET client_stop_requested_at_ms=?,client_stop_outcome=?,stopped_at_ms=?,
+			watched_ms=CASE WHEN ?>0 THEN MAX(0, watched_ms)+? ELSE watched_ms END,
 			last_seen_at_ms=MAX(last_seen_at_ms,?),position_ticks=?,runtime_ticks=?,play_method=?,completed=MAX(completed,?) WHERE id=?`,
-			resolved.ClientStopRequestedAtMS, resolved.ClientStopOutcome, stoppedMS, resolved.ObservedAtMS,
+			resolved.ClientStopRequestedAtMS, resolved.ClientStopOutcome, stoppedMS,
+			finalDeltaMS, finalDeltaMS, resolved.ObservedAtMS,
 			positionTicks, runtimeTicks, playMethod, sqliteBool(watchHistoryCompleted(positionTicks, runtimeTicks)), id)
 		return resolved, err == nil, err
 	}

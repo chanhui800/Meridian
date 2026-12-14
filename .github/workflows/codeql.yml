@@ -47,10 +47,12 @@ jobs:
       - name: Enforce reviewed high-risk CodeQL findings
         env:
           EVENT_NAME: ${{ github.event_name }}
+          PR_ACTION: ${{ github.event.action }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          TRIGGER_ACTOR: ${{ github.triggering_actor }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          GITHUB_ACTOR: ${{ github.actor }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
@@ -62,8 +64,9 @@ jobs:
           fi
           if [ "$EVENT_NAME" = pull_request ] && git cat-file -e "$BASE_SHA:.github/codeql-reviewed-alerts.json"; then
             # Always execute the base verifier. It uses base records by default;
-            # only an API-confirmed admin/maintain actor may refresh candidate
-            # records for the exact current PR head.
+            # only an API-confirmed admin/maintain PR author or an explicit
+            # admin/maintain APPROVED review on the exact PR head may refresh
+            # candidate records.
             git show "$BASE_SHA:.github/codeql-reviewed-alerts.json" > "$trusted_dir/reviews.json"
             git show "$BASE_SHA:scripts/codeql-policy.mjs" > "$trusted_dir/codeql-policy.mjs"
             echo 'Using the base branch CodeQL policy and verifier.'
@@ -73,7 +76,7 @@ jobs:
               --policy .github/codeql-reviewed-alerts.json \
               --base-sha "$BASE_SHA" --head-sha "$PR_HEAD_SHA" \
               --repo "$GITHUB_REPOSITORY" --pr "$PR_NUMBER" \
-              --actor "$TRIGGER_ACTOR" --root "$GITHUB_WORKSPACE"
+              --actor "$GITHUB_ACTOR" --root "$GITHUB_WORKSPACE"
           else
             # The first introduction has no prior policy. Its baseline is an
             # explicit maintainer-reviewed bootstrap; subsequent PRs use base.

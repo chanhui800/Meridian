@@ -156,3 +156,54 @@ test('mobile credential inputs disable keyboard text transformations', () => {
     assert.match(input[0], /\bspellcheck="false"/);
   }
 });
+
+test('API client forwards low fetch priority and supports batch request-log region resolution', async () => {
+  const sandbox = loadAPIClient();
+  const requests = [];
+  sandbox.fetch = async (url, options) => {
+    requests.push({ url: String(url), options });
+    return { status: 200, ok: true, json: async () => ({ regions: { '1.2.3.4': '中国 · 上海' } }) };
+  };
+
+  await vm.runInContext('API.resolveRequestLogRegions(["1.2.3.4"], { priority: "low" })', sandbox);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, '/api/request-logs/regions');
+  assert.equal(requests[0].options.method, 'POST');
+  assert.equal(requests[0].options.priority, 'low');
+  assert.deepEqual(JSON.parse(requests[0].options.body), { ips: ['1.2.3.4'] });
+});
+
+test('visibility and backoff helpers pause when hidden and cap retry delays', () => {
+  const listeners = new Set();
+  const sandbox = {
+    window: {},
+    URLSearchParams,
+    document: {
+      hidden: true,
+      visibilityState: 'hidden',
+      addEventListener(type, fn) { if (type === 'visibilitychange') listeners.add(fn); },
+      removeEventListener(type, fn) { if (type === 'visibilitychange') listeners.delete(fn); },
+    },
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(fs.readFileSync(path.join(STATIC_JS, 'api.js'), 'utf8'), sandbox, { filename: 'api.js' });
+
+  assert.equal(sandbox.meridianIsPageHidden(), true);
+  let resumed = 0;
+  const unsub = sandbox.meridianOnPageVisible(() => { resumed += 1; });
+  for (const fn of listeners) fn();
+  assert.equal(resumed, 0);
+
+  sandbox.document.hidden = false;
+  sandbox.document.visibilityState = 'visible';
+  assert.equal(sandbox.meridianIsPageHidden(), false);
+  for (const fn of listeners) fn();
+  assert.equal(resumed, 1);
+
+  unsub();
+  assert.equal(listeners.size, 0);
+  assert.equal(sandbox.meridianBackoffDelay(5000, 0, 30000), 5000);
+  assert.equal(sandbox.meridianBackoffDelay(5000, 1, 30000), 10000);
+  assert.equal(sandbox.meridianBackoffDelay(5000, 2, 30000), 20000);
+  assert.equal(sandbox.meridianBackoffDelay(5000, 5, 30000), 30000);
+});

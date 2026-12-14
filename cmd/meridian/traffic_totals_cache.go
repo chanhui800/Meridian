@@ -50,8 +50,9 @@ BEGIN UPDATE meridian_traffic_totals_version SET generation=generation+1,request
 CREATE TEMP TRIGGER IF NOT EXISTS meridian_traffic_totals_local_delete AFTER DELETE ON main.traffic_logs
 BEGIN UPDATE meridian_traffic_totals_version SET generation=generation+1,request_generation=request_generation+CASE WHEN OLD.requests<>0 THEN 1 ELSE 0 END WHERE id=1; END;
 CREATE TEMP TRIGGER IF NOT EXISTS meridian_traffic_totals_local_update
-AFTER UPDATE OF site_id,bytes_in,bytes_out,recorded_at,recorded_at_ms ON main.traffic_logs
+AFTER UPDATE OF site_id,bytes_in,bytes_out,cache_bytes_out,recorded_at,recorded_at_ms ON main.traffic_logs
 WHEN OLD.site_id IS NOT NEW.site_id OR OLD.bytes_in IS NOT NEW.bytes_in OR OLD.bytes_out IS NOT NEW.bytes_out
+ OR OLD.cache_bytes_out IS NOT NEW.cache_bytes_out
  OR OLD.recorded_at IS NOT NEW.recorded_at OR OLD.recorded_at_ms IS NOT NEW.recorded_at_ms
 BEGIN UPDATE meridian_traffic_totals_version SET generation=generation+1,request_generation=request_generation+CASE WHEN OLD.requests<>0 OR NEW.requests<>0 THEN 1 ELSE 0 END WHERE id=1; END;
 CREATE TEMP TRIGGER IF NOT EXISTS meridian_traffic_requests_local_update AFTER UPDATE OF requests ON main.traffic_logs
@@ -62,8 +63,9 @@ BEGIN UPDATE meridian_traffic_totals_version SET generation=generation+1,request
 CREATE TEMP TRIGGER IF NOT EXISTS meridian_traffic_totals_node_delete AFTER DELETE ON main.node_site_traffic_logs
 BEGIN UPDATE meridian_traffic_totals_version SET generation=generation+1,request_generation=request_generation+CASE WHEN OLD.requests<>0 THEN 1 ELSE 0 END WHERE id=1; END;
 CREATE TEMP TRIGGER IF NOT EXISTS meridian_traffic_totals_node_update
-AFTER UPDATE OF site_id,bytes_in,bytes_out,recorded_at_ms ON main.node_site_traffic_logs
+AFTER UPDATE OF site_id,bytes_in,bytes_out,cache_bytes_out,recorded_at_ms ON main.node_site_traffic_logs
 WHEN OLD.site_id IS NOT NEW.site_id OR OLD.bytes_in IS NOT NEW.bytes_in OR OLD.bytes_out IS NOT NEW.bytes_out
+ OR OLD.cache_bytes_out IS NOT NEW.cache_bytes_out
  OR OLD.recorded_at_ms IS NOT NEW.recorded_at_ms
 BEGIN UPDATE meridian_traffic_totals_version SET generation=generation+1,request_generation=request_generation+CASE WHEN OLD.requests<>0 OR NEW.requests<>0 THEN 1 ELSE 0 END WHERE id=1; END;
 CREATE TEMP TRIGGER IF NOT EXISTS meridian_traffic_requests_node_update AFTER UPDATE OF requests ON main.node_site_traffic_logs
@@ -74,9 +76,10 @@ BEGIN UPDATE meridian_traffic_totals_version SET generation=generation+1 WHERE i
 CREATE TEMP TRIGGER IF NOT EXISTS meridian_traffic_totals_site_delete AFTER DELETE ON main.sites
 BEGIN UPDATE meridian_traffic_totals_version SET generation=generation+1 WHERE id=1; END;
 CREATE TEMP TRIGGER IF NOT EXISTS meridian_traffic_totals_site_update
-AFTER UPDATE OF id,traffic_used,traffic_used_in,traffic_used_out ON main.sites
+AFTER UPDATE OF id,traffic_used,traffic_used_in,traffic_used_out,traffic_used_cache_out ON main.sites
 WHEN OLD.id IS NOT NEW.id OR OLD.traffic_used IS NOT NEW.traffic_used
  OR OLD.traffic_used_in IS NOT NEW.traffic_used_in OR OLD.traffic_used_out IS NOT NEW.traffic_used_out
+ OR OLD.traffic_used_cache_out IS NOT NEW.traffic_used_cache_out
 BEGIN UPDATE meridian_traffic_totals_version SET generation=generation+1 WHERE id=1; END;`
 
 func readTrafficTotalsVersion(ctx context.Context, conn *sql.Conn) (trafficTotalsVersion, error) {
@@ -272,7 +275,7 @@ func (d *DB) cachedRequestTotalSince(start time.Time) (int64, error) {
 }
 
 func queryTrafficRequestTotal(ctx context.Context, queryer trafficTotalsQueryer, start time.Time) (int64, error) {
-	query := `SELECT COALESCE(SUM(requests),0) FROM (
+	query := `SELECT ` + saturatingSQLSum("requests") + ` FROM (
 		SELECT requests FROM traffic_logs
 		UNION ALL
 		SELECT requests FROM node_site_traffic_logs
@@ -287,7 +290,7 @@ func queryTrafficRequestTotal(ctx context.Context, queryer trafficTotalsQueryer,
 			UNION ALL
 			SELECT requests FROM node_site_traffic_logs WHERE recorded_at_ms >= ?
 		)
-		SELECT COALESCE(SUM(requests),0) FROM source`
+		SELECT ` + saturatingSQLSum("requests") + ` FROM source`
 		args = []any{startMS, startText, startMS}
 	}
 	rows, err := queryer.QueryContext(ctx, query, args...)

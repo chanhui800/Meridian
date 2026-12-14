@@ -396,6 +396,112 @@ validate_db_path() {
     [[ "$db_path" = /* ]]
 }
 
+# path_has_no_symlink_components walks every parent directory component and the
+# leaf path itself, returning non-zero if any component is a symbolic link.
+# path_has_no_symlink_components walks every path component of an absolute path.
+# Leaf paths, DATA_DIR itself, and any component inside DATA_DIR must NEVER be a
+# symbolic link. Ancestor symlinks strictly above DATA_DIR (such as macOS /var ->
+# private/var or Linux root-owned mount symlinks like /opt -> /mnt/opt) are only
+# permitted when both the symlink itself and its parent directory are root-owned
+# and the parent directory is neither group- nor world-writable.
+path_has_no_symlink_components() {
+    local target="$1" current="" rest part parent link_owner parent_owner parent_mode
+    [[ "$target" = /* ]] || return 1
+    rest="${target#/}"
+    while [ -n "$rest" ]; do
+        part="${rest%%/*}"
+        current="${current}/${part}"
+        if as_root test -L "$current"; then
+            # Never allow symlinks at the leaf, at DATA_DIR, or beneath DATA_DIR.
+            if [ "$current" = "$target" ] || [ "$current" = "$DATA_DIR" ]; then
+                return 1
+            fi
+            case "$current" in
+                "${DATA_DIR}"/*) return 1 ;;
+            esac
+            parent=$(dirname -- "$current")
+            link_owner=$(as_root stat -c '%u' -- "$current" 2>/dev/null \
+                || as_root stat -f '%u' "$current" 2>/dev/null || printf '')
+            parent_owner=$(as_root stat -c '%u' -- "$parent" 2>/dev/null \
+                || as_root stat -f '%u' "$parent" 2>/dev/null || printf '')
+            parent_mode=$(as_root stat -c '%a' -- "$parent" 2>/dev/null \
+                || as_root stat -f '%Lp' "$parent" 2>/dev/null || printf '')
+            if [ "$link_owner" != "0" ] || [ "$parent_owner" != "0" ] || [ -z "$parent_mode" ]; then
+                return 1
+            fi
+            if (( (8#$parent_mode & 0022) != 0 )); then
+                return 1
+            fi
+        fi
+        if [ "$rest" = "$part" ]; then
+            break
+        fi
+        rest="${rest#*/}"
+    done
+    return 0
+}
+
+# trusted_env_file verifies .env is a non-symlink regular file with no symlinked
+# parent directories, not group/world writable, and owned by UID 0 when running
+# privileged under systemd (preventing a compromised meridian service user from
+# forging DB_PATH in DATA_DIR/.env).
+trusted_env_file() {
+    local env_file="$1" require_root=0 effective_uid
+    path_has_no_symlink_components "$env_file" || return 1
+    if is_systemd; then
+        effective_uid=$(as_root id -u 2>/dev/null || printf '0')
+        if [ "$effective_uid" = "0" ]; then
+            require_root=1
+        fi
+    fi
+    trusted_data_identity_file "$env_file" "$require_root"
+}
+
+# validate_safe_db_path verifies db_path and its SQLite sidecars are allowed
+# absolute paths with no symlinked components, and when running as root under
+# systemd refuses to chown/mutate files outside DATA_DIR owned by root or any
+# account other than SERVICE_USER.
+validate_safe_db_path() {
+    local db_path="$1" effective_uid service_uid owner suffix candidate
+    validate_db_path "$db_path" || return 1
+    for suffix in "" "-wal" "-shm" "-journal"; do
+        candidate="${db_path}${suffix}"
+        path_has_no_symlink_components "$candidate" || return 1
+    done
+    if is_systemd; then
+        case "$db_path" in
+            "$DATA_DIR"/*) ;;
+            *)
+                effective_uid=$(as_root id -u 2>/dev/null || printf '0')
+                if [ "$effective_uid" = "0" ]; then
+                    service_uid=$(as_root id -u "$SERVICE_USER" 2>/dev/null || printf '')
+                    for suffix in "" "-wal" "-shm" "-journal"; do
+                        candidate="${db_path}${suffix}"
+                        if as_root test -e "$candidate"; then
+                            owner=$(as_root stat -c '%u' -- "$candidate" 2>/dev/null \
+                                || as_root stat -f '%u' "$candidate" 2>/dev/null || printf '0')
+                            if [ "$owner" = "0" ]; then
+                                return 1
+                            fi
+                            if [[ "$service_uid" =~ ^[1-9][0-9]*$ ]] && [ "$owner" != "$service_uid" ]; then
+                                return 1
+                            fi
+                        fi
+                    done
+                fi
+                ;;
+        esac
+    fi
+    return 0
+}
+
+read_env_value_from_file() {
+    local file="$1" key="$2"
+    as_root test -f "$file" || return 0
+    # shellcheck disable=SC2016
+    as_root awk -F= -v wanted="$key" '$1 == wanted { sub(/^[^=]*=/, ""); print; exit }' "$file" 2>/dev/null || true
+}
+
 valid_version() {
     [[ "$1" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]
 }
@@ -423,6 +529,10 @@ snapshot_data_dir() {
     # quiescent when this runs.
     local snapshot_dir="$1"
     validate_data_dir
+    if as_root test -L "$DATA_DIR"; then
+        warn "拒绝备份符号链接形式的数据目录: $DATA_DIR"
+        return 1
+    fi
     as_root test -d "$DATA_DIR" || return 1
     as_root install -d -o root -g "$ROOT_GROUP" -m 0700 "$snapshot_dir"
     as_root install -d -o root -g "$ROOT_GROUP" -m 0700 "${snapshot_dir}/data"
@@ -456,14 +566,17 @@ restore_data_snapshot() {
     fi
     # Verify the staged copy actually carries the configuration and database
     # before the live directory is touched.
-    if ! as_root test -f "${staging_dir}/.env"; then
+    if as_root test -L "$DATA_DIR" \
+        || ! path_has_no_symlink_components "${staging_dir}/.env" \
+        || ! as_root test -f "${staging_dir}/.env"; then
         as_root rm -rf -- "$staging_dir" 2>/dev/null || true
         return 1
     fi
-    db_path=$(read_env_value DB_PATH)
+    db_path=$(unquote_env_value "$(read_env_value_from_file "${staging_dir}/.env" DB_PATH)")
     case "$db_path" in
         "$DATA_DIR"/*)
-            if ! as_root test -f "${staging_dir}/${db_path#"$DATA_DIR"/}"; then
+            if ! path_has_no_symlink_components "${staging_dir}/${db_path#"$DATA_DIR"/}" \
+                || ! as_root test -f "${staging_dir}/${db_path#"$DATA_DIR"/}"; then
                 as_root rm -rf -- "$staging_dir" 2>/dev/null || true
                 return 1
             fi
@@ -536,19 +649,34 @@ restore_data_permissions() {
     # root:SERVICE_GROUP 0640. Non-systemd installs keep the calling user's
     # ownership so the restored directory remains fully usable. Every required
     # step is attempted; returns non-zero when any of them failed.
-    local db_path failed=0
-    db_path=$(read_env_value DB_PATH)
+    local db_path env_file failed=0
+    if as_root test -L "$DATA_DIR"; then
+        warn "恢复后拒绝修改符号链接形式的数据目录: $DATA_DIR"
+        return 1
+    fi
+    env_file=$(env_file_path)
     if is_systemd; then
         as_root chown "$SERVICE_USER:$SERVICE_GROUP" "$DATA_DIR" \
             || { warn "恢复后无法设置数据目录属主 ${SERVICE_USER}:${SERVICE_GROUP}（$DATA_DIR），请手动修复"; failed=1; }
         as_root chmod 0750 "$DATA_DIR" \
             || { warn "恢复后无法设置数据目录权限 0750（$DATA_DIR），请手动修复"; failed=1; }
-        as_root chown root:"$SERVICE_GROUP" "$(env_file_path)" \
+        if ! trusted_env_file "$env_file"; then
+            warn "恢复后拒绝信任异常属主或符号链接形式的 .env: $env_file"
+            return 1
+        fi
+        as_root chown root:"$SERVICE_GROUP" "$env_file" \
             || { warn "恢复后无法设置 .env 属主 root:${SERVICE_GROUP}，请手动修复"; failed=1; }
-        as_root chmod 0640 "$(env_file_path)" \
+        as_root chmod 0640 "$env_file" \
             || { warn "恢复后无法设置 .env 权限 0640，请手动修复"; failed=1; }
-        fix_database_permissions "$db_path" \
-            || { warn "恢复后无法设置数据库文件权限，请手动修复"; failed=1; }
+        db_path=$(unquote_env_value "$(read_env_value DB_PATH)")
+        [ -n "$db_path" ] || db_path="${DATA_DIR}/meridian.db"
+        if ! validate_safe_db_path "$db_path"; then
+            warn "恢复后拒绝修改不安全的数据库路径: $db_path"
+            failed=1
+        else
+            fix_database_permissions "$db_path" \
+                || { warn "恢复后无法设置数据库文件权限，请手动修复"; failed=1; }
+        fi
     else
         as_root chown "$(id -u):$(id -g)" "$DATA_DIR" \
             || { warn "恢复后无法设置数据目录属主（$DATA_DIR），请手动修复"; failed=1; }
@@ -753,6 +881,15 @@ read_env_value() {
     printf '%s\n' "$value"
 }
 
+unquote_env_value() {
+    local value="$1"
+    case "$value" in
+        \"*\") value="${value:1:${#value}-2}" ;;
+        \'*\') value="${value:1:${#value}-2}" ;;
+    esac
+    printf '%s\n' "$value"
+}
+
 read_unique_env_secret_assignment() {
     local key="$1" env_file raw_value status
     env_file=$(env_file_path)
@@ -854,15 +991,64 @@ env_has_key() {
     as_root awk -F= -v wanted="$key" '$1 == wanted { found=1; exit } END { exit !found }' "$env_file" 2>/dev/null
 }
 
-install_env_file() {
-    local source_file="$1" env_file
-    env_file=$(env_file_path) || return 1
-    if is_systemd; then
-        as_root install -o root -g "$SERVICE_GROUP" -m 0640 "$source_file" "${env_file}.new" || return 1
-    else
-        as_root install -o "$(id -u)" -g "$(id -g)" -m 0600 "$source_file" "${env_file}.new" || return 1
+# create_private_env_stage_dir creates a 0700 staging directory outside
+# meridian-owned DATA_DIR (preferring DATA_DIR's root-owned parent for same-FS
+# atomic rename) so a live meridian process cannot swap staged temp files via
+# inotify symlink TOCTOU before root runs chown/chmod/cp.
+create_private_env_stage_dir() {
+    local env_dir="$1" parent parent_owner parent_mode stage_dir=""
+    parent=$(dirname -- "$env_dir")
+    if is_systemd && [ -n "$parent" ] && [ -d "$parent" ]; then
+        parent_owner=$(as_root stat -c '%u' -- "$parent" 2>/dev/null \
+            || as_root stat -f '%u' "$parent" 2>/dev/null || printf '')
+        parent_mode=$(as_root stat -c '%a' -- "$parent" 2>/dev/null \
+            || as_root stat -f '%Lp' "$parent" 2>/dev/null || printf '')
+        if [ "$parent_owner" = "0" ] && [ -n "$parent_mode" ] && (( (8#$parent_mode & 0022) == 0 )); then
+            stage_dir=$(as_root mktemp -d "${parent}/.meridian-env-stage.XXXXXX" 2>/dev/null || true)
+        fi
     fi
-    as_root mv -f "${env_file}.new" "$env_file" || return 1
+    if [ -z "$stage_dir" ]; then
+        stage_dir=$(as_root mktemp -d) || return 1
+    fi
+    as_root chmod 0700 "$stage_dir" || { as_root rm -rf -- "$stage_dir"; return 1; }
+    printf '%s\n' "$stage_dir"
+}
+
+install_env_file() {
+    local source_file="$1" env_file env_dir stage_dir staged_file
+    env_file=$(env_file_path) || return 1
+    if ! path_has_no_symlink_components "$env_file" || as_root test -L "${env_file}.new"; then
+        warn "拒绝修改符号链接形式的配置文件: $env_file"
+        return 1
+    fi
+    env_dir=$(dirname -- "$env_file")
+    stage_dir=$(create_private_env_stage_dir "$env_dir") || return 1
+    staged_file="${stage_dir}/.env"
+    if ! as_root cp -- "$source_file" "$staged_file"; then
+        as_root rm -rf -- "$stage_dir"
+        return 1
+    fi
+    if is_systemd; then
+        if ! as_root chown root:"$SERVICE_GROUP" "$staged_file" || ! as_root chmod 0640 "$staged_file"; then
+            as_root rm -rf -- "$stage_dir"
+            return 1
+        fi
+    else
+        if ! as_root chown "$(id -u):$(id -g)" "$staged_file" || ! as_root chmod 0600 "$staged_file"; then
+            as_root rm -rf -- "$stage_dir"
+            return 1
+        fi
+    fi
+    if ! path_has_no_symlink_components "$env_file"; then
+        as_root rm -rf -- "$stage_dir"
+        warn "拒绝修改符号链接形式的配置文件: $env_file"
+        return 1
+    fi
+    if ! as_root mv -f -- "$staged_file" "$env_file"; then
+        as_root rm -rf -- "$stage_dir"
+        return 1
+    fi
+    as_root rm -rf -- "$stage_dir"
 }
 
 append_env_default() {
@@ -957,12 +1143,20 @@ ensure_dynamic_route_key() {
 
 
 set_panel_env() {
-    local bind_addr="$1" domain="$2" proxies="$3" tmp_dir="$4" external_proxy_enabled="$5" env_file tmp_file
+    local bind_addr="$1" domain="$2" proxies="$3" tmp_dir="$4" external_proxy_enabled="$5" env_file source_env tmp_file
     env_file=$(env_file_path) || return 1
+    if [ -f "${tmp_dir}/env.before" ] && ! as_root test -L "${tmp_dir}/env.before"; then
+        # Prefer the pre-transaction verified snapshot so a live meridian process
+        # cannot swap DATA_DIR/.env during external certbot/nginx operations.
+        source_env="${tmp_dir}/env.before"
+    else
+        trusted_env_file "$env_file" || return 1
+        source_env="$env_file"
+    fi
     tmp_file="${tmp_dir}/panel.env"
     # $1 is an awk field reference, not a shell variable.
     # shellcheck disable=SC2016
-    as_root awk -F= '$1 != "PANEL_BIND_ADDR" && $1 != "PANEL_DOMAIN" && $1 != "TRUSTED_PROXY_CIDRS" && $1 != "PANEL_EXTERNAL_PROXY_ENABLED" { print }' "$env_file" > "$tmp_file" || return 1
+    as_root awk -F= '$1 != "PANEL_BIND_ADDR" && $1 != "PANEL_DOMAIN" && $1 != "TRUSTED_PROXY_CIDRS" && $1 != "PANEL_EXTERNAL_PROXY_ENABLED" { print }' "$source_env" > "$tmp_file" || return 1
     printf 'PANEL_BIND_ADDR=%s\nPANEL_DOMAIN=%s\nTRUSTED_PROXY_CIDRS=%s\nPANEL_EXTERNAL_PROXY_ENABLED=%s\n' \
         "$bind_addr" "$domain" "$proxies" "$external_proxy_enabled" >> "$tmp_file" || return 1
     chmod 0600 "$tmp_file" || return 1
@@ -999,13 +1193,9 @@ health_url() {
 
 wait_for_health() {
     local attempts="${1:-20}" db_path i
-    db_path=$(read_env_value DB_PATH)
     # Only the database path is needed by --healthcheck. Never execute .env or
     # load deployment credentials into a shell; handle quoted path values too.
-    case "$db_path" in
-        \"*\") db_path="${db_path:1:${#db_path}-2}" ;;
-        \'*\') db_path="${db_path:1:${#db_path}-2}" ;;
-    esac
+    db_path=$(unquote_env_value "$(read_env_value DB_PATH)")
     [ -n "$db_path" ] || db_path="${DATA_DIR}/meridian.db"
     validate_db_path "$db_path" || return 1
     for ((i = 1; i <= attempts; i++)); do
@@ -1045,8 +1235,8 @@ prepare_data_and_config() {
         fail "拒绝修改符号链接形式的配置文件: $env_file"
     fi
     if as_root test -e "$env_file"; then
-        if ! as_root test -f "$env_file"; then
-            fail "配置路径不是普通文件: $env_file"
+        if ! trusted_env_file "$env_file"; then
+            fail "配置文件不受信任（属主、权限或路径异常）: $env_file"
         fi
         validate_existing_secret_configuration || return 1
     fi
@@ -1085,8 +1275,10 @@ prepare_data_and_config() {
         ensure_upstream_header_key "$tmp_dir" || return 1
         ensure_setup_token "$tmp_dir" || return 1
         if is_systemd; then
-            as_root chown root:"$SERVICE_GROUP" "$env_file" || return 1
-            as_root chmod 0640 "$env_file" || return 1
+            # Never run path-based chown/chmod directly on live DATA_DIR/.env;
+            # install_env_file already applied root:SERVICE_GROUP 0640 whenever
+            # any migration modified it. Verify trust invariants instead.
+            trusted_env_file "$env_file" || return 1
         fi
         info "保留现有配置: $env_file"
     fi
@@ -1248,15 +1440,15 @@ apply_update() (
     base="https://github.com/chanhui800/Meridian/releases/download/$version"
     # Never trust a checksum or executable supplied by the service account.
     # Both downloads and the final verification happen in a root-only folder.
-    curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 20 \
+    curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --connect-timeout 10 --max-time 20 \
         'https://api.github.com/repos/chanhui800/Meridian/releases/latest' -o "$work/latest.json" || exit 1
-    latest=$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$work/latest.json") || exit 1
+    latest=$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$work/latest.json" | head -n 1) || exit 1
     [ "$version" = "$latest" ] || exit 1
-    curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 45 \
+    curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --connect-timeout 10 --max-time 45 \
         "$base/SHA256SUMS" -o "$work/SHA256SUMS" || exit 1
     expected=$(awk -v name="$asset" '$2 == name || $2 == "*" name { print $1; count++ } END { if (count != 1) exit 1 }' "$work/SHA256SUMS") || exit 1
     printf '%s\n' "$expected" | grep -Eq '^[a-fA-F0-9]{64}$' || exit 1
-    curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 90 \
+    curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --connect-timeout 10 --max-time 90 \
         "$base/$asset" -o "$work/meridian" || exit 1
     printf '%s  %s\n' "$expected" "$work/meridian" | sha256sum -c --status || exit 1
     chmod 0755 "$work/meridian" || exit 1
@@ -2662,11 +2854,36 @@ migrate_managed_nginx_redaction() {
 }
 
 snapshot_panel_state() {
-    local work_dir="$1" env_file
+    local work_dir="$1" env_file snap_owner effective_uid
     env_file=$(env_file_path)
-    as_root cp -p -- "$env_file" "${work_dir}/env.before"
+    if ! trusted_env_file "$env_file"; then
+        warn "配置文件不受信任（属主、权限或路径异常）: $env_file"
+        return 1
+    fi
+    if as_root test -L "$NGINX_CONFIG"; then
+        warn "拒绝读取符号链接形式的 Nginx 配置: $NGINX_CONFIG"
+        return 1
+    fi
+    as_root cp -Pp -- "$env_file" "${work_dir}/env.before" || return 1
+    if as_root test -L "${work_dir}/env.before" || ! as_root test -f "${work_dir}/env.before"; then
+        as_root rm -f -- "${work_dir}/env.before"
+        warn "拒绝使用异常的配置快照: $env_file"
+        return 1
+    fi
+    if is_systemd; then
+        effective_uid=$(as_root id -u 2>/dev/null || printf '0')
+        if [ "$effective_uid" = "0" ]; then
+            snap_owner=$(as_root stat -c '%u' -- "${work_dir}/env.before" 2>/dev/null \
+                || as_root stat -f '%u' "${work_dir}/env.before" 2>/dev/null || printf '')
+            if [ "$snap_owner" != "0" ]; then
+                as_root rm -f -- "${work_dir}/env.before"
+                warn "配置快照属主异常，已中止操作: $env_file"
+                return 1
+            fi
+        fi
+    fi
     if as_root test -f "$NGINX_CONFIG"; then
-        as_root cp -p -- "$NGINX_CONFIG" "${work_dir}/nginx.before"
+        as_root cp -Pp -- "$NGINX_CONFIG" "${work_dir}/nginx.before"
         printf '1\n' > "${work_dir}/had-nginx"
     else
         printf '0\n' > "${work_dir}/had-nginx"
@@ -2674,16 +2891,46 @@ snapshot_panel_state() {
 }
 
 restore_panel_state() {
-    local work_dir="$1" had_nginx env_file
+    local work_dir="$1" had_nginx env_file env_dir stage_dir staged_env nginx_dir nginx_tmp
     env_file=$(env_file_path)
     had_nginx=$(cat "${work_dir}/had-nginx")
-    as_root cp -p -- "${work_dir}/env.before" "${env_file}.restore"
-    as_root mv -f "${env_file}.restore" "$env_file"
+    if ! path_has_no_symlink_components "$env_file"; then
+        warn "拒绝覆盖符号链接形式的配置文件: $env_file"
+        return 1
+    fi
+    if as_root test -L "${env_file}.restore"; then
+        warn "拒绝通过符号链接恢复配置文件: ${env_file}.restore"
+        return 1
+    fi
+    env_dir=$(dirname -- "$env_file")
+    stage_dir=$(create_private_env_stage_dir "$env_dir") || return 1
+    staged_env="${stage_dir}/.env.restore"
+    if ! as_root cp -p -- "${work_dir}/env.before" "$staged_env" || ! as_root mv -f -- "$staged_env" "$env_file"; then
+        as_root rm -rf -- "$stage_dir"
+        return 1
+    fi
+    as_root rm -rf -- "$stage_dir"
     if [ "$had_nginx" = "1" ]; then
-        as_root install -d -o root -g root -m 0755 "$(dirname -- "$NGINX_CONFIG")"
-        as_root cp -p -- "${work_dir}/nginx.before" "${NGINX_CONFIG}.restore"
-        as_root mv -f "${NGINX_CONFIG}.restore" "$NGINX_CONFIG"
+        if ! path_has_no_symlink_components "$NGINX_CONFIG"; then
+            warn "拒绝覆盖符号链接形式的 Nginx 配置: $NGINX_CONFIG"
+            return 1
+        fi
+        if as_root test -L "${NGINX_CONFIG}.restore"; then
+            warn "拒绝通过符号链接恢复 Nginx 配置: ${NGINX_CONFIG}.restore"
+            return 1
+        fi
+        nginx_dir=$(dirname -- "$NGINX_CONFIG")
+        as_root install -d -o root -g root -m 0755 "$nginx_dir" || return 1
+        nginx_tmp=$(as_root mktemp "${nginx_dir}/.meridian-panel.conf.restore.XXXXXX") || return 1
+        if [ -n "$nginx_tmp" ]; then
+            as_root cp -p -- "${work_dir}/nginx.before" "$nginx_tmp" || { as_root rm -f -- "$nginx_tmp"; return 1; }
+            as_root mv -f -- "$nginx_tmp" "$NGINX_CONFIG" || { as_root rm -f -- "$nginx_tmp"; return 1; }
+        fi
     else
+        if as_root test -L "$NGINX_CONFIG"; then
+            warn "拒绝删除符号链接形式的 Nginx 配置: $NGINX_CONFIG"
+            return 1
+        fi
         as_root rm -f -- "$NGINX_CONFIG"
     fi
     if command -v nginx >/dev/null 2>&1; then
@@ -2743,7 +2990,7 @@ restart_meridian_and_health() {
 }
 
 configure_panel_domain() {
-    local domain="$1" email="$2" work_dir port proxies config_tmp
+    local domain="$1" email="$2" work_dir port proxies config_tmp env_file
     validate_nginx_config_path
     is_systemd || {
         warn "自动面板域名配置要求 Meridian 由 systemd 管理"
@@ -2754,6 +3001,11 @@ configure_panel_domain() {
         return 1
     }
     valid_certbot_email "$email" || { warn "证书邮箱格式无效"; return 1; }
+    env_file=$(env_file_path)
+    if ! trusted_env_file "$env_file"; then
+        warn "配置文件不受信任（属主、权限或路径异常）: $env_file"
+        return 1
+    fi
     if find_domain_conflict "$domain"; then
         warn "检测到同域名的现有 Nginx 配置，拒绝覆盖: $NGINX_CONFLICT_PATH"
         return 1
@@ -2818,9 +3070,18 @@ configure_panel_domain() {
 }
 
 disable_panel_domain() {
-    local work_dir proxies
+    local work_dir proxies env_file
     validate_nginx_config_path
     is_systemd || { warn "自动取消面板域名要求 Meridian 由 systemd 管理"; return 1; }
+    env_file=$(env_file_path)
+    if ! trusted_env_file "$env_file"; then
+        warn "配置文件不受信任（属主、权限或路径异常）: $env_file"
+        return 1
+    fi
+    if as_root test -L "$NGINX_CONFIG"; then
+        warn "拒绝删除符号链接形式的 Nginx 配置: $NGINX_CONFIG"
+        return 1
+    fi
     work_dir=$(mktemp -d)
     chmod 0700 "$work_dir"
     snapshot_panel_state "$work_dir" || { rm -rf -- "$work_dir"; return 1; }
@@ -2838,7 +3099,7 @@ disable_panel_domain() {
             return 1
         fi
     fi
-    proxies=$(remove_loopback_proxies "$(read_env_value TRUSTED_PROXY_CIDRS)")
+    proxies=$(remove_loopback_proxies "$(read_env_value_from_file "${work_dir}/env.before" TRUSTED_PROXY_CIDRS)")
     if ! set_panel_env "0.0.0.0" "" "$proxies" "$work_dir" false || ! restart_meridian_and_health; then
         warn "恢复 IP 访问时健康检查失败，正在恢复原配置"
         rollback_panel_transaction
@@ -3008,8 +3269,8 @@ do_update() {
     fi
     is_systemd && [ ! -f "$SERVICE_FILE" ] \
         && fail "找不到 Meridian systemd 服务，请重新运行 install 修复安装"
-    as_root test -L "$(env_file_path)" \
-        && fail "拒绝修改符号链接形式的配置文件: $(env_file_path)"
+    trusted_env_file "$(env_file_path)" \
+        || fail "配置文件不受信任（属主、权限或路径异常）: $(env_file_path)"
     validate_existing_secret_configuration || return 1
     validate_data_directory_for_install || return 1
     migrate_managed_nginx_redaction \
@@ -3066,6 +3327,8 @@ do_update() {
     else
         ensure_no_manual_process
     fi
+    trusted_env_file "$(env_file_path)" \
+        || fail "停服后复检配置文件失败（属主、权限或路径异常）: $(env_file_path)"
     if ! create_backup_archive "pre-${latest_version}"; then
         fail "升级前一致性备份失败，现有程序未被替换"
     fi
@@ -3126,8 +3389,7 @@ do_update() {
     fi
 
     if is_systemd; then
-        as_root systemctl restart "$SERVICE_NAME"
-        if ! wait_for_health 20; then
+        if ! as_root systemctl restart "$SERVICE_NAME" || ! wait_for_health 20; then
             warn "新版本健康检查失败，正在自动回滚..."
             stop_and_confirm_meridian_update_services || fail "无法确认新版本及更新服务已停止，回滚已中止并保留恢复快照"
             restore_previous_binary || fail "回滚失败：缺少上一版本二进制，请手动恢复 ${LAST_BACKUP_PATH:-备份归档}"
@@ -3140,8 +3402,14 @@ do_update() {
                 fail "数据快照恢复失败；服务保持停止，恢复快照保留在: $UPDATE_TMP_DIR"
             fi
             restore_update_systemd_service || fail "systemd 服务文件回滚失败，请手动恢复 ${UPDATE_SERVICE_SNAPSHOT:-原服务文件快照}"
-            as_root systemctl restart "$SERVICE_NAME"
-            wait_for_health 20 || fail "新版本与回滚版本均未通过健康检查"
+            if ! as_root systemctl restart "$SERVICE_NAME" || ! wait_for_health 20; then
+                UPDATE_TRANSACTION=0
+                fail "新版本与回滚版本均未通过健康检查"
+            fi
+            if [ "$should_stop_after" = "1" ]; then
+                as_root systemctl stop "$SERVICE_NAME" >/dev/null 2>&1 || true
+            fi
+            UPDATE_TRANSACTION=0
             fail "新版本启动失败，已恢复上一版本及原数据配置"
         fi
         if [ "$should_stop_after" = "1" ]; then
@@ -3159,6 +3427,7 @@ do_update() {
             if ! restore_update_snapshot "$UPDATE_SNAPSHOT_DIR"; then
                 fail "数据快照恢复失败；恢复快照保留在: $UPDATE_TMP_DIR"
             fi
+            UPDATE_TRANSACTION=0
             fail "新版本无法执行，已恢复上一版本及原数据配置"
         fi
         warn "未检测到 systemd：已跳过自动健康检查，请手动加载 ${DATA_DIR}/.env 后启动"
@@ -3187,12 +3456,25 @@ password_byte_length() {
 }
 
 snapshot_auth_files() {
-    local snapshot_dir="$1" db_path="$2" source suffix name
+    local snapshot_dir="$1" db_path="$2" env_file source suffix name
+    env_file=$(env_file_path)
+    if ! path_has_no_symlink_components "$env_file"; then
+        warn "拒绝备份符号链接形式的配置文件: $env_file"
+        return 1
+    fi
+    if ! validate_safe_db_path "$db_path"; then
+        warn "拒绝备份不安全的数据库路径: $db_path"
+        return 1
+    fi
     as_root install -d -o root -g "$ROOT_GROUP" -m 0700 "$snapshot_dir"
-    as_root cp -p -- "$(env_file_path)" "${snapshot_dir}/env"
+    as_root cp -p -- "$env_file" "${snapshot_dir}/env"
     for suffix in "" "-wal" "-shm" "-journal"; do
         source="${db_path}${suffix}"
         name="db${suffix}"
+        if ! path_has_no_symlink_components "$source"; then
+            warn "拒绝备份符号链接形式的数据库文件: $source"
+            return 1
+        fi
         if as_root test -e "$source"; then
             as_root cp -p -- "$source" "${snapshot_dir}/${name}"
         fi
@@ -3213,22 +3495,62 @@ archive_auth_snapshot() {
 }
 
 restore_auth_snapshot() {
-    local snapshot_dir="$1" db_path="$2" suffix name source
-    as_root rm -f -- "$db_path" "${db_path}-wal" "${db_path}-shm" "${db_path}-journal"
+    local snapshot_dir="$1" db_path="$2" env_file env_dir env_tmp suffix name source target
+    env_file=$(env_file_path)
+    if ! path_has_no_symlink_components "$env_file"; then
+        warn "拒绝覆盖符号链接形式的配置文件: $env_file"
+        return 1
+    fi
+    if as_root test -L "${env_file}.restore"; then
+        warn "拒绝通过符号链接恢复配置文件: ${env_file}.restore"
+        return 1
+    fi
+    if ! validate_safe_db_path "$db_path"; then
+        warn "拒绝恢复不安全的数据库路径: $db_path"
+        return 1
+    fi
+    for suffix in "" "-wal" "-shm" "-journal"; do
+        target="${db_path}${suffix}"
+        if ! path_has_no_symlink_components "$target"; then
+            warn "拒绝覆盖符号链接形式的数据库文件: $target"
+            return 1
+        fi
+    done
+    as_root rm -f -- "$db_path" "${db_path}-wal" "${db_path}-shm" "${db_path}-journal" || return 1
     for suffix in "" "-wal" "-shm" "-journal"; do
         name="db${suffix}"
         source="${snapshot_dir}/${name}"
+        target="${db_path}${suffix}"
         if as_root test -e "$source"; then
-            as_root cp -p -- "$source" "${db_path}${suffix}"
+            if ! path_has_no_symlink_components "$target"; then
+                warn "拒绝覆盖符号链接形式的数据库文件: $target"
+                return 1
+            fi
+            as_root rm -f -- "$target" || return 1
+            as_root cp -p -- "$source" "$target" || return 1
         fi
     done
-    as_root cp -p -- "${snapshot_dir}/env" "$(env_file_path)"
+    env_dir=$(dirname -- "$env_file")
+    env_tmp=$(as_root mktemp "${env_dir}/.env.restore.XXXXXX") || return 1
+    if [ -n "$env_tmp" ]; then
+        as_root cp -p -- "${snapshot_dir}/env" "$env_tmp" || { as_root rm -f -- "$env_tmp"; return 1; }
+        as_root mv -f -- "$env_tmp" "$env_file" || { as_root rm -f -- "$env_tmp"; return 1; }
+    fi
 }
 
 fix_database_permissions() {
     local db_path="$1" suffix file failed=0
+    if ! validate_safe_db_path "$db_path"; then
+        warn "拒绝修改不安全的数据库路径: $db_path"
+        return 1
+    fi
     for suffix in "" "-wal" "-shm" "-journal"; do
         file="${db_path}${suffix}"
+        if ! path_has_no_symlink_components "$file"; then
+            warn "拒绝修改符号链接形式的数据库文件: $file"
+            failed=1
+            continue
+        fi
         if as_root test -e "$file"; then
             as_root chown "$SERVICE_USER:$SERVICE_GROUP" "$file" || failed=1
             as_root chmod 0600 "$file" || failed=1
@@ -3287,10 +3609,16 @@ do_password() {
         fail "密码必须为 12-72 字节"
     fi
 
-    db_path=$(read_env_value DB_PATH)
+    local env_file suffix db_file
+    env_file=$(env_file_path)
+    trusted_env_file "$env_file" || fail "配置文件不受信任（属主、权限或路径异常）: $env_file"
+    db_path=$(unquote_env_value "$(read_env_value DB_PATH)")
     [ -n "$db_path" ] || db_path="${DATA_DIR}/meridian.db"
-    validate_db_path "$db_path" || fail "DB_PATH 不是安全的绝对数据库路径"
-    as_root test -L "$db_path" && fail "拒绝修改符号链接形式的数据库"
+    validate_safe_db_path "$db_path" || fail "DB_PATH 不是安全的绝对数据库路径"
+    for suffix in "" "-wal" "-shm" "-journal"; do
+        db_file="${db_path}${suffix}"
+        path_has_no_symlink_components "$db_file" || fail "拒绝修改符号链接形式的数据库文件: $db_file"
+    done
     as_root test -f "$db_path" || fail "数据库不存在: $db_path"
 
     tmp_dir=$(mktemp -d)
@@ -3300,6 +3628,21 @@ do_password() {
     PASSWORD_SNAPSHOT_DIR="$snapshot_dir"
     PASSWORD_DB_PATH="$db_path"
     stop_and_confirm_meridian_service || fail "无法确认 Meridian 已停止，已中止密码修改"
+    if ! trusted_env_file "$env_file"; then
+        as_root systemctl start "$SERVICE_NAME" >/dev/null 2>&1 || true
+        as_root rm -rf -- "$tmp_dir"
+        unset password password_again
+        fail "停服后复检配置文件失败（属主、权限或路径异常）: $env_file"
+    fi
+    db_path=$(unquote_env_value "$(read_env_value DB_PATH)")
+    [ -n "$db_path" ] || db_path="${DATA_DIR}/meridian.db"
+    if ! validate_safe_db_path "$db_path" || ! as_root test -f "$db_path"; then
+        as_root systemctl start "$SERVICE_NAME" >/dev/null 2>&1 || true
+        as_root rm -rf -- "$tmp_dir"
+        unset password password_again
+        fail "停服后复检 DB_PATH 失败，未修改任何凭据: $db_path"
+    fi
+    PASSWORD_DB_PATH="$db_path"
     if ! snapshot_auth_files "$snapshot_dir" "$db_path" || ! archive_auth_snapshot "$snapshot_dir"; then
         as_root systemctl start "$SERVICE_NAME" >/dev/null 2>&1 || true
         as_root rm -rf -- "$tmp_dir"

@@ -150,6 +150,7 @@ exit 0
 EOF
   ;;
 systemd)
+  mkdir -p "$SB/run/systemd/system"
   cat > "$SB/bin-init/systemctl" <<'EOF'
 #!/bin/sh
 case "$1" in
@@ -163,6 +164,7 @@ EOF
 crosscontroller)
   # Same init surface as the systemd scenario; the difference is the Controller's
   # answer to the credential probe.
+  mkdir -p "$SB/run/systemd/system"
   cat > "$SB/bin-init/systemctl" <<'EOF'
 #!/bin/sh
 case "$1" in
@@ -204,7 +206,8 @@ printf '%s' '{"node_guid":"e2e","agent_token":"e2e","session_epoch":1}' > "$SB/v
 
 echo "########## scenario: $SCENARIO ##########"
 set +e
-PATH="$SB/bin-common:$SB/bin-init:/bin:/usr/bin" TMPDIR="$SB/tmp" \
+MERIDIAN_SYSTEMD_RUNTIME_DIR="$SB/run/systemd/system" \
+  PATH="$SB/bin-common:$SB/bin-init:/bin:/usr/bin" TMPDIR="$SB/tmp" \
   /bin/sh "$SB/agent-install.sh" -e https://panel.example.test:9090 -t e2e-token \
   > "$SB/install.log" 2>&1
 rc=$?

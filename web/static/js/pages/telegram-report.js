@@ -97,7 +97,7 @@ async function loadTelegramReportSettings(pageGeneration = telegramReportPageGen
       || Router.current !== 'telegram-report' || !page?.isConnected) return;
     const currentForm = telegramReportFormSnapshot();
     const hasDraft = formAtLoad && Object.keys(formAtLoad).some(key => currentForm[key] !== formAtLoad[key]);
-    if (hasDraft) {
+    if (hasDraft && wasLoaded) {
       telegramReportLoaded = wasLoaded;
       if (errorPanel) errorPanel.hidden = true;
       return;
@@ -166,7 +166,7 @@ async function submitTelegramReport(testOnly) {
   button.textContent = testOnly ? '正在发送…' : '正在保存…';
   try {
     const result = await API.saveTelegramReportSettings(submitted);
-    if (pageGeneration !== telegramReportPageGeneration || Router.current !== 'telegram-report') return result;
+    if (!result || pageGeneration !== telegramReportPageGeneration || Router.current !== 'telegram-report') return result;
     if (testOnly) {
       Toast.success('测试日报已发送');
     } else {

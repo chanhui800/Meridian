@@ -208,6 +208,7 @@ func (pm *ProxyManager) StartSite(site Site) error {
 	inst.persistedTraffic.Store(site.TrafficUsed)
 	inst.persistedBytesIn.Store(site.TrafficUsedIn)
 	inst.persistedBytesOut.Store(site.TrafficUsedOut)
+	inst.persistedCacheBytesOut.Store(site.TrafficUsedCacheOut)
 	if site.runtimeTrafficCycleConfigured {
 		inst.trafficCycleUsage = site.runtimeTrafficCycleUsage
 		inst.trafficCycleMode = site.runtimeTrafficBillingMode
@@ -216,6 +217,7 @@ func (pm *ProxyManager) StartSite(site Site) error {
 		}
 		inst.trafficAckedCumulativeIn = site.runtimeTrafficAckedCumulativeIn
 		inst.trafficAckedCumulativeOut = site.runtimeTrafficAckedCumulativeOut
+		inst.trafficAckedCumulativeCacheOut = site.runtimeTrafficAckedCumulativeCacheOut
 		inst.trafficCycleAuthoritative = true
 	}
 	if inst.persistedBytesIn.Load() == 0 && inst.persistedBytesOut.Load() == 0 && site.TrafficUsed > 0 {
@@ -392,25 +394,34 @@ func (pm *ProxyManager) StartSite(site Site) error {
 				rollbackDynamicResponseAuthorities(resp)
 			}
 			if dynamicResponse {
-				rebuildDynamicResponseHeaders(resp)
+				rebuildDynamicResponseHeadersWithPrefix(resp, site.PathPrefix)
 			}
 			stripPanelSessionSetCookies(resp.Header)
 			if pathTargetMode {
 				if err := rewritePathTargetStructuredResponse(resp, dynamicState); err != nil {
+					var fatalErr *pathTargetFatalReadError
+					if errors.As(err, &fatalErr) {
+						if resp.Body != nil {
+							_ = resp.Body.Close()
+						}
+						return err
+					}
 					log.Printf("[%s] path-target media rewrite unavailable", site.Name)
 				}
 				rewritePathTargetResponse(resp)
 				return nil
 			}
-			upstreamBasePath := target.Path
-			if resp.Request != nil {
-				if upstream, _ := resp.Request.Context().Value(configuredUpstreamContextKey{}).(*url.URL); upstream != nil {
-					upstreamBasePath = upstream.Path
-				}
-			}
-			prefixPathIngressResponse(resp, site.PathPrefix, upstreamBasePath)
 			if dynamicResponse {
 				return nil
+			}
+			if !mainVideoDirectResponseResolved(resp) {
+				upstreamBasePath := target.Path
+				if resp.Request != nil {
+					if upstream, _ := resp.Request.Context().Value(configuredUpstreamContextKey{}).(*url.URL); upstream != nil {
+						upstreamBasePath = upstream.Path
+					}
+				}
+				prefixPathIngressResponse(resp, site.PathPrefix, upstreamBasePath)
 			}
 			if err := prepareAssetCacheResponse(resp, pm.assetCache, site); err != nil {
 				return err
@@ -495,6 +506,10 @@ func (pm *ProxyManager) StartSite(site Site) error {
 		if site.PathPrefix != "" && ingressPrefix != site.PathPrefix && !isReservedDynamicRoute(r.URL.Path) {
 			stripIngressPathPrefix(r.URL, site.PathPrefix)
 		}
+		if !pathTargetMode {
+			cleanInboundRequestDotSegments(r.URL)
+			normalizeEmbeddedDynamicCapabilityRequestPath(r.URL)
+		}
 		var requestPathTarget *url.URL
 		var requestPathTargetPath, requestPathTargetRawPath string
 		var requestPathTargetErr error
@@ -546,6 +561,7 @@ func (pm *ProxyManager) StartSite(site Site) error {
 			// than the gateway path that embeds a target authority.
 			r.URL.Path = requestPathTargetPath
 			r.URL.RawPath = requestPathTargetRawPath
+			cleanInboundRequestDotSegments(r.URL)
 		}
 		var watchHistoryCapture *watchHistoryBodyCapture
 		countryDenialReason := ""
@@ -567,12 +583,38 @@ func (pm *ProxyManager) StartSite(site Site) error {
 			if countryDenialReason != "" {
 				requestLogEntry.TerminationReason = countryDenialReason
 			} else {
-				finishWatchHistoryCapture(watchHistoryCapture, pm.database, site, r, inst.trustedProxies, diagnostics.upstreamResponseStatusCode(), requestStartedAt)
+				if whEvent, whOK := finishWatchHistoryCapture(watchHistoryCapture, pm.database, site, r, inst.trustedProxies, diagnostics.upstreamResponseStatusCode(), requestStartedAt); whOK && (whEvent.Title == "" || whEvent.MediaType == "") {
+					lookupUpstream := routedUpstream(r)
+					if pathTargetMode {
+						lookupUpstream = requestPathTarget
+					} else if lookupUpstream != nil && !sameRedirectAuthority(target, lookupUpstream) {
+						lookupUpstream = nil
+					}
+					if lookupUpstream != nil {
+						maybeLookupWatchHistoryItemMetadataAsync(
+							inst.ctx,
+							pm.database,
+							proxyRoundTripper,
+							site,
+							lookupUpstream,
+							r,
+							whEvent,
+							policy,
+							inst.trustedProxies,
+							configuredHeaders,
+							&inst.backgroundWG,
+						)
+					}
+				}
 				pm.accountRetention.Observe(site, r, inst.trustedProxies, requestLogEntry.ResourceCategory, requestLogEntry.StatusCode, requestStartedAt, requestEndedAt)
 			}
 			userSourceKey := userIdentitySourceKeyFromRequest(r)
 			resolvedUserID, resolvedUserName := pm.database.resolveRequestUserIdentity(site.ID, userSourceKey, r)
-			requestLogEntry.UserName = resolvedUserName
+			logUserName := resolvedUserName
+			if pathTargetMode && logUserName == "" && resolvedUserID != "" {
+				logUserName = pm.database.resolveUniqueUserNameByIDForSite(site.ID, resolvedUserID)
+			}
+			requestLogEntry.UserName = logUserName
 			requestLogEntry.UserID = resolvedUserID
 			requestLogEntry.SourceKey = userSourceKey
 			if countryDenialReason == "" && resolvedUserName == "" &&
@@ -746,14 +788,21 @@ func (pm *ProxyManager) StartSite(site Site) error {
 		if cacheHit != nil {
 			var cacheWriter http.ResponseWriter
 			if speedLimitBytes > 0 {
-				limited := &rateLimitedWriter{ResponseWriter: w, bytesPerSec: speedLimitBytes, written: inst.trafficBytesOut(), cumulative: inst.trafficCumulativeOut(), start: time.Now(), ctx: r.Context()}
+				limited := &rateLimitedWriter{
+					ResponseWriter:  w,
+					bytesPerSec:     speedLimitBytes,
+					written:        inst.trafficCacheBytesOut(),
+					cumulative:     inst.trafficCumulativeCacheOut(),
+					start:          time.Now(),
+					ctx:            r.Context(),
+				}
 				if trafficQuota > 0 {
 					cacheWriter = &quotaLimitedWriter{meteredWriter: meteredWriter{ResponseWriter: limited}, pm: pm, inst: inst, quota: trafficQuota}
 				} else {
 					cacheWriter = limited
 				}
 			} else {
-				cacheWriter = pm.meteredOrQuotaWriter(w, inst, trafficQuota)
+				cacheWriter = pm.meteredOrQuotaCacheWriter(w, inst, trafficQuota)
 			}
 			serveAssetCacheHit(cacheWriter, r, cacheHit)
 			return
@@ -767,7 +816,7 @@ func (pm *ProxyManager) StartSite(site Site) error {
 			}
 		}
 		if r.Method == http.MethodPost && allowsFailover(r, cacheTarget) {
-			if err := prepareFailoverPlaybackInfoBody(r, redirectPolicy.limits.MaxBodyBytes); err != nil {
+			if err := prepareFailoverPlaybackInfoBodyWithWriter(w, r, redirectPolicy.limits.MaxBodyBytes); err != nil {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusBadRequest)
 				_, _ = w.Write([]byte(`{"error":"invalid request body"}`))
@@ -877,12 +926,18 @@ func (pm *ProxyManager) StartSite(site Site) error {
 		flushedTraffic := existing.Site.TrafficUsed
 		flushedIn := existing.Site.TrafficUsedIn
 		flushedOut := existing.Site.TrafficUsedOut
+		flushedCacheOut := existing.Site.TrafficUsedCacheOut
 		existing.trafficMu.Unlock()
-		if flushedTraffic > inst.persistedTraffic.Load() {
+		if flushedTraffic > inst.persistedTraffic.Load() ||
+			(flushedTraffic == inst.persistedTraffic.Load() && (flushedIn > inst.persistedBytesIn.Load() || flushedOut > inst.persistedBytesOut.Load())) {
 			inst.persistedTraffic.Store(flushedTraffic)
 			inst.persistedBytesIn.Store(flushedIn)
 			inst.persistedBytesOut.Store(flushedOut)
+			inst.persistedCacheBytesOut.Store(flushedCacheOut)
 			inst.Site.TrafficUsed = flushedTraffic
+			inst.Site.TrafficUsedIn = flushedIn
+			inst.Site.TrafficUsedOut = flushedOut
+			inst.Site.TrafficUsedCacheOut = flushedCacheOut
 		}
 	}
 
@@ -954,6 +1009,21 @@ func (pm *ProxyManager) StartSite(site Site) error {
 // wrapped with mid-stream quota enforcement when the site has a quota.
 func (pm *ProxyManager) meteredOrQuotaWriter(w http.ResponseWriter, inst *ProxyInstance, trafficQuota int64) http.ResponseWriter {
 	metered := meteredWriter{ResponseWriter: w, written: inst.trafficBytesOut(), cumulative: inst.trafficCumulativeOut()}
+	if trafficQuota > 0 {
+		return &quotaLimitedWriter{meteredWriter: metered, pm: pm, inst: inst, quota: trafficQuota}
+	}
+	return &metered
+}
+
+// meteredOrQuotaCacheWriter meters a locally served asset cache hit against
+// the disjoint cache-hit outbound counter so bidirectional billing charges it
+// once without dual-counter interleave races.
+func (pm *ProxyManager) meteredOrQuotaCacheWriter(w http.ResponseWriter, inst *ProxyInstance, trafficQuota int64) http.ResponseWriter {
+	metered := meteredWriter{
+		ResponseWriter: w,
+		written:        inst.trafficCacheBytesOut(),
+		cumulative:     inst.trafficCumulativeCacheOut(),
+	}
 	if trafficQuota > 0 {
 		return &quotaLimitedWriter{meteredWriter: metered, pm: pm, inst: inst, quota: trafficQuota}
 	}

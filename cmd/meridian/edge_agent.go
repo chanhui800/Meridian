@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -325,9 +326,14 @@ type edgeAgentRuntime struct {
 	drainWG                       sync.WaitGroup
 	stateDir                      string
 	nodeGUID                      string
+	sessionID                     string
 	sessionEpoch                  int64
 	leaseID                       string
 	quiesced                      atomic.Bool
+	closing                       atomic.Bool
+	revoked                       atomic.Bool
+	onQuiescedFlush               func()
+	finalFlushOnce                sync.Once
 	port                          int
 	listenFamily                  string
 	handler                       http.Handler
@@ -347,6 +353,7 @@ type edgeAgentRuntime struct {
 	siteCounterEpoch              uint64
 	siteCounterEpochs             map[int64]uint64
 	siteStatsCursor               int64
+	liveStatsCursor               int64
 	mediaCursor                   int64
 	retentionCursor               int64
 	cacheClearGeneration          int64
@@ -368,8 +375,7 @@ type edgeAgentRuntime struct {
 	// only after the snapshot is captured while this lock is held, so a larger
 	// sequence can never refer to an older counter snapshot.
 	telemetrySampleMu sync.Mutex
-	liveRateSampledAt time.Time
-	liveRatePrevious  map[int64]NodeLiveSiteTraffic
+	liveRatePrevious  map[int64]edgeLiveRateSample
 	telemetryMu       sync.Mutex
 	mediaCounts       map[int64]NodeMediaCount
 	retention         map[int64]NodeRetentionStatus
@@ -851,8 +857,38 @@ type edgeSiteStatsPending struct {
 	nextCursor int64
 }
 
+type edgeLiveRateSample struct {
+	stat      NodeLiveSiteTraffic
+	sampledAt time.Time
+}
+
+var errAssetCacheUnavailable = errors.New("asset cache unavailable")
+
+func (runtime *edgeAgentRuntime) collectAssetCacheSizes() (map[int64]int64, error) {
+	if runtime == nil {
+		return nil, errAssetCacheUnavailable
+	}
+	runtime.mu.RLock()
+	bundle := runtime.bundle
+	runtime.mu.RUnlock()
+	if bundle == nil || bundle.manager == nil {
+		return nil, errAssetCacheUnavailable
+	}
+	cacheSizes, _, cacheErr := bundle.manager.AssetCacheSizes()
+	if cacheErr != nil {
+		log.Printf("[agent] read asset cache sizes: %v", cacheErr)
+		return nil, cacheErr
+	}
+	return cacheSizes, nil
+}
+
 func (runtime *edgeAgentRuntime) prepareSiteStats() edgeSiteStatsPending {
-	pending := edgeSiteStatsPending{}
+	cacheSizes, cacheErr := runtime.collectAssetCacheSizes()
+	return runtime.prepareSiteStatsWithCacheSizes(cacheSizes, cacheErr)
+}
+
+func (runtime *edgeAgentRuntime) prepareSiteStatsWithCacheSizes(cacheSizes map[int64]int64, cacheErr error) edgeSiteStatsPending {
+	var pending edgeSiteStatsPending
 	if runtime == nil {
 		return pending
 	}
@@ -879,15 +915,6 @@ func (runtime *edgeAgentRuntime) prepareSiteStats() edgeSiteStatsPending {
 	for _, value := range requestStats {
 		byHost[requestPublicHost(value.Host)] = value
 	}
-	cacheSizes := map[int64]int64(nil)
-	cacheErr := error(nil)
-	if bundle != nil && bundle.manager != nil {
-		cacheSizes, _, cacheErr = bundle.manager.AssetCacheSizes()
-		if cacheErr != nil {
-			log.Printf("[agent] read asset cache sizes: %v", cacheErr)
-			cacheSizes = nil
-		}
-	}
 	pending.current = make(map[int64]ProxyRuntimeStat, len(counters))
 	pending.final = make(map[int64]bool)
 	pending.stats = make([]NodeSiteStat, 0, len(counters))
@@ -910,27 +937,37 @@ func (runtime *edgeAgentRuntime) prepareSiteStats() edgeSiteStatsPending {
 		if host == "" {
 			continue
 		}
+		cumulativeCacheOut := counter.cumulativeCacheOut.Load()
+		totalCumulativeOut := saturatingAddInt64(counter.cumulativeOut.Load(), cumulativeCacheOut)
 		value := ProxyRuntimeStat{
-			SiteID:             centralID,
-			Requests:           counter.requests.Load(),
-			CumulativeBytesIn:  counter.cumulativeIn.Load(),
-			CumulativeBytesOut: counter.cumulativeOut.Load(),
+			SiteID:                  centralID,
+			Requests:                counter.requests.Load(),
+			CumulativeBytesIn:       counter.cumulativeIn.Load(),
+			CumulativeBytesOut:      totalCumulativeOut,
+			CumulativeCacheBytesOut: cumulativeCacheOut,
 		}
 		pending.current[centralID] = value
 		prior := previous[centralID]
 		inDelta, outDelta := value.CumulativeBytesIn-prior.CumulativeBytesIn, value.CumulativeBytesOut-prior.CumulativeBytesOut
+		cacheOutDelta := value.CumulativeCacheBytesOut - prior.CumulativeCacheBytesOut
 		if inDelta < 0 {
 			inDelta = value.CumulativeBytesIn
 		}
 		if outDelta < 0 {
 			outDelta = value.CumulativeBytesOut
 		}
+		if cacheOutDelta < 0 {
+			cacheOutDelta = value.CumulativeCacheBytesOut
+		}
+		if cacheOutDelta > outDelta {
+			cacheOutDelta = outDelta
+		}
 		observed := byHost[host]
 		observed.SiteID = centralID
 		observed.Host = host
 		observed.RequestCount = value.Requests
-		observed.BytesIn, observed.BytesOut = inDelta, outDelta
-		observed.CumulativeBytesIn, observed.CumulativeBytesOut = value.CumulativeBytesIn, value.CumulativeBytesOut
+		observed.BytesIn, observed.BytesOut, observed.CacheBytesOut = inDelta, outDelta, cacheOutDelta
+		observed.CumulativeBytesIn, observed.CumulativeBytesOut, observed.CumulativeCacheBytesOut = value.CumulativeBytesIn, value.CumulativeBytesOut, value.CumulativeCacheBytesOut
 		// A removed route is final only after all requests admitted by the old
 		// bundle have finished. The Controller uses this marker to retire the
 		// corresponding drain generation and ACK the counter before GC.
@@ -974,8 +1011,15 @@ func (runtime *edgeAgentRuntime) liveSiteTrafficSnapshot() []NodeLiveSiteTraffic
 		ids = append(ids, siteID)
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	cursor := runtime.liveStatsCursor
+	var selected []int64
 	if len(ids) > maxNodeLiveSitesPerReport {
-		ids = ids[:maxNodeLiveSitesPerReport]
+		start := telemetryCursorStart(ids, cursor)
+		selected = make([]int64, 0, maxNodeLiveSitesPerReport)
+		for offset := 0; offset < maxNodeLiveSitesPerReport; offset++ {
+			selected = append(selected, ids[(start+offset)%len(ids)])
+		}
+		ids = selected
 	}
 	result := make([]NodeLiveSiteTraffic, 0, len(ids))
 	for _, siteID := range ids {
@@ -984,23 +1028,38 @@ func (runtime *edgeAgentRuntime) liveSiteTrafficSnapshot() []NodeLiveSiteTraffic
 		if counter == nil || host == "" {
 			continue
 		}
+		cumulativeCacheOut := counter.cumulativeCacheOut.Load()
+		totalCumulativeOut := saturatingAddInt64(counter.cumulativeOut.Load(), cumulativeCacheOut)
 		result = append(result, NodeLiveSiteTraffic{
 			SiteID: siteID, Host: host,
-			CumulativeBytesIn:  counter.cumulativeIn.Load(),
-			CumulativeBytesOut: counter.cumulativeOut.Load(),
-			Requests:           counter.requests.Load(),
-			CounterEpoch:       counter.epoch,
+			CumulativeBytesIn:       counter.cumulativeIn.Load(),
+			CumulativeBytesOut:      totalCumulativeOut,
+			CumulativeCacheBytesOut: cumulativeCacheOut,
+			Requests:                counter.requests.Load(),
+			CounterEpoch:            counter.epoch,
 		})
 	}
 	runtime.mu.RUnlock()
+	if len(selected) > 0 {
+		runtime.mu.Lock()
+		runtime.liveStatsCursor = selected[len(selected)-1] + 1
+		runtime.mu.Unlock()
+	}
 	return result
 }
 
 // captureLiveTelemetry keeps rate calculation on the Agent's monotonic clock.
 // Network delivery can be delayed or retried without changing the interval
-// represented by the sample.
+// represented by the sample. Timestamp is captured after acquiring
+// telemetrySampleMu so lock wait never skews elapsed time or emits out-of-order
+// SampledAtMS values.
 func (runtime *edgeAgentRuntime) captureLiveTelemetry() (sequence, sampledAtMS int64, stats []NodeLiveSiteTraffic) {
-	return runtime.captureLiveTelemetryAt(time.Now())
+	if runtime == nil {
+		return 0, 0, nil
+	}
+	runtime.telemetrySampleMu.Lock()
+	defer runtime.telemetrySampleMu.Unlock()
+	return runtime.captureLiveTelemetryLocked(time.Now())
 }
 
 func (runtime *edgeAgentRuntime) captureLiveTelemetryAt(sampledAt time.Time) (sequence, sampledAtMS int64, stats []NodeLiveSiteTraffic) {
@@ -1009,23 +1068,46 @@ func (runtime *edgeAgentRuntime) captureLiveTelemetryAt(sampledAt time.Time) (se
 	}
 	runtime.telemetrySampleMu.Lock()
 	defer runtime.telemetrySampleMu.Unlock()
+	return runtime.captureLiveTelemetryLocked(sampledAt)
+}
 
+func (runtime *edgeAgentRuntime) captureLiveTelemetryLocked(sampledAt time.Time) (sequence, sampledAtMS int64, stats []NodeLiveSiteTraffic) {
 	stats = runtime.liveSiteTrafficSnapshot()
-	elapsed := sampledAt.Sub(runtime.liveRateSampledAt).Seconds()
+	if runtime.liveRatePrevious == nil {
+		runtime.liveRatePrevious = make(map[int64]edgeLiveRateSample, len(stats))
+	}
 	for index := range stats {
 		previous, ok := runtime.liveRatePrevious[stats[index].SiteID]
-		if !ok || elapsed <= 0 || stats[index].CounterEpoch != previous.CounterEpoch || stats[index].CumulativeBytesIn < previous.CumulativeBytesIn || stats[index].CumulativeBytesOut < previous.CumulativeBytesOut {
+		if !ok {
 			continue
 		}
-		stats[index].UploadBPS = float64(stats[index].CumulativeBytesIn-previous.CumulativeBytesIn) / elapsed
-		stats[index].DownloadBPS = float64(stats[index].CumulativeBytesOut-previous.CumulativeBytesOut) / elapsed
+		elapsed := sampledAt.Sub(previous.sampledAt).Seconds()
+		if elapsed <= 0 || stats[index].CounterEpoch != previous.stat.CounterEpoch || stats[index].CumulativeBytesIn < previous.stat.CumulativeBytesIn || stats[index].CumulativeBytesOut < previous.stat.CumulativeBytesOut {
+			continue
+		}
+		stats[index].UploadBPS = float64(stats[index].CumulativeBytesIn-previous.stat.CumulativeBytesIn) / elapsed
+		stats[index].DownloadBPS = float64(stats[index].CumulativeBytesOut-previous.stat.CumulativeBytesOut) / elapsed
 		stats[index].RateValid = true
 	}
-	runtime.liveRatePrevious = make(map[int64]NodeLiveSiteTraffic, len(stats))
 	for _, stat := range stats {
-		runtime.liveRatePrevious[stat.SiteID] = stat
+		runtime.liveRatePrevious[stat.SiteID] = edgeLiveRateSample{
+			stat:      stat,
+			sampledAt: sampledAt,
+		}
 	}
-	runtime.liveRateSampledAt = sampledAt
+	runtime.mu.RLock()
+	for siteID := range runtime.liveRatePrevious {
+		if _, exists := runtime.trafficCounters[siteID]; !exists {
+			delete(runtime.liveRatePrevious, siteID)
+			continue
+		}
+		if runtime.bundle != nil && runtime.bundle.centralSites != nil {
+			if _, routed := runtime.bundle.centralSites[siteID]; !routed {
+				delete(runtime.liveRatePrevious, siteID)
+			}
+		}
+	}
+	runtime.mu.RUnlock()
 	sequence = runtime.nextTelemetrySequence()
 	return sequence, sampledAt.UnixMilli(), stats
 }
@@ -1051,16 +1133,22 @@ func (runtime *edgeAgentRuntime) captureFullTelemetry(bootID string, sequence in
 	if runtime == nil {
 		return NodeReport{}, edgeSiteStatsPending{}, edgeTelemetryPending{}, errors.New("nil Agent runtime")
 	}
-	runtime.telemetrySampleMu.Lock()
-	defer runtime.telemetrySampleMu.Unlock()
+	// Collect host NIC counters, network interfaces (which may wait on IMDS
+	// metadata probes), and asset cache sizes outside telemetrySampleMu so
+	// 2-second live rate sampling is never stalled behind blocking I/O.
 	report, err := edgeCollect(bootID, sequence)
 	if err != nil {
 		return NodeReport{}, edgeSiteStatsPending{}, edgeTelemetryPending{}, err
 	}
-	pendingStats := runtime.prepareSiteStats()
+	cacheSizes, cacheErr := runtime.collectAssetCacheSizes()
 	pendingTelemetry := runtime.prepareTelemetry()
+
+	runtime.telemetrySampleMu.Lock()
+	pendingStats := runtime.prepareSiteStatsWithCacheSizes(cacheSizes, cacheErr)
 	report.TelemetrySequence = runtime.nextTelemetrySequence()
 	report.SampledAtMS = time.Now().UnixMilli()
+	runtime.telemetrySampleMu.Unlock()
+
 	report.SiteStats = pendingStats.stats
 	report.MediaCounts = pendingTelemetry.media
 	report.Retention = pendingTelemetry.retention
@@ -1099,6 +1187,11 @@ func (runtime *edgeAgentRuntime) commitSiteStatsWithACK(pending edgeSiteStatsPen
 		} else {
 			delta.CumulativeBytesOut = sent.CumulativeBytesOut
 		}
+		if sent.CumulativeCacheBytesOut >= current.CumulativeCacheBytesOut {
+			delta.CumulativeCacheBytesOut = sent.CumulativeCacheBytesOut - current.CumulativeCacheBytesOut
+		} else {
+			delta.CumulativeCacheBytesOut = sent.CumulativeCacheBytesOut
+		}
 		if sent.Requests >= current.Requests {
 			delta.Requests = sent.Requests - current.Requests
 		} else {
@@ -1119,7 +1212,9 @@ func (runtime *edgeAgentRuntime) commitSiteStatsWithACK(pending edgeSiteStatsPen
 			finalAcked[siteID] = true
 		}
 	}
-	runtime.gcRetiredTrafficCounters(finalAcked)
+	if len(finalAcked) > 0 {
+		runtime.gcRetiredTrafficCounters(finalAcked)
+	}
 	// Move the ACK watermark into the live instances immediately. Otherwise a
 	// successful report would remain part of the local delta until the next
 	// config refresh and could be charged twice against a quota.
@@ -1140,10 +1235,11 @@ func (runtime *edgeAgentRuntime) commitSiteStatsWithACK(pending edgeSiteStatsPen
 				// Rebase the Controller baseline and ACK watermark together.
 				// The just-committed report must remain billable immediately;
 				// it must not disappear until the next config refresh.
-				inst.trafficCycleUsage = saturatingAddInt64(inst.trafficCycleUsage, trafficBillableBytes(inst.trafficCycleMode, delta.CumulativeBytesIn, delta.CumulativeBytesOut))
+				inst.trafficCycleUsage = saturatingAddInt64(inst.trafficCycleUsage, trafficBillableBytesWithCache(inst.trafficCycleMode, delta.CumulativeBytesIn, delta.CumulativeBytesOut, delta.CumulativeCacheBytesOut))
 			}
 			inst.trafficAckedCumulativeIn = stat.CumulativeBytesIn
 			inst.trafficAckedCumulativeOut = stat.CumulativeBytesOut
+			inst.trafficAckedCumulativeCacheOut = stat.CumulativeCacheBytesOut
 			inst.trafficMu.Unlock()
 		}
 	}
@@ -1152,7 +1248,7 @@ func (runtime *edgeAgentRuntime) commitSiteStatsWithACK(pending edgeSiteStatsPen
 // gcRetiredTrafficCounters releases process-stable counters only after the
 // Controller ACKed their final snapshot and no request remains admitted.
 func (runtime *edgeAgentRuntime) gcRetiredTrafficCounters(finalAcked map[int64]bool) {
-	if runtime == nil {
+	if runtime == nil || len(finalAcked) == 0 {
 		return
 	}
 	// apply holds the same lifecycle lock while building and installing a new
@@ -1181,7 +1277,9 @@ func (runtime *edgeAgentRuntime) gcRetiredTrafficCounters(finalAcked map[int64]b
 			}
 		}
 		reported, ok := runtime.siteReported[siteID]
-		if !ok || reported.CumulativeBytesIn != counter.cumulativeIn.Load() || reported.CumulativeBytesOut != counter.cumulativeOut.Load() || reported.Requests != counter.requests.Load() {
+		cumulativeCacheOut := counter.cumulativeCacheOut.Load()
+		totalCumulativeOut := saturatingAddInt64(counter.cumulativeOut.Load(), cumulativeCacheOut)
+		if !ok || reported.CumulativeBytesIn != counter.cumulativeIn.Load() || reported.CumulativeBytesOut != totalCumulativeOut || reported.CumulativeCacheBytesOut != cumulativeCacheOut || reported.Requests != counter.requests.Load() {
 			counter.admissionMu.Unlock()
 			continue
 		}
@@ -1205,6 +1303,46 @@ func (runtime *edgeAgentRuntime) commitSiteStats(pending edgeSiteStatsPending) {
 // the proxy bundle. TrafficCycleUsage is Controller-authoritative usage for
 // the current billing cycle; keeping it outside the config hash lets normal
 // telemetry refresh the quota state without restarting every site.
+func (runtime *edgeAgentRuntime) reconcileControllerAckedSiteTraffic(route AgentSiteRoute, currentEpoch uint64, fallback ProxyRuntimeStat) ProxyRuntimeStat {
+	acked := fallback
+	if runtime == nil || route.SiteID <= 0 || route.TrafficAckedSessionID == "" {
+		return acked
+	}
+	runtime.mu.Lock()
+	defer runtime.mu.Unlock()
+	if route.TrafficAckedSessionID != runtime.sessionID {
+		return acked
+	}
+	if route.TrafficAckedCounterEpoch != 0 && currentEpoch != 0 && route.TrafficAckedCounterEpoch != currentEpoch {
+		return acked
+	}
+	if route.TrafficAckedBytesIn > acked.CumulativeBytesIn {
+		acked.CumulativeBytesIn = route.TrafficAckedBytesIn
+	}
+	if route.TrafficAckedBytesOut > acked.CumulativeBytesOut {
+		acked.CumulativeBytesOut = route.TrafficAckedBytesOut
+	}
+	if route.TrafficAckedCacheOut > acked.CumulativeCacheBytesOut {
+		acked.CumulativeCacheBytesOut = route.TrafficAckedCacheOut
+	}
+	if runtime.siteReported == nil {
+		runtime.siteReported = make(map[int64]ProxyRuntimeStat)
+	}
+	existing := runtime.siteReported[route.SiteID]
+	if acked.CumulativeBytesIn > existing.CumulativeBytesIn {
+		existing.CumulativeBytesIn = acked.CumulativeBytesIn
+	}
+	if acked.CumulativeBytesOut > existing.CumulativeBytesOut {
+		existing.CumulativeBytesOut = acked.CumulativeBytesOut
+	}
+	if acked.CumulativeCacheBytesOut > existing.CumulativeCacheBytesOut {
+		existing.CumulativeCacheBytesOut = acked.CumulativeCacheBytesOut
+	}
+	existing.SiteID = route.SiteID
+	runtime.siteReported[route.SiteID] = existing
+	return acked
+}
+
 func (runtime *edgeAgentRuntime) syncSiteTrafficLimits(config AgentRuntimeConfig) {
 	if runtime == nil {
 		return
@@ -1272,9 +1410,14 @@ func (runtime *edgeAgentRuntime) syncSiteTrafficLimits(config AgentRuntimeConfig
 			inst.trafficCycleMode = cycleMode
 			inst.trafficCycleUsage = cycleUsage
 			inst.trafficCycleAuthoritative = controllerCycle
-			acked := ackedReports[route.SiteID]
+			var currentEpoch uint64
+			if inst.trafficCounter != nil {
+				currentEpoch = inst.trafficCounter.epoch
+			}
+			acked := runtime.reconcileControllerAckedSiteTraffic(route, currentEpoch, ackedReports[route.SiteID])
 			inst.trafficAckedCumulativeIn = acked.CumulativeBytesIn
 			inst.trafficAckedCumulativeOut = acked.CumulativeBytesOut
+			inst.trafficAckedCumulativeCacheOut = acked.CumulativeCacheBytesOut
 			inst.trafficMu.Unlock()
 			if bundle.manager.accountRetention != nil {
 				bundle.manager.accountRetention.SyncSiteCycle(localID, route.Site.AccountRetentionStartedMS, route.Site.AccountRetentionCompletedMS)
@@ -1501,6 +1644,12 @@ func buildEdgeProxy(config AgentRuntimeConfig, runtime *edgeAgentRuntime) (*edge
 	applyAgentRequestLogPolicy(database, config.RequestLogPolicy)
 	applyAgentWatchBanPolicy(database, config.WatchBanPolicy)
 	if err := applyAgentClientAccessPolicy(database, config.ClientAccessPolicy); err != nil {
+		if runtime != nil && config.ClientAccessPolicy != nil {
+			runtime.mu.Lock()
+			runtime.clientAccessAttemptedRevision = config.ClientAccessPolicy.Revision
+			runtime.clientAccessError = err.Error()
+			runtime.mu.Unlock()
+		}
 		database.Close()
 		return nil, err
 	}
@@ -1567,9 +1716,14 @@ func buildEdgeProxy(config AgentRuntimeConfig, runtime *edgeAgentRuntime) (*edge
 			site.runtimeTrafficCycleUsage = route.TrafficCycleUsage
 			site.runtimeTrafficCycleStartMS = route.TrafficCycleStartMS
 			site.runtimeTrafficBillingMode = route.TrafficBillingMode
-			acked := ackedReports[route.SiteID]
+			var currentEpoch uint64
+			if site.runtimeTrafficCounter != nil {
+				currentEpoch = site.runtimeTrafficCounter.epoch
+			}
+			acked := runtime.reconcileControllerAckedSiteTraffic(route, currentEpoch, ackedReports[route.SiteID])
 			site.runtimeTrafficAckedCumulativeIn = acked.CumulativeBytesIn
 			site.runtimeTrafficAckedCumulativeOut = acked.CumulativeBytesOut
+			site.runtimeTrafficAckedCumulativeCacheOut = acked.CumulativeCacheBytesOut
 		}
 		if route.SiteID > 0 {
 			site.AssetCacheNamespace = fmt.Sprintf("site-%d-config-%s", route.SiteID, edgeAssetCacheGeneration(site, route))
@@ -1591,6 +1745,7 @@ func buildEdgeProxy(config AgentRuntimeConfig, runtime *edgeAgentRuntime) (*edge
 		created.runtimeTrafficCycleConfigured = site.runtimeTrafficCycleConfigured
 		created.runtimeTrafficAckedCumulativeIn = site.runtimeTrafficAckedCumulativeIn
 		created.runtimeTrafficAckedCumulativeOut = site.runtimeTrafficAckedCumulativeOut
+		created.runtimeTrafficAckedCumulativeCacheOut = site.runtimeTrafficAckedCumulativeCacheOut
 		created.runtimeTrafficCounter = site.runtimeTrafficCounter
 		if route.SiteID > 0 {
 			created.runtimeWatchHistorySiteID = route.SiteID
@@ -1602,6 +1757,10 @@ func buildEdgeProxy(config AgentRuntimeConfig, runtime *edgeAgentRuntime) (*edge
 		localSites[created.ID] = edgeSiteIdentity{centralID: route.SiteID, host: site.PublicHost}
 		bundle.localSites[created.ID] = localSites[created.ID]
 		if route.SiteID > 0 {
+			if database.edgeCentralSiteIDs == nil {
+				database.edgeCentralSiteIDs = make(map[int64]int64)
+			}
+			database.edgeCentralSiteIDs[created.ID] = route.SiteID
 			bundle.centralSites[route.SiteID] = struct{}{}
 			if prevLocalID, ok := previousLocalByCentral[route.SiteID]; ok && previousBundle != nil && previousBundle.database != nil {
 				if previousBundle.database.sourceNames != nil {
@@ -1612,6 +1771,12 @@ func buildEdgeProxy(config AgentRuntimeConfig, runtime *edgeAgentRuntime) (*edge
 				}
 				if previousBundle.database.watchHistoryStops != nil && database.watchHistoryStops != nil {
 					previousBundle.database.watchHistoryStops.copySiteSessions(prevLocalID, created.ID, database.watchHistoryStops)
+				}
+				if previousBundle.database.userIdentities != nil {
+					if database.userIdentities == nil {
+						database.userIdentities = newUserIdentityCache()
+					}
+					previousBundle.database.userIdentities.copySiteEntries(prevLocalID, created.ID, database.userIdentities, time.Now())
 				}
 			}
 		}
@@ -1661,7 +1826,7 @@ func buildEdgeProxy(config AgentRuntimeConfig, runtime *edgeAgentRuntime) (*edge
 		if statusCode == 0 && mapped.ClientStopOutcome == "" {
 			statusCode = http.StatusNoContent
 		}
-		if event.ClientStopOutcome == "" {
+		if !event.MetadataOnly && event.ClientStopOutcome == "" {
 			runtime.syncWatchHistoryStopProof(identity.centralID, bundle, event)
 		}
 		return runtime.queueEvent(NodeRequestEvent{
@@ -1965,6 +2130,9 @@ func (runtime *edgeAgentRuntime) rollbackApply(old edgeAgentRuntimeState, listen
 func (runtime *edgeAgentRuntime) apply(config AgentRuntimeConfig) (retErr error) {
 	runtime.lifecycleMu.Lock()
 	defer runtime.lifecycleMu.Unlock()
+	if runtime.closing.Load() {
+		return errEdgeEventStoreClosed
+	}
 	runtime.events.mu.Lock()
 	closed := runtime.events.closed
 	runtime.events.mu.Unlock()
@@ -1987,9 +2155,13 @@ func (runtime *edgeAgentRuntime) apply(config AgentRuntimeConfig) (retErr error)
 	if err := validateAgentConfigEnvelope(config); err != nil {
 		return err
 	}
-	runtime.mu.RLock()
+	runtime.mu.Lock()
 	policyErr := clientAccessPolicyTransitionError(runtime.clientAccessRevision, runtime.clientAccessHash, config.ClientAccessPolicy)
-	runtime.mu.RUnlock()
+	if policyErr != nil && config.ClientAccessPolicy != nil {
+		runtime.clientAccessAttemptedRevision = config.ClientAccessPolicy.Revision
+		runtime.clientAccessError = policyErr.Error()
+	}
+	runtime.mu.Unlock()
 	if policyErr != nil {
 		return policyErr
 	}
@@ -2049,8 +2221,9 @@ func (runtime *edgeAgentRuntime) apply(config AgentRuntimeConfig) (retErr error)
 	newServerStarted := false
 	if listenerChanged && needsListener {
 		if err := runtime.startServer(config.HTTPSPort, listenFamily); err != nil {
+			rollbackErr := runtime.rollbackApply(oldState, listenerChanged, false, err)
 			bundle.close()
-			return runtime.rollbackApply(oldState, listenerChanged, false, err)
+			return rollbackErr
 		}
 		newServerStarted = true
 	}
@@ -2202,12 +2375,23 @@ func (runtime *edgeAgentRuntime) quiesce(closeWriter bool) error {
 		return nil
 	}
 	runtime.lifecycleMu.Lock()
-	defer runtime.lifecycleMu.Unlock()
 	runtime.quiesced.Store(true)
+	if closeWriter {
+		runtime.closing.Store(true)
+	}
 	runtime.stopServer()
 	runtime.mu.Lock()
 	bundle := runtime.bundle
 	runtime.bundle = nil
+	runtime.handler = nil
+	runtime.certificate = nil
+	if !closeWriter {
+		// Reversible quiesce (e.g. stale lease): clear appliedHash/appliedRevision
+		// so a subsequent failed stale-recovery apply() cannot report stale
+		// applied state back to the Controller and falsely ACK config_dirty.
+		runtime.appliedHash = ""
+		runtime.appliedRevision = 0
+	}
 	cancel := runtime.drainCancel
 	runtime.drainCancel = nil
 	runtime.drainContext = nil
@@ -2227,6 +2411,29 @@ func (runtime *edgeAgentRuntime) quiesce(closeWriter bool) error {
 		resolver := runtime.clientCountries
 		runtime.countryResolverMu.Unlock()
 		resolver.close()
+	}
+	var flushFn func()
+	if closeWriter && !runtime.revoked.Load() {
+		runtime.mu.RLock()
+		flushFn = runtime.onQuiescedFlush
+		runtime.mu.RUnlock()
+	}
+	// Release lifecycleMu before invoking onQuiescedFlush so the final report
+	// callback can safely commit ACKs (including gcRetiredTrafficCounters,
+	// which acquires lifecycleMu) without self-deadlocking shutdown.
+	runtime.lifecycleMu.Unlock()
+
+	if flushFn != nil {
+		runtime.finalFlushOnce.Do(flushFn)
+	}
+
+	runtime.lifecycleMu.Lock()
+	defer runtime.lifecycleMu.Unlock()
+	if closeWriter {
+		runtime.mu.Lock()
+		runtime.appliedHash = ""
+		runtime.appliedRevision = 0
+		runtime.mu.Unlock()
 	}
 	// The debounced spool may still hold <2s of unpersisted events; a
 	// graceful stop (self-update, systemd) must not lose them. Retry briefly
@@ -2363,6 +2570,7 @@ func isEdgeAgentStale(err error) bool {
 // repairs the service instead.
 func edgeQuiesceRevoked(ctx context.Context, runtime *edgeAgentRuntime, marker string) error {
 	if runtime != nil {
+		runtime.revoked.Store(true)
 		if err := runtime.close(); err != nil {
 			fmt.Fprintf(os.Stderr, "Meridian Agent is revoked; %v\n", err)
 		}
@@ -2502,6 +2710,60 @@ type edgeReportAck struct {
 	DiscardedEventUIDs           []string `json:"discarded_event_uids"`
 	ConfigHash                   string   `json:"config_hash"`
 	ConfigChanged                bool     `json:"config_changed"`
+	PolicyChanged                bool     `json:"policy_changed,omitempty"`
+}
+
+const (
+	agentPolicyRefreshRetryInterval = 15 * time.Second
+	agentConfigAckImmediateCooldown = 5 * time.Second
+)
+
+// edgeShouldApplyConfigAckRefresh prevents a tight 0ms config/report storm when
+// the Controller keeps acknowledging config_changed=true while the Agent is in
+// apply-retry backoff for the same hash or repeatedly rejecting an envelope.
+func edgeShouldApplyConfigAckRefresh(ack edgeReportAck, pending *AgentRuntimeConfig, now, nextApplyAttempt time.Time, lastConfigAckAt *time.Time, cooldown time.Duration) (triggerConfigFetch, refreshImmediately bool) {
+	ackHash := strings.TrimSpace(ack.ConfigHash)
+	if pending != nil && !nextApplyAttempt.IsZero() && now.Before(nextApplyAttempt) {
+		pendingHash := strings.TrimSpace(pending.ConfigHash)
+		if ackHash == "" || (pendingHash != "" && ackHash == pendingHash) {
+			return false, false
+		}
+	}
+	if lastConfigAckAt == nil || lastConfigAckAt.IsZero() || now.Sub(*lastConfigAckAt) >= cooldown {
+		if lastConfigAckAt != nil {
+			*lastConfigAckAt = now
+		}
+		return true, true
+	}
+	return false, false
+}
+
+// edgeApplyReportAckRefresh translates a report ACK into supervisor refresh
+// actions. Route config changes invalidate in-flight binary updates and force
+// an immediate fetch, whereas policy-only changes (watch bans / country access)
+// refresh without cancelling an in-flight binary self-update and throttle
+// repeated immediate retries so an unapplicable future policy schema cannot
+// starve self-upgrades or trigger report rate-limit storms.
+func edgeApplyReportAckRefresh(ack edgeReportAck, now time.Time, lastPolicyRefreshAt *time.Time, retryInterval time.Duration) (invalidateUpdates, triggerConfigFetch, refreshImmediately bool) {
+	if ack.ConfigChanged {
+		if lastPolicyRefreshAt != nil {
+			*lastPolicyRefreshAt = time.Time{}
+		}
+		return true, true, true
+	}
+	if !ack.PolicyChanged {
+		if lastPolicyRefreshAt != nil {
+			*lastPolicyRefreshAt = time.Time{}
+		}
+		return false, false, false
+	}
+	if lastPolicyRefreshAt == nil || lastPolicyRefreshAt.IsZero() || now.Sub(*lastPolicyRefreshAt) >= retryInterval {
+		if lastPolicyRefreshAt != nil {
+			*lastPolicyRefreshAt = now
+		}
+		return false, true, true
+	}
+	return false, false, false
 }
 
 type edgeWSReportClient struct {
@@ -2948,16 +3210,35 @@ func edgeNetworkInterfaceReportsIPv6(ip net.IP) bool {
 	return ip != nil && ip.To4() == nil && ip.IsGlobalUnicast()
 }
 
+// trafficOctetsToBytes converts an unsigned interface octet counter into the
+// signed byte accounting used by reports, clamping at the int64 maximum. A
+// 64-bit NIC counter only reaches that bound after 8 exabytes, far past any
+// reset window, but the conversion must not be allowed to wrap negative.
+func trafficOctetsToBytes(value uint64) int64 {
+	if value > uint64(math.MaxInt64) {
+		return math.MaxInt64
+	}
+	return int64(value)
+}
+
+func edgeNetworkInterfaceNameEligible(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" || lower == "lo" {
+		return false
+	}
+	return !strings.HasPrefix(lower, "docker") && !strings.HasPrefix(lower, "br-") &&
+		!strings.HasPrefix(lower, "veth") && !strings.HasPrefix(lower, "virbr") &&
+		!strings.HasPrefix(lower, "tun") && !strings.HasPrefix(lower, "tap") &&
+		!strings.HasPrefix(lower, "wg") && !strings.HasPrefix(lower, "warp") &&
+		!strings.HasPrefix(lower, "cloudflarewarp") && !strings.HasPrefix(lower, "cloudflare-warp") &&
+		!strings.HasPrefix(lower, "tailscale") && !strings.HasPrefix(lower, "dummy")
+}
+
 func edgeNetworkInterfaceEligible(iface net.Interface) bool {
 	if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
 		return false
 	}
-	name := strings.ToLower(iface.Name)
-	return !strings.HasPrefix(name, "docker") && !strings.HasPrefix(name, "br-") &&
-		!strings.HasPrefix(name, "veth") && !strings.HasPrefix(name, "virbr") &&
-		!strings.HasPrefix(name, "tun") && !strings.HasPrefix(name, "tap") &&
-		!strings.HasPrefix(name, "wg") && !strings.HasPrefix(name, "warp") &&
-		!strings.HasPrefix(name, "cloudflarewarp") && !strings.HasPrefix(name, "cloudflare-warp")
+	return edgeNetworkInterfaceNameEligible(iface.Name)
 }
 
 func edgeCollectNetworkInterfaces() []NodeNetworkInterface {
@@ -3094,6 +3375,22 @@ func edgeLiveReportLoop(ctx context.Context, client *http.Client, controller, to
 		case report, ok := <-reports:
 			if !ok {
 				return nil
+			}
+			// Coalesce any buffered older samples to the newest queued sample
+			// before sending. Every live report carries cumulative counters and
+			// the latest rate, so draining stale snapshots FIFO after an outage
+			// only consumes the Controller's burst limit and drops fresh data.
+		coalesce:
+			for {
+				select {
+				case newer, more := <-reports:
+					if !more {
+						break coalesce
+					}
+					report = newer
+				default:
+					break coalesce
+				}
 			}
 			if err := send(report); err != nil {
 				if errors.Is(err, context.Canceled) && ctx.Err() != nil {
@@ -3322,6 +3619,76 @@ func runEdgeAgent() (runErr error) {
 	wsReporter := newEdgeWSReportClient(controller, state.Token)
 	defer wsReporter.close()
 	bootID := edgeBootID()
+	runtime.mu.Lock()
+	runtime.sessionID = bootID
+	runtime.mu.Unlock()
+	var fullReportSequence atomic.Int64
+	var reportProtoVersion atomic.Int64
+	if !*once {
+		flushFinalReport := func() {
+			leaseID, sessionEpochSnapshot := runtime.reportIdentity()
+			if strings.TrimSpace(leaseID) == "" || sessionEpochSnapshot <= 0 {
+				return
+			}
+			flushCtx, cancelFlush := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancelFlush()
+			report, pendingStats, pendingTelemetry, collectErr := runtime.captureFullTelemetry(bootID, fullReportSequence.Add(1))
+			if collectErr != nil {
+				return
+			}
+			report.AppliedConfigHash, report.AppliedConfigRevision, report.ListenerError, report.ApplyError, report.ApplyErrorAtMS, report.ApplyFailures = runtime.status()
+			report.AgentLeaseID, report.SessionEpoch = leaseID, sessionEpochSnapshot
+			runtime.mu.RLock()
+			report.CacheClearGeneration = runtime.cacheClearGeneration
+			report.ClientAccessRevision = runtime.clientAccessRevision
+			report.ClientAccessHash = runtime.clientAccessHash
+			report.ClientAccessAttemptedRevision = runtime.clientAccessAttemptedRevision
+			report.ClientAccessError = runtime.clientAccessError
+			report.SiteCounterEpoch = strconv.FormatUint(runtime.siteCounterEpoch, 10)
+			runtime.mu.RUnlock()
+			report.EventSpoolError, report.EventQueueDepth = runtime.eventSpoolStatus()
+			report.EventDropped = runtime.events.droppedCount()
+			report.Events = edgeReportEventsByBudget(report, runtime.events.snapshot())
+			ack, _, flushErr := edgeReportToController(flushCtx, client, nil, controller, state.Token, report, int(reportProtoVersion.Load()))
+			if flushErr != nil {
+				return
+			}
+			runtime.commitSiteStatsWithACK(pendingStats, acknowledgedSiteIDs(ack.AcceptedSiteIDs, ack.DiscardedSiteIDs))
+			runtime.commitTelemetryWithACK(
+				pendingTelemetry,
+				acknowledgedSiteIDs(ack.AcceptedMediaSiteIDs, ack.DiscardedMediaSiteIDs),
+				acknowledgedSiteIDs(ack.AcceptedRetentionSiteIDs, ack.DiscardedRetentionSiteIDs),
+				acknowledgedSiteIDs(ack.AcceptedObservationSiteIDs, ack.DiscardedObservationSiteIDs),
+				acknowledgedSiteIDs(ack.AcceptedUserIdentitySiteIDs, ack.DiscardedUserIdentitySiteIDs),
+			)
+			accepted := make(map[int64]bool, len(ack.AcceptedEventIDs))
+			for _, id := range ack.AcceptedEventIDs {
+				accepted[id] = true
+			}
+			acceptedUIDs := make(map[string]bool, len(ack.AcceptedEventUIDs))
+			for _, uid := range ack.AcceptedEventUIDs {
+				acceptedUIDs[uid] = true
+			}
+			discarded := make(map[int64]bool, len(ack.DiscardedEventIDs))
+			for _, id := range ack.DiscardedEventIDs {
+				discarded[id] = true
+			}
+			discardedUIDs := make(map[string]bool, len(ack.DiscardedEventUIDs))
+			for _, uid := range ack.DiscardedEventUIDs {
+				discardedUIDs[uid] = true
+			}
+			ackEvents := make([]NodeRequestEvent, 0, len(report.Events))
+			for _, event := range report.Events {
+				if accepted[event.EventID] || discarded[event.EventID] || (event.EventUID != "" && (acceptedUIDs[event.EventUID] || discardedUIDs[event.EventUID])) {
+					ackEvents = append(ackEvents, event)
+				}
+			}
+			_ = runtime.events.ack(ackEvents)
+		}
+		runtime.mu.Lock()
+		runtime.onQuiescedFlush = flushFinalReport
+		runtime.mu.Unlock()
+	}
 	liveErrCh := make(chan error, 1)
 	policyWake := make(chan struct{}, 1)
 	policyWatchCtx, cancelPolicyWatch := context.WithCancel(ctx)
@@ -3372,7 +3739,6 @@ func runEdgeAgent() (runErr error) {
 		return edgePrepareAgentUpdate(updateCtx, client, controller, state.Token, config)
 	})
 	defer updates.close()
-	sequence := int64(0)
 	reportProtocolVersion := 0
 	const configRefreshInterval = 60 * time.Second
 	const agentApplyRetryBase = 5 * time.Second
@@ -3383,6 +3749,8 @@ func runEdgeAgent() (runErr error) {
 	// runtime is quiesced, keeping the CPU idle between retry attempts.
 	const agentQuiescedPollInterval = 2 * time.Second
 	lastConfigAt := time.Time{}
+	lastPolicyRefreshAt := time.Time{}
+	lastConfigAckAt := time.Time{}
 	nextApplyAttempt := time.Time{}
 	applyFailures := 0
 	var pendingConfig *AgentRuntimeConfig
@@ -3633,36 +4001,40 @@ func runEdgeAgent() (runErr error) {
 			if *once {
 				return nil
 			}
-			// A quiesced runtime has nothing to report or apply. Sleep instead
-			// of spinning: the next fetch/apply attempt is gated by
-			// lastConfigAt/nextApplyAttempt and stale recovery waits on
-			// staleRecoveryAt, so a failing controller or a failing apply must
-			// not burn a CPU core while those timers run out.
-			timer := time.NewTimer(agentQuiescedPollInterval)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return nil
-			case result := <-updates.results:
-				timer.Stop()
-				if updateErr := handleUpdateResult(result); updateErr != nil {
-					if isEdgeAgentRevoked(updateErr) {
-						return edgeQuiesceRevoked(ctx, runtime, revokedMarker)
+			leaseID, _ := runtime.reportIdentity()
+			_, _, quiescedListenerErr, quiescedApplyErr, _, _ := runtime.status()
+			canReportStartupFailure := leaseID != "" && staleRecoveryAt.IsZero() && (quiescedApplyErr != "" || quiescedListenerErr != "")
+			if !canReportStartupFailure {
+				// A quiesced runtime has nothing to report or apply. Sleep instead
+				// of spinning: the next fetch/apply attempt is gated by
+				// lastConfigAt/nextApplyAttempt and stale recovery waits on
+				// staleRecoveryAt, so a failing controller or a failing apply must
+				// not burn a CPU core while those timers run out.
+				timer := time.NewTimer(agentQuiescedPollInterval)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return nil
+				case result := <-updates.results:
+					timer.Stop()
+					if updateErr := handleUpdateResult(result); updateErr != nil {
+						if isEdgeAgentRevoked(updateErr) {
+							return edgeQuiesceRevoked(ctx, runtime, revokedMarker)
+						}
+						return updateErr
 					}
-					return updateErr
+				case <-timer.C:
 				}
-			case <-timer.C:
+				continue
 			}
-			continue
 		}
 		// The optional release service never gates configuration application or
 		// complete reporting. It only prepares one cancellable download.
-		if !*once {
+		if !*once && !runtime.isQuiesced() {
 			updates.start(time.Now())
 		}
 		refreshImmediately := false
-		sequence++
-		report, pendingStats, pendingTelemetry, collectErr := runtime.captureFullTelemetry(bootID, sequence)
+		report, pendingStats, pendingTelemetry, collectErr := runtime.captureFullTelemetry(bootID, fullReportSequence.Add(1))
 		if collectErr != nil {
 			fmt.Fprintf(os.Stderr, "Meridian Agent traffic collection failed: %v\n", collectErr)
 		} else {
@@ -3688,6 +4060,7 @@ func runEdgeAgent() (runErr error) {
 			report.Events = edgeReportEventsByBudget(report, runtime.events.snapshot())
 			ack, reportVersion, wsErr := edgeReportToController(ctx, client, wsReporter, controller, state.Token, report, reportProtocolVersion)
 			reportProtocolVersion = reportVersion
+			reportProtoVersion.Store(int64(reportVersion))
 			if wsErr != nil {
 				if isEdgeAgentRevoked(wsErr) {
 					updates.invalidate()
@@ -3749,10 +4122,21 @@ func runEdgeAgent() (runErr error) {
 					runtime.eventSpoolError = ""
 					runtime.mu.Unlock()
 				}
+				ackNow := time.Now()
+				invalidateUpdates, triggerConfigFetch, immediate := edgeApplyReportAckRefresh(ack, ackNow, &lastPolicyRefreshAt, agentPolicyRefreshRetryInterval)
 				if ack.ConfigChanged {
+					triggerConfigFetch, immediate = edgeShouldApplyConfigAckRefresh(ack, pendingConfig, ackNow, nextApplyAttempt, &lastConfigAckAt, agentConfigAckImmediateCooldown)
+				} else {
+					lastConfigAckAt = time.Time{}
+				}
+				if invalidateUpdates {
 					updateConfigValid = false
 					updates.invalidate()
+				}
+				if triggerConfigFetch {
 					lastConfigAt = time.Time{}
+				}
+				if immediate {
 					refreshImmediately = true
 				}
 			}

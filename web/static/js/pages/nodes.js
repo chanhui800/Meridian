@@ -1,4 +1,8 @@
 let nodesRefreshTimer = null;
+let nodesRefreshFailures = 0;
+let nodesBackoffUntilMS = 0;
+let nodesRenderedSignature = '';
+let nodesVisibilityUnsub = null;
 let nodesSnapshot = { nodes: [], scheduler: { mode: 'auto', manual_node_id: 0, active_node_id: 0 } };
 let siteSchedulesSnapshot = { sites: [] };
 let nodesActiveTab = 'fleet';
@@ -8,6 +12,7 @@ let nodesMutationVersion = 0;
 let nodeSchedulerDraft = null;
 let nodeSchedulerSaving = false;
 let nodeDetailOpen = new Set();
+let nodeActionPending = new Set();
 let siteScheduleOpen = new Set();
 let siteScheduleSaving = new Set();
 // Keep edits in the current page alive while the five-second status refresh
@@ -24,6 +29,14 @@ function stopNodesRefresh() {
   nodesLoadPromise = null;
   if (nodesRefreshTimer) clearInterval(nodesRefreshTimer);
   nodesRefreshTimer = null;
+  if (nodesVisibilityUnsub) {
+    nodesVisibilityUnsub();
+    nodesVisibilityUnsub = null;
+  }
+  nodesRefreshFailures = 0;
+  nodesBackoffUntilMS = 0;
+  nodesRenderedSignature = '';
+  nodeActionPending = new Set();
   siteScheduleReactionTimers.forEach(timer => clearTimeout(timer));
   siteScheduleReactionTimers.clear();
   if (typeof invalidateModalIntent === 'function' && invalidateModalIntent('nodes')) {
@@ -56,8 +69,10 @@ function nodeAvailability(node) {
 }
 
 function nodeAddressLabel(node) {
-  const family = String(node?.dns_publish || 'auto').trim().toLowerCase() === 'v6' ? 'v6' : 'v4';
-  return reportedNodeAddress(node, family) || '等待地址上报';
+  const mode = String(node?.dns_publish || 'auto').trim().toLowerCase();
+  if (mode === 'v6') return reportedNodeAddress(node, 'v6') || '等待地址上报';
+  if (mode === 'v4') return reportedNodeAddress(node, 'v4') || '等待地址上报';
+  return reportedNodeAddress(node, 'v4') || reportedNodeAddress(node, 'v6') || '等待地址上报';
 }
 
 function isPublicNodeAddress(value, family) {
@@ -204,6 +219,8 @@ function renderNodeCards() {
     const listenerError = String(node.agent_listener_error || '').trim();
     const configState = applyError ? `应用失败：${applyError}` : (listenerError ? `监听异常：${listenerError}` : (node.desired_config_hash && node.desired_config_hash === node.applied_config_hash ? '配置已应用' : '等待 Agent 应用站点配置'));
     const open = nodeDetailOpen.has(id);
+    const pending = nodeActionPending.has(id);
+    const disabledAttr = pending ? ' disabled' : '';
     return `<article class="fleet-row ${node.active ? 'is-active' : ''}" data-node-id="${id}">
       <div class="fleet-row-summary">
         <div class="fleet-identity"><span class="fleet-symbol" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="7" rx="2"/><rect x="4" y="14" width="16" height="7" rx="2"/><path d="M8 6.5h.01M8 17.5h.01M12 6.5h4M12 17.5h4"/></svg></span><div><h3>${esc(node.name)}${node.active ? '<span class="fleet-active-label">当前出口</span>' : ''}</h3><p class="console-mono">${esc(nodeAddressLabel(node))}</p></div></div>
@@ -217,7 +234,7 @@ function renderNodeCards() {
         ${['enrollment', 'report'].includes(node.address_source) || ['enrollment', 'report'].includes(node.address_v6_source) ? '<p class="fleet-warning">地址由 Agent 自动发现，请核对后再用于 DNS 发布。</p>' : ''}
         ${uninstallPending ? '<p class="fleet-warning">主控已停止为此节点调度并清理 DNS，正在等待 Agent 回传卸载完成。节点离线时会保留此状态；若主机已无法恢复，可强制移除面板记录，Agent 上的文件需手动清理。</p>' : (deletionPending ? '<p class="fleet-warning">主控已将此节点移出调度，站点或 DNS 清理尚未完成。可以重试完整删除流程，或先重试清理再强制移除面板记录。</p>' : '')}
         <p class="fleet-config-state ${applyError || listenerError ? 'is-error' : ''}">${esc(configState)}</p>
-        <div class="fleet-row-actions">${uninstallPending ? `<button type="button" class="console-button is-danger" data-action="force-delete" data-id="${id}">强制移除面板记录</button>` : (deletionPending ? `<button type="button" class="console-button" data-action="delete" data-id="${id}">重试清理并卸载</button><button type="button" class="console-button is-danger" data-action="force-delete" data-id="${id}">清理后强制移除</button>` : `<button type="button" class="console-button" data-action="edit" data-id="${id}">编辑节点</button><button type="button" class="console-button" data-action="enroll" data-id="${id}">重新生成脚本</button><button type="button" class="console-button is-danger" data-action="delete" data-id="${id}">删除节点并卸载 Agent</button>`)}</div>
+        <div class="fleet-row-actions">${uninstallPending ? `<button type="button" class="console-button is-danger" data-action="force-delete" data-id="${id}"${disabledAttr}>强制移除面板记录</button>` : (deletionPending ? `<button type="button" class="console-button" data-action="delete" data-id="${id}"${disabledAttr}>重试清理并卸载</button><button type="button" class="console-button is-danger" data-action="force-delete" data-id="${id}"${disabledAttr}>清理后强制移除</button>` : `<button type="button" class="console-button" data-action="edit" data-id="${id}"${disabledAttr}>编辑节点</button><button type="button" class="console-button" data-action="enroll" data-id="${id}"${disabledAttr}>重新生成脚本</button><button type="button" class="console-button is-danger" data-action="delete" data-id="${id}"${disabledAttr}>删除节点并卸载 Agent</button>`)}</div>
       </div>
     </article>`;
   }).join('');
@@ -248,13 +265,37 @@ function renderScheduler() {
 function captureNodeSchedulerDraft() {
   const manual = document.getElementById('node-mode-manual');
   if (!manual) return;
-  const selected = typeof document.querySelector === 'function' ? document.querySelector('input[name="manual-node"]:checked') : null;
-  const draft = { mode: manual.checked ? 'manual' : 'auto', manual_node_id: manual.checked ? Number(selected?.value || 0) : 0 };
   const saved = nodesSnapshot.scheduler || {};
+  const selected = typeof document.querySelector === 'function' ? document.querySelector('input[name="manual-node"]:checked') : null;
+  let manualNodeID = 0;
+  if (manual.checked) {
+    manualNodeID = selected ? Number(selected.value || 0) : Number((nodeSchedulerDraft && nodeSchedulerDraft.manual_node_id) || saved.manual_node_id || 0);
+  }
+  const draft = { mode: manual.checked ? 'manual' : 'auto', manual_node_id: manualNodeID };
   nodeSchedulerDraft = draft.mode === (saved.mode || 'auto') && draft.manual_node_id === Number(saved.manual_node_id || 0) ? null : draft;
 }
 
-async function loadNodes(force = false) {
+function nodesSnapshotRenderSignature(snapshot, siteSchedules) {
+  const sites = Array.isArray(siteSchedules && siteSchedules.sites) ? siteSchedules.sites : [];
+  const hasPendingTimer = sites.some(site => Number(site && site.config_pending_since_ms || 0) > 0 && !String(site && site.last_error || '').trim());
+  return JSON.stringify([
+    snapshot,
+    siteSchedules,
+    hasPendingTimer ? Math.floor(Date.now() / 15000) : 0,
+    nodeSchedulerDraft,
+    nodeSchedulerSaving,
+    [...nodeActionPending.values()],
+    [...siteScheduleDrafts.entries()],
+    [...siteScheduleSaving.values()],
+  ]);
+}
+
+async function loadNodes(force = false, options = {}) {
+  const background = options && options.background === true;
+  if (!background) {
+    nodesRefreshFailures = 0;
+    nodesBackoffUntilMS = 0;
+  }
   if (nodesLoadPromise) {
     await nodesLoadPromise;
     if (force && Router.current === 'nodes') return loadNodes();
@@ -263,24 +304,38 @@ async function loadNodes(force = false) {
   captureSiteScheduleDrafts();
   const generation = nodesPageGeneration;
   const mutation = nodesMutationVersion;
+  const fetchOpts = background ? { priority: 'low' } : undefined;
   const load = (async () => {
    try {
-    const [snapshot, siteSchedules] = await Promise.all([API.getNodes(), API.getSiteNodeSchedules()]);
+    const [snapshot, siteSchedules] = await Promise.all([API.getNodes(fetchOpts), API.getSiteNodeSchedules(fetchOpts)]);
     if (!snapshot || !siteSchedules || Router.current !== 'nodes' || generation !== nodesPageGeneration || mutation !== nodesMutationVersion) return;
-    const focus = captureNodesFocus();
+    nodesRefreshFailures = 0;
+    nodesBackoffUntilMS = 0;
     nodesSnapshot = snapshot;
     siteSchedulesSnapshot = siteSchedules;
-    renderScheduler();
-    renderNodeCards();
-    renderSiteSchedules();
-    renderNodesOverview();
-    restoreNodesFocus(focus);
+    const signature = nodesSnapshotRenderSignature(snapshot, siteSchedules);
+    if (!background || signature !== nodesRenderedSignature) {
+      const focus = captureNodesFocus();
+      renderScheduler();
+      renderNodeCards();
+      renderSiteSchedules();
+      renderNodesOverview();
+      restoreNodesFocus(focus);
+      nodesRenderedSignature = signature;
+    }
     const state = document.getElementById('nodes-load-state');
     if (state) { state.textContent = '每 5 秒更新'; state.classList.remove('is-error'); }
   } catch (error) {
     if (Router.current === 'nodes' && generation === nodesPageGeneration) {
+      if (background) {
+        nodesRefreshFailures += 1;
+        const delay = typeof meridianBackoffDelay === 'function'
+          ? meridianBackoffDelay(5000, nodesRefreshFailures, 30000)
+          : Math.min(30000, 5000 * Math.pow(2, Math.min(nodesRefreshFailures, 4)));
+        nodesBackoffUntilMS = Date.now() + delay;
+      }
       const state = document.getElementById('nodes-load-state');
-      if (state) { state.textContent = error.message || '更新失败，请重试'; state.classList.add('is-error'); }
+      if (state) { state.textContent = background ? '自动刷新异常，稍后重试' : (error.message || '更新失败，请重试'); state.classList.add('is-error'); }
     }
    }
   })();
@@ -379,17 +434,22 @@ function openNodeForm(node) {
     preview.classList.toggle('is-error', false);
     return true;
   };
-  ['node-address-v4', 'node-address-v6'].forEach(id => document.getElementById(id).addEventListener('input', refreshDNSPreview));
+  const touchedAddresses = { v4: false, v6: false, legacy: false };
+  const initialLegacyAddress = String(node ? (node.address || '') : '').trim();
+  const v4Input = document.getElementById('node-address-v4');
+  const v6Input = document.getElementById('node-address-v6');
+  const legacyAddressInput = document.getElementById('node-address');
+  v4Input.addEventListener('input', () => { touchedAddresses.v4 = true; refreshDNSPreview(); });
+  v6Input.addEventListener('input', () => { touchedAddresses.v6 = true; refreshDNSPreview(); });
+  if (legacyAddressInput) legacyAddressInput.addEventListener('input', () => { touchedAddresses.legacy = true; });
   const dnsPublish = document.getElementById('node-dns-publish');
   const fillReportedAddresses = () => {
     const mode = dnsPublish.value;
-    if (mode !== 'v6') {
-      const input = document.getElementById('node-address-v4');
-      if (!input.value.trim()) input.value = reportedNodeAddress(node, 'v4');
+    if (mode !== 'v6' && !touchedAddresses.v4) {
+      if (!v4Input.value.trim()) v4Input.value = reportedNodeAddress(node, 'v4');
     }
-    if (mode !== 'v4') {
-      const input = document.getElementById('node-address-v6');
-      if (!input.value.trim()) input.value = reportedNodeAddress(node, 'v6');
+    if (mode !== 'v4' && !touchedAddresses.v6) {
+      if (!v6Input.value.trim()) v6Input.value = reportedNodeAddress(node, 'v6');
     }
   };
   const updateDNSPublish = () => {
@@ -410,7 +470,19 @@ function openNodeForm(node) {
     event.preventDefault();
     if (saving) return;
     refreshDNSPreview();
-    const payload = { name: document.getElementById('node-name').value.trim(), address: document.getElementById('node-address').value.trim(), address_v4: document.getElementById('node-address-v4').value.trim(), address_v6: document.getElementById('node-address-v6').value.trim(), dns_publish: document.getElementById('node-dns-publish').value, port: Number(document.getElementById('node-port').value), traffic_quota: Math.round(Number(document.getElementById('node-quota').value || 0) * 1073741824), reset_day: Number(document.getElementById('node-reset').value), billing_mode: document.getElementById('node-billing').value, priority: Number(document.getElementById('node-priority').value), traffic_manual_offset_bytes: Math.round(Number(document.getElementById('node-offset')?.value || 0) * 1073741824) };
+    const nextV4 = v4Input.value.trim();
+    const nextV6 = v6Input.value.trim();
+    let nextLegacy = legacyAddressInput ? legacyAddressInput.value.trim() : '';
+    if (!touchedAddresses.legacy && nextLegacy) {
+      if (initialAddressV4 && nextLegacy === initialAddressV4 && nextV4 !== initialAddressV4) {
+        nextLegacy = nextV4;
+      } else if (initialAddressV6 && nextLegacy === initialAddressV6 && nextV6 !== initialAddressV6) {
+        nextLegacy = nextV6;
+      } else if (initialLegacyAddress && nextLegacy === initialLegacyAddress && !nextV4 && !nextV6 && (touchedAddresses.v4 || touchedAddresses.v6)) {
+        nextLegacy = '';
+      }
+    }
+    const payload = { name: document.getElementById('node-name').value.trim(), address: nextLegacy, address_v4: nextV4, address_v6: nextV6, dns_publish: document.getElementById('node-dns-publish').value, port: Number(document.getElementById('node-port').value), traffic_quota: Math.round(Number(document.getElementById('node-quota').value || 0) * 1073741824), reset_day: Number(document.getElementById('node-reset').value), billing_mode: document.getElementById('node-billing').value, priority: Number(document.getElementById('node-priority').value), traffic_manual_offset_bytes: Math.round(Number(document.getElementById('node-offset')?.value || 0) * 1073741824) };
     const generation = nodesPageGeneration;
     const button = document.getElementById('node-form-save');
     saving = true;
@@ -448,8 +520,8 @@ async function handleNodeAction(event) {
   if (button.dataset.action === 'create') return openNodeForm(null);
   const node = nodesSnapshot.nodes.find(item => Number(item.id) === Number(button.dataset.id));
   if (!node) return;
+  const id = Number(node.id);
   if (button.dataset.action === 'details') {
-    const id = Number(node.id);
     if (nodeDetailOpen.has(id)) nodeDetailOpen.delete(id);
     else nodeDetailOpen.add(id);
     const details = document.getElementById(`node-detail-${id}`);
@@ -458,10 +530,13 @@ async function handleNodeAction(event) {
     button.innerHTML = `详情<span aria-hidden="true">${nodeDetailOpen.has(id) ? '−' : '+'}</span>`;
     return;
   }
+  if (nodeActionPending.has(id)) return;
   if (button.dataset.action === 'edit') return openNodeForm(node);
   if (button.dataset.action === 'delete') {
     if (!confirm(`确认删除节点“${node.name}”并自动卸载 Agent？主控会先清理该节点的 DNS，再让 Linux systemd/OpenRC Agent 停服并删除自身文件。离线节点会保留为待卸载状态；不会修改 Nginx、Caddy、Xray 或其他业务。`)) return;
     const generation = nodesPageGeneration;
+    const pendingSet = nodeActionPending;
+    pendingSet.add(id);
     nodesMutationVersion++;
     button.disabled = true;
     try {
@@ -476,8 +551,15 @@ async function handleNodeAction(event) {
         Toast.success('节点已删除');
       }
       await loadNodes(true);
-    } catch (error) { Toast.error(error.message); }
-    finally { button.disabled = false; }
+    } catch (error) {
+      if (generation === nodesPageGeneration && Router.current === 'nodes') Toast.error(error.message);
+    } finally {
+      pendingSet.delete(id);
+      if (generation === nodesPageGeneration && Router.current === 'nodes') {
+        if (button.isConnected !== false) button.disabled = false;
+        renderNodeCards();
+      }
+    }
     return;
   }
   if (button.dataset.action === 'force-delete') {
@@ -486,6 +568,8 @@ async function handleNodeAction(event) {
       : `“${node.name}”的站点与 DNS 清理尚未完成。强制移除会先重试清理，成功后删除主控记录，但不会下发 Agent 自卸载命令。确认继续？`;
     if (!confirm(message)) return;
     const generation = nodesPageGeneration;
+    const pendingSet = nodeActionPending;
+    pendingSet.add(id);
     nodesMutationVersion++;
     button.disabled = true;
     try {
@@ -496,14 +580,23 @@ async function handleNodeAction(event) {
       nodeDetailOpen.delete(Number(node.id));
       Toast.success('节点记录已强制移除；离线主机上的 Agent 仍需手动卸载');
       await loadNodes(true);
-    } catch (error) { Toast.error(error.message); }
-    finally { button.disabled = false; }
+    } catch (error) {
+      if (generation === nodesPageGeneration && Router.current === 'nodes') Toast.error(error.message);
+    } finally {
+      pendingSet.delete(id);
+      if (generation === nodesPageGeneration && Router.current === 'nodes') {
+        if (button.isConnected !== false) button.disabled = false;
+        renderNodeCards();
+      }
+    }
     return;
   }
   if (button.dataset.action === 'enroll') {
     if (!confirm('这会生成新的注册脚本；当前 Agent 会继续运行，直到新 Agent 注册成功。确认继续？')) return;
     const generation = nodesPageGeneration;
+    const pendingSet = nodeActionPending;
     const modalIntent = beginModalIntent('nodes');
+    pendingSet.add(id);
     nodesMutationVersion++;
     button.disabled = true;
     try {
@@ -512,8 +605,15 @@ async function handleNodeAction(event) {
       nodesMutationVersion++;
       if (generation !== nodesPageGeneration || Router.current !== 'nodes') return;
       showNodeInstallCommand(result.install_command, modalIntent); await loadNodes(true);
-    } catch (error) { if (isModalIntentCurrent(modalIntent)) Toast.error(error.message); }
-    finally { button.disabled = false; }
+    } catch (error) {
+      if (generation === nodesPageGeneration && Router.current === 'nodes' && isModalIntentCurrent(modalIntent)) Toast.error(error.message);
+    } finally {
+      pendingSet.delete(id);
+      if (generation === nodesPageGeneration && Router.current === 'nodes') {
+        if (button.isConnected !== false) button.disabled = false;
+        renderNodeCards();
+      }
+    }
   }
 }
 
@@ -539,6 +639,26 @@ function captureSiteScheduleDrafts() {
   });
 }
 
+function siteScheduleBadgeState(site, dirty) {
+  const savedEnabled = site?.enabled === true;
+  const feedback = siteScheduleFeedback(site);
+  const cleanupPending = siteRouteCleanupPending(site);
+  const compactStatus = dirty ? '待保存' : (cleanupPending
+    ? (feedback.kind === 'error' ? '清理失败' : '撤销中')
+    : ({ pending: '配置应用中', warning: '等待时间较长', error: '调度异常', ready: '已启用', disabled: site?.site_enabled === false ? '站点已停用' : '主控模式' }[feedback.kind] || '—'));
+  const tone = dirty || feedback.kind === 'pending' || feedback.kind === 'warning'
+    ? 'warning'
+    : feedback.kind === 'error'
+      ? 'error'
+      : (feedback.kind === 'disabled' || !savedEnabled ? 'muted' : 'online');
+  const stateLabel = dirty
+    ? `${savedEnabled ? '调度已启用' : '使用主控入口'} · 待保存`
+    : (feedback.kind === 'pending' || feedback.kind === 'warning' || feedback.kind === 'error'
+      ? feedback.text
+      : (site?.site_enabled === false ? '站点已停用' : (savedEnabled ? '调度已启用' : '使用主控入口')));
+  return { feedback, cleanupPending, compactStatus, tone, stateLabel };
+}
+
 function renderSiteSchedules() {
   const container = document.getElementById('node-site-list');
   if (!container) return;
@@ -551,21 +671,12 @@ function renderSiteSchedules() {
     const formEnabled = view.enabled === true;
     const savedEnabled = site.enabled === true;
     const dirty = !!draft;
-    const feedback = siteScheduleFeedback(site);
-    const cleanupPending = siteRouteCleanupPending(site);
-    const stateLabel = dirty
-      ? `${savedEnabled ? '调度已启用' : '使用主控入口'} · 待保存`
-      : (feedback.kind === 'pending' || feedback.kind === 'warning' || feedback.kind === 'error'
-        ? feedback.text
-        : (savedEnabled ? '调度已启用' : '使用主控入口'));
+    const { feedback, cleanupPending, compactStatus, tone, stateLabel } = siteScheduleBadgeState(site, dirty);
     const nodeOptions = (nodesSnapshot.nodes || []).map(node => `<option value="${Number(node.id)}" ${Number(view.fixed_node_id) === Number(node.id) ? 'selected' : ''}>${esc(node.name)}</option>`).join('');
     const error = `<small class="${feedback.className}">${esc(feedback.text)}</small>`;
     const dirtyNote = dirty ? '<small class="node-site-dirty">当前修改尚未保存，保存后才会生效</small>' : '';
     const open = siteScheduleOpen.has(id);
     const saving = siteScheduleSaving.has(id);
-    const compactStatus = dirty ? '待保存' : (cleanupPending
-      ? feedback.kind === 'error' ? '清理失败' : '撤销中'
-      : ({ pending: '配置应用中', warning: '等待时间较长', error: '调度异常', ready: '已启用', disabled: site?.site_enabled === false ? '站点已停用' : '主控模式' }[feedback.kind] || '—'));
     const appliedNodeName = esc(site.applied_node_name || nodeName(site.applied_node_id));
     const routeDestination = cleanupPending
       ? `正在撤销 · ${appliedNodeName}`
@@ -579,7 +690,7 @@ function renderSiteSchedules() {
           ? `期望 ${esc(site.desired_node_name || nodeName(site.desired_node_id))} · 生效 ${appliedNodeName}${site.applied_node_port ? ` :${esc(site.applied_node_port)}` : ''} · DNS ${esc(site.dns_status || 'disabled')}`
           : site.site_enabled === false ? '站点已停用 · 节点调度未启用' : '主控模式 · 节点调度未启用';
     return `<article class="node-site-row route-row" data-site-id="${id}">
-      <div class="route-summary"><div class="route-identity"><strong>${esc(site.site_name)}</strong><span class="console-mono">${esc(site.public_host || '未配置域名')}</span></div><div class="route-destination"><strong>${routeDestination}</strong>${!cleanupPending && savedEnabled && site.site_enabled !== false && Number(site.desired_node_id) !== Number(site.applied_node_id) ? `<small>正在切换至 ${esc(site.desired_node_name || nodeName(site.desired_node_id))}</small>` : ''}</div><span class="route-policy">${routePolicy}</span><span class="console-status route-state is-${dirty || feedback.kind === 'pending' || feedback.kind === 'warning' ? 'warning' : feedback.kind === 'error' ? 'error' : feedback.kind === 'disabled' || !savedEnabled ? 'muted' : 'online'}" data-role="site-state" aria-label="${esc(stateLabel)}">${compactStatus}</span><button type="button" class="console-button route-edit-button" data-action="edit-site" aria-expanded="${open}" aria-controls="site-editor-${id}">${open ? '收起' : '调整'}</button></div>
+      <div class="route-summary"><div class="route-identity"><strong>${esc(site.site_name)}</strong><span class="console-mono">${esc(site.public_host || '未配置域名')}</span></div><div class="route-destination"><strong>${routeDestination}</strong>${!cleanupPending && savedEnabled && site.site_enabled !== false && Number(site.desired_node_id) !== Number(site.applied_node_id) ? `<small>正在切换至 ${esc(site.desired_node_name || nodeName(site.desired_node_id))}</small>` : ''}</div><span class="route-policy">${routePolicy}</span><span class="console-status route-state is-${tone}" data-role="site-state" aria-label="${esc(stateLabel)}">${compactStatus}</span><button type="button" class="console-button route-edit-button" data-action="edit-site" aria-expanded="${open}" aria-controls="site-editor-${id}">${open ? '收起' : '调整'}</button></div>
       <div class="route-editor" id="site-editor-${id}" ${open ? '' : 'hidden'}>
         <div class="route-editor-heading"><strong>调整 ${esc(site.site_name)} 的访问出口</strong><span class="console-muted">保存后生效</span></div>
         <div class="route-editor-fields">
@@ -600,18 +711,13 @@ function refreshSiteScheduleRowState(row) {
   const server = (siteSchedulesSnapshot.sites || []).find(site => Number(site.site_id) === siteID);
   if (!server) return;
   const draft = siteScheduleDrafts.get(siteID);
-  const savedEnabled = server.enabled === true;
   const dirty = !!draft;
   const state = row.querySelector('[data-role="site-state"]');
   if (state) {
-    const feedback = siteScheduleFeedback(server);
-    state.className = `console-status route-state is-${dirty || feedback.kind === 'pending' || feedback.kind === 'warning' ? 'warning' : feedback.kind === 'error' ? 'error' : savedEnabled ? 'online' : 'muted'}`;
-    state.textContent = dirty ? '待保存' : ({ pending: '配置应用中', warning: '等待时间较长', error: '调度异常', ready: '已启用', disabled: '主控模式' }[feedback.kind] || '—');
-    state.setAttribute('aria-label', dirty
-      ? `${savedEnabled ? '调度已启用' : '使用主控入口'} · 待保存`
-      : (feedback.kind === 'pending' || feedback.kind === 'warning' || feedback.kind === 'error'
-        ? feedback.text
-        : (savedEnabled ? '调度已启用' : '使用主控入口')));
+    const { compactStatus, tone, stateLabel } = siteScheduleBadgeState(server, dirty);
+    state.className = `console-status route-state is-${tone}`;
+    state.textContent = compactStatus;
+    state.setAttribute('aria-label', stateLabel);
   }
   const status = row.querySelector('.node-site-status');
   if (!status) return;
@@ -709,7 +815,8 @@ async function handleSiteScheduleAction(event) {
   row.querySelectorAll('[data-field]').forEach(field => { field.disabled = true; });
   const generation = nodesPageGeneration;
   try {
-    await API.saveSiteNodeSchedule(id, { enabled, mode, fixed_node_id: fixedNodeID });
+    const savedResult = await API.saveSiteNodeSchedule(id, { enabled, mode, fixed_node_id: fixedNodeID });
+    if (!savedResult) return;
     nodesMutationVersion++;
     if (generation !== nodesPageGeneration || Router.current !== 'nodes') return;
     siteScheduleDrafts.delete(id);
@@ -751,6 +858,7 @@ function renderNodes() {
   siteScheduleOpen = new Set();
   siteScheduleSaving = new Set();
   nodeDetailOpen = new Set();
+  nodeActionPending = new Set();
   nodeSchedulerDraft = null;
   nodeSchedulerSaving = false;
   nodesActiveTab = 'fleet';
@@ -822,6 +930,7 @@ function renderNodes() {
     renderScheduler();
     try {
       const snapshot = await API.saveNodeScheduler({ mode, manual_node_id: mode === 'manual' && selected ? Number(selected.value) : 0 });
+      if (!snapshot) return;
       nodesMutationVersion++;
       if (Router.current !== 'nodes' || generation !== nodesPageGeneration) return;
       nodesSnapshot = snapshot;
@@ -840,5 +949,18 @@ function renderNodes() {
     }
   };
   loadNodes();
-  nodesRefreshTimer = setInterval(loadNodes, 5000);
+  nodesRefreshTimer = setInterval(() => {
+    if (Router.current !== 'nodes') return;
+    if (typeof meridianIsPageHidden === 'function' && meridianIsPageHidden()) return;
+    if (Date.now() < nodesBackoffUntilMS) return;
+    void loadNodes(false, { background: true });
+  }, 5000);
+  if (nodesVisibilityUnsub) nodesVisibilityUnsub();
+  nodesVisibilityUnsub = typeof meridianOnPageVisible === 'function'
+    ? meridianOnPageVisible(() => {
+      if (Router.current !== 'nodes') return;
+      nodesBackoffUntilMS = 0;
+      void loadNodes(false, { background: true });
+    })
+    : null;
 }

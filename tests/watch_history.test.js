@@ -1434,3 +1434,32 @@ test('path-target detected source_name replaces raw server address on cards and 
   assert.doesNotMatch(sandbox.watchHistoryCardHTML(fixed, 0), /Should Not Leak/);
   assert.doesNotMatch(sandbox.watchHistoryDetailsHTML(fixed), /Should Not Leak/);
 });
+
+test('watch history card and details show started_at_ms as watch time instead of stop timestamp', () => {
+  const sandbox = loadWatchHistoryHelpers();
+  const startedAt = Date.parse('2026-12-06T14:01:33Z');
+  const stoppedAt = Date.parse('2026-12-06T14:21:50Z');
+  const item = {
+    id: 31,
+    site_id: 16,
+    site_name: '通用',
+    title: '第170集',
+    media_type: 'episode',
+    started_at_ms: startedAt,
+    last_seen_at_ms: stoppedAt,
+    stopped_at_ms: stoppedAt,
+    client_stop_requested_at_ms: stoppedAt,
+    client_stop_outcome: 'confirmed',
+  };
+  const expectedStart = sandbox.watchHistoryFormatTime(startedAt);
+  const expectedStop = sandbox.watchHistoryFormatTime(stoppedAt);
+  assert.notEqual(expectedStart, expectedStop);
+
+  const cardHTML = sandbox.watchHistoryCardHTML(item, 0);
+  assert.ok(cardHTML.includes(expectedStart), `card should show started_at_ms (${expectedStart})`);
+
+  const detailHTML = sandbox.watchHistoryDetailsHTML(item);
+  assert.ok(detailHTML.includes(`<dt>观看时间</dt><dd>${expectedStart}</dd>`), 'details 观看时间 should show started_at_ms');
+  assert.ok(detailHTML.includes(`<dt>客户端停止请求</dt><dd>${expectedStop}</dd>`), 'details stop request should show stop timestamp');
+  assert.ok(detailHTML.includes(`<dt>源站确认停止</dt><dd>${expectedStop}</dd>`), 'details stop confirmation should show stop timestamp');
+});

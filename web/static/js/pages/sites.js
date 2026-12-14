@@ -2,6 +2,9 @@
 const SITE_REFRESH_INTERVAL_MS = 5000;
 let siteSortingCleanup = null;
 let siteRefreshTimer = 0;
+let siteRefreshFailures = 0;
+let siteIngressCapabilitiesLoaded = false;
+let siteVisibilityUnsub = null;
 let siteLoadGeneration = 0;
 let siteManagementExpanded = new Set();
 let siteManagementLatency = new Map();
@@ -184,6 +187,14 @@ function renderSites() {
   document.getElementById('btn-test-all-sites').onclick = testAllSitesLatency;
   document.getElementById('sites-refresh').onclick = () => loadSites();
   document.getElementById('sites-search').addEventListener('input', event => filterSiteCards(event.target.value));
+  if (siteVisibilityUnsub) siteVisibilityUnsub();
+  siteVisibilityUnsub = typeof meridianOnPageVisible === 'function'
+    ? meridianOnPageVisible(() => {
+      if (typeof Router === 'undefined' || Router.current !== 'sites') return;
+      siteRefreshFailures = 0;
+      void loadSites({ background: true });
+    })
+    : null;
   void loadSites();
 }
 
@@ -256,16 +267,27 @@ function scheduleSitesRefresh() {
   if (siteRefreshTimer) window.clearTimeout(siteRefreshTimer);
   siteRefreshTimer = 0;
   if (typeof Router === 'undefined' || Router.current !== 'sites') return;
+  if (typeof meridianIsPageHidden === 'function' && meridianIsPageHidden()) return;
+  const delay = typeof meridianBackoffDelay === 'function'
+    ? meridianBackoffDelay(SITE_REFRESH_INTERVAL_MS, siteRefreshFailures, 30000)
+    : SITE_REFRESH_INTERVAL_MS;
   siteRefreshTimer = window.setTimeout(() => {
     siteRefreshTimer = 0;
     if (typeof Router === 'undefined' || Router.current !== 'sites') return;
+    if (typeof meridianIsPageHidden === 'function' && meridianIsPageHidden()) return;
     void loadSites({ background: true });
-  }, SITE_REFRESH_INTERVAL_MS);
+  }, delay);
 }
 
 function stopSitesRefresh() {
   if (siteRefreshTimer) window.clearTimeout(siteRefreshTimer);
   siteRefreshTimer = 0;
+  if (siteVisibilityUnsub) {
+    siteVisibilityUnsub();
+    siteVisibilityUnsub = null;
+  }
+  siteRefreshFailures = 0;
+  siteIngressCapabilitiesLoaded = false;
   siteLoadGeneration += 1;
   siteLiveDetail = null;
   if (typeof watchHistoryCloseImageViewer === 'function') watchHistoryCloseImageViewer({ restoreFocus: false });
@@ -316,17 +338,28 @@ async function loadSites() {
   const generation = ++siteLoadGeneration;
   const searchInput = document.getElementById('sites-search');
   const preservedSearch = String((searchInput && searchInput.value) || '');
+  if (!background) siteRefreshFailures = 0;
+  let shouldScheduleRefresh = true;
   try {
 	// The active-history read establishes the latest playback snapshot. Read
 	// the site list afterwards: its server-side queue barrier then includes
 	// media totals observed just before this page was opened.
+	const capabilitiesRequest = background && siteIngressCapabilitiesLoaded
+		? Promise.resolve(siteIngressCapabilities)
+		: API.ingressCapabilities();
 	const [capabilities, activeResponse] = await Promise.all([
-		API.ingressCapabilities(),
+		capabilitiesRequest,
 		API.getActiveWatchHistory({}).catch(() => ({ items: [], active_read_failed: true })),
 	]);
 	const sites = await API.listSites();
 	if (generation !== siteLoadGeneration || Router.current !== 'sites' || !page.isConnected) return;
+	if (!Array.isArray(sites)) {
+		shouldScheduleRefresh = false;
+		return;
+	}
+	siteRefreshFailures = 0;
 	siteIngressCapabilities = normalizeSiteCapabilities(capabilities);
+	siteIngressCapabilitiesLoaded = true;
     const activeItems = siteActivePlaybackItems(activeResponse);
 	if (!activeResponse?.active_read_failed) void refreshSiteLiveDetails(activeItems);
 	const activeSiteIDs = new Set(activeItems
@@ -387,7 +420,7 @@ async function loadSites() {
           if (button.dataset.siteAction === 'access') toggleSiteAccessAddress(button);
           if (button.dataset.siteAction === 'copy') copySiteAccessAddress(button);
           if (button.dataset.siteAction === 'live') showSiteLiveDetails(site, button);
-          if (button.dataset.siteAction === 'toggle') toggleSiteAction(id);
+          if (button.dataset.siteAction === 'toggle') toggleSiteAction(id, button);
           if (button.dataset.siteAction === 'edit') showSiteModal(site);
           if (button.dataset.siteAction === 'delete') deleteSiteAction(id, site.name);
         });
@@ -403,12 +436,14 @@ async function loadSites() {
     }
   } catch (e) {
     if (generation !== siteLoadGeneration || Router.current !== 'sites' || !page.isConnected) return;
+    if (background) siteRefreshFailures += 1;
+    else siteRefreshFailures = 0;
     const loadState = document.getElementById('sites-load-state');
-    if (loadState) { loadState.textContent = '读取失败，点击刷新重试'; loadState.classList.add('is-error'); }
+    if (loadState) { loadState.textContent = background ? '自动刷新异常，稍后重试' : '读取失败，点击刷新重试'; loadState.classList.add('is-error'); }
     if (background) console.warn('Sites refresh error', e);
     else Toast.error('加载站点失败: ' + e.message);
   } finally {
-    if (generation === siteLoadGeneration && Router.current === 'sites' && page.isConnected) scheduleSitesRefresh();
+    if (shouldScheduleRefresh && generation === siteLoadGeneration && Router.current === 'sites' && page.isConnected) scheduleSitesRefresh();
   }
 }
 
@@ -486,8 +521,13 @@ async function persistSiteOrder(grid) {
   if (!siteIds.length || nextOrder === grid.dataset.siteOrder) return;
   siteLoadGeneration += 1;
   grid.classList.add('is-saving-order');
+  let shouldScheduleRefresh = true;
   try {
-    await API.reorderSites(siteIds);
+    const result = await API.reorderSites(siteIds);
+    if (!result) {
+      shouldScheduleRefresh = false;
+      return;
+    }
     siteLoadGeneration += 1;
     grid.dataset.siteOrder = nextOrder;
     Toast.success('站点顺序已保存，仪表盘已同步');
@@ -496,7 +536,7 @@ async function persistSiteOrder(grid) {
     await loadSites();
   } finally {
     grid.classList.remove('is-saving-order');
-    scheduleSitesRefresh();
+    if (shouldScheduleRefresh) scheduleSitesRefresh();
   }
 }
 
@@ -986,7 +1026,7 @@ async function showSiteLiveDetails(site, button) {
 	}
 	try {
 		const response = await API.getActiveWatchHistory({ site_id: siteID });
-		if (!isModalIntentCurrent(modalIntent)) return;
+		if (!response || !isModalIntentCurrent(modalIntent)) return;
 		const items = siteActivePlaybackItems(response);
 		if (!items.length) {
 			Toast.info('该站点当前没有正在播放的媒体');
@@ -1027,7 +1067,7 @@ function siteIngressModeLabel(site) {
 }
 
 function routePrefixForSite(site, routeDomain) {
-	if (!site || normalizedIngressMode(site) !== 'host') return '';
+	if (!site || !['host', 'both'].includes(normalizedIngressMode(site))) return '';
 	const host = String(site.public_host || '').trim().toLowerCase();
 	const domain = String(routeDomain || '').trim().toLowerCase();
 	if (!host || !domain || !host.endsWith(`.${domain}`)) return '';
@@ -1114,9 +1154,14 @@ function renderPanelCertificateStatus(status) {
 	`;
 }
 
-function panelHTTPSPreview(panelDomain) {
-	const port = window.location.port;
-	return panelDomain ? `https://${panelDomain}${port && port !== '443' ? `:${port}` : ''}` : '—';
+function panelHTTPSPreview(panelDomain, listenPort) {
+	const domain = String(panelDomain || '').trim().replace(/^\*\./, '');
+	if (!domain) return '—';
+	const explicitPort = Number(listenPort);
+	const port = Number.isInteger(explicitPort) && explicitPort >= 1 && explicitPort <= 65535
+		? String(explicitPort)
+		: (typeof window !== 'undefined' && window.location ? String(window.location.port || '') : '');
+	return `https://${domain}${port && port !== '443' ? `:${port}` : ''}`;
 }
 
 function panelDomainFromForm() {
@@ -1161,7 +1206,7 @@ async function showPanelCertificateModal() {
 	  </div>
 	  <div class="form-group">
 	    <label>启用后的面板地址</label>
-	    <div class="form-help" id="m-panel-address-preview">${esc(panelHTTPSPreview(status.panel_domain || ''))}</div>
+	    <div class="form-help" id="m-panel-address-preview">${esc(panelHTTPSPreview(status.panel_domain || '', status.listen_port || status.active_listen_port || 9090))}</div>
 	  </div>
 	  <div class="form-group">
 	    <label>面板监听端口</label>
@@ -1398,8 +1443,8 @@ async function showSiteIconPackModal() {
         if (busy) return;
         setBusy(true);
         try {
-          await API.activateSiteIconPack(button.dataset.iconPackId);
-          if (!isCurrentModal()) return;
+          const result = await API.activateSiteIconPack(button.dataset.iconPackId);
+          if (!result || !isCurrentModal()) return;
           packs = packs.map(pack => ({ ...pack, active: pack.id === Number(button.dataset.iconPackId) }));
           renderList();
           setStatus('');
@@ -1422,7 +1467,7 @@ async function showSiteIconPackModal() {
         try {
           const loaded = await loadSiteIconPackFromSource(pack.source_url);
           const saved = await API.refreshSiteIconPack(pack.id, loaded.pack);
-          if (!isCurrentModal()) return;
+          if (!saved || !isCurrentModal()) return;
           rememberPack(saved);
           renderList();
           setStatus('');
@@ -1443,8 +1488,8 @@ async function showSiteIconPackModal() {
         if (!window.confirm('确定删除这个图标包吗？已有站点图标仍会保留。')) return;
         setBusy(true);
         try {
-          await API.deleteSiteIconPack(button.dataset.iconPackId);
-          if (!isCurrentModal()) return;
+          const result = await API.deleteSiteIconPack(button.dataset.iconPackId);
+          if (!result || !isCurrentModal()) return;
           packs = packs.filter(pack => pack.id !== Number(button.dataset.iconPackId));
           renderList();
           setStatus('');
@@ -1466,7 +1511,7 @@ async function showSiteIconPackModal() {
     try {
       const loaded = await loadSiteIconPackFromSource(urlInput.value);
       const saved = await API.createSiteIconPack(loaded.pack, loaded.source);
-      if (!isCurrentModal()) return;
+      if (!saved || !isCurrentModal()) return;
       rememberPack(saved);
       renderList();
       Toast.success(`已导入 ${normalizeSiteIconPack(saved).icons.length} 个图标`);
@@ -1608,10 +1653,12 @@ async function showSiteIconManager(site) {
     setBusy(true);
     setStatus('正在切换图标包…');
     try {
-      await API.activateSiteIconPack(selected.id);
+      const activatedResult = await API.activateSiteIconPack(selected.id);
+      if (!activatedResult || !isCurrentModal()) return;
       activated = true;
-      const activePack = normalizeSiteIconPack(await API.getSiteIconPack());
-      if (!isCurrentModal()) return;
+      const rawActivePack = await API.getSiteIconPack();
+      if (!rawActivePack || !isCurrentModal()) return;
+      const activePack = normalizeSiteIconPack(rawActivePack);
       if (activePack.id !== selected.id) throw new Error('图标包已在其他页面切换，请重试');
       pickerPack = activePack;
       ready = true;
@@ -1645,8 +1692,9 @@ async function showSiteIconManager(site) {
     setStatus('正在读取最新图标…');
     try {
       const loaded = await loadSiteIconPackFromSource(selected.source_url);
-      const updated = normalizeSiteIconPack(await API.refreshSiteIconPack(selected.id, loaded.pack));
-      if (!isCurrentModal()) return;
+      const rawUpdated = await API.refreshSiteIconPack(selected.id, loaded.pack);
+      if (!rawUpdated || !isCurrentModal()) return;
+      const updated = normalizeSiteIconPack(rawUpdated);
       if (!updated.active) throw new Error('图标包已在其他页面切换，请重新选择');
       pickerPack = updated;
       ready = true;
@@ -1713,7 +1761,9 @@ async function showSiteModal(site) {
 	const initialUpstreamMode = isEdit && String(site.upstream_mode || '').trim().toLowerCase() === 'path_target' ? 'path_target' : 'fixed';
 	let siteCapabilities;
 	try {
-		siteCapabilities = normalizeSiteCapabilities(await API.ingressCapabilities());
+		const rawCapabilities = await API.ingressCapabilities();
+		if (!rawCapabilities) return;
+		siteCapabilities = normalizeSiteCapabilities(rawCapabilities);
 	} catch (error) {
 		if (isModalIntentCurrent(modalIntent)) Toast.error(`无法读取站点能力：${error.message}`);
 		return;
@@ -1810,6 +1860,7 @@ async function showSiteModal(site) {
             <label for="m-ingress-mode">入口模式</label>
             <select class="form-select modal-select" id="m-ingress-mode">
               ${isEdit && normalizedIngressMode(site) === 'unset' ? '<option value="unset" disabled>未配置（请选择）</option>' : ''}
+              ${isEdit && normalizedIngressMode(site) === 'both' ? '<option value="both">域名前缀 + 独立端口（兼容旧配置）</option>' : ''}
               <option value="host" ${canUseHostIngress ? '' : 'disabled'}>域名前缀（推荐${canUseHostIngress ? '' : '，需先配置 TLS 和域名'}）</option>
               <option value="path" id="m-ingress-path-option">路径</option><option value="port">独立端口</option>
             </select>
@@ -2151,7 +2202,10 @@ async function showSiteModal(site) {
     if (inputs.length) inputs[inputs.length - 1].focus();
   };
 
-  document.getElementById('m-submit').onclick = async () => {
+  const submitButton = document.getElementById('m-submit');
+  let submitting = false;
+  submitButton.onclick = async () => {
+    if (submitting) return;
     const uaMode = uaSelect.value;
     const customUAPayload = buildCustomUAPayload(
       uaMode,
@@ -2215,7 +2269,7 @@ async function showSiteModal(site) {
 		  Toast.error('请选择当前服务器可用的入口模式');
 		  return;
 		}
-		if (!data.name || (data.upstream_mode !== 'path_target' && !data.target_url) || (listenPortRequired && !data.listen_port) || (data.ingress_mode === 'host' && !data.route_prefix && !data.public_host) || (data.ingress_mode === 'path' && !data.path_prefix)) {
+		if (!data.name || (data.upstream_mode !== 'path_target' && !data.target_url) || (listenPortRequired && !data.listen_port) || (['host', 'both'].includes(data.ingress_mode) && !data.route_prefix && !data.public_host) || (data.ingress_mode === 'path' && !data.path_prefix)) {
 	      Toast.error('请填写所有必填项');
 	      return;
 	    }
@@ -2253,35 +2307,52 @@ async function showSiteModal(site) {
 			}
 		}
 
+    submitting = true;
+    submitButton.disabled = true;
     try {
       if (isEdit) {
-        await API.updateSite(site.id, data);
-        if (!isModalIntentCurrent(modalIntent)) return;
+        const result = await API.updateSite(site.id, data);
+        if (!result || !isModalIntentCurrent(modalIntent)) return;
         Toast.success('站点已更新');
       } else {
-        await API.createSite(data);
-        if (!isModalIntentCurrent(modalIntent)) return;
+        const result = await API.createSite(data);
+        if (!result || !isModalIntentCurrent(modalIntent)) return;
         Toast.success('站点已创建');
       }
       closeModal({ intent: modalIntent });
       loadSites();
     } catch (e) {
       if (isModalIntentCurrent(modalIntent)) Toast.error(e.message);
+    } finally {
+      submitting = false;
+      if (submitButton.isConnected !== false && isModalIntentCurrent(modalIntent)) {
+        submitButton.disabled = false;
+      }
     }
   };
 
   openModal({ closeOnBackdrop: false, modalClass: 'site-config-modal', intent: modalIntent });
 }
 
+const siteTogglePending = new Set();
+
 // Global actions
-window.toggleSiteAction = async function(id) {
+window.toggleSiteAction = async function(id, triggerButton) {
+  if (siteTogglePending.has(id)) return;
+  siteTogglePending.add(id);
+  if (triggerButton) triggerButton.disabled = true;
   try {
     const res = await API.toggleSite(id);
-    if (!res) return;
+    if (!res || (typeof Router !== 'undefined' && Router.current !== 'sites')) return;
     Toast.success(res.enabled ? '站点已启用' : '站点已停用');
-    loadSites();
+    await loadSites();
   } catch (e) {
-    Toast.error(e.message);
+    if (typeof Router === 'undefined' || Router.current === 'sites') {
+      Toast.error(e.message);
+    }
+  } finally {
+    siteTogglePending.delete(id);
+    if (triggerButton && triggerButton.isConnected !== false) triggerButton.disabled = false;
   }
 };
 
@@ -2289,7 +2360,7 @@ window.editSiteAction = async function(id) {
   const modalIntent = beginModalIntent('sites');
   try {
     const sites = await API.listSites();
-    if (!isModalIntentCurrent(modalIntent)) return;
+    if (!Array.isArray(sites) || !isModalIntentCurrent(modalIntent)) return;
     const site = sites.find(s => s.id === id);
     if (site) await showSiteModal(site);
   } catch (e) {

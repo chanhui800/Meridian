@@ -78,7 +78,7 @@ func TestAgentWebSocketReportAcknowledgesHeartbeat(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	app := &App{db: db, trustedProxies: trustedProxies}
+	app := &App{db: db, trustedProxies: trustedProxies, panelExternalProxyEnabled: true}
 	server := httptest.NewServer(websocket.Server{
 		Handshake: func(_ *websocket.Config, r *http.Request) error {
 			if _, err := db.nodeByAgentToken(requestBearerToken(r), time.Now()); err != nil {

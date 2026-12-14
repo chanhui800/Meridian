@@ -88,6 +88,7 @@ reset_audit() {
   audit_root_update_state_present=0
   audit_mktemp_mode=normal; audit_migration_mode=normal
   audit_restore_blocked=0; audit_trace_recovery=0; audit_trace_stop=0
+  audit_fail_first_restart=0; audit_restart_calls=0
   ASSUME_YES=1; PURGE_DATA=1; UNINSTALL_KEEP_DATA=0
   UPDATE_TRANSACTION=0; UPDATE_TMP_DIR=''; UPDATE_SNAPSHOT_DIR=''
   UPDATE_SNAPSHOT_RESTORED=0; UPDATE_BINARY_CHANGED=0; UPDATE_AGENT_CHANGED=0
@@ -169,10 +170,15 @@ as_root() {
           fi
           ;;
         restart|start)
+          audit_restart_calls=$((audit_restart_calls + 1))
           audit_started_new=1; audit_state=active; audit_main_pid=789
           if [ "$audit_trace_recovery" = 1 ]; then printf 'TRACE recovery-restart\n' >&3; fi
           if [ "$audit_update_block_on_restart" = 1 ]; then
             audit_update_state=activating; audit_update_stop_blocked=1
+          fi
+          if [ "$audit_fail_first_restart" = 1 ] && [ "$audit_restart_calls" = 1 ]; then
+            printf 'TRACE restart-failed\n'
+            return 1
           fi
           printf 'TRACE restart-active\n'
           ;;
@@ -218,7 +224,25 @@ set -e
 [[ "$audit_output" = *'TRACE data-swap state=inactive pid=0 control=0'* ]] || fail_test 'rollback did not confirm an inactive process before the data swap'
 assert_absent "$audit_output" 'TRACE data-swap state=active' 'health failure restored data while the new process was still active'
 assert_absent "$audit_output" 'TRACE data-delete state=active' 'health failure deleted live process data'
-printf 'PASS update health failure stops and confirms the process before rollback\n'
+restart_count=$(printf '%s\n' "$audit_output" | grep -Fc 'TRACE restart-active')
+[ "$restart_count" = 2 ] || fail_test "verified rollback triggered redundant EXIT-trap restarts (expected 2, got $restart_count)"
+printf 'PASS update health failure stops and confirms the process before rollback without redundant EXIT restart\n'
+
+reset_audit; audit_fail_first_restart=1
+set +e
+audit_output=$( (
+  wait_for_health() { printf 'TRACE health-verified\n'; return 0; }
+  set -e
+  do_update
+) 2>&1 )
+audit_status=$?
+set -e
+[ "$audit_status" != 0 ] || fail_test 'failed initial systemctl restart did not fail the update'
+[[ "$audit_output" = *'TRACE restart-failed'*'TRACE data-swap state=inactive pid=0 control=0'*'TRACE restart-active'*'TRACE health-verified'* ]] \
+  || fail_test 'failed initial systemctl restart bypassed the verified rollback block'
+restart_count=$(printf '%s\n' "$audit_output" | grep -Fc 'TRACE restart-active')
+[ "$restart_count" = 1 ] || fail_test "failed initial restart triggered extra EXIT-trap restarts (expected 1, got $restart_count)"
+printf 'PASS failed initial systemctl restart runs verified rollback and clears transaction\n'
 
 reset_audit; audit_block_rollback=1
 set +e
@@ -496,5 +520,130 @@ for audit_case in normal failed-dead; do
   [[ "$audit_output" = *'TRACE data-delete state='*'pid=0 control=0'* ]] || fail_test "verified $audit_case uninstall did not purge after zero PIDs"
   printf 'PASS uninstall accepts verified %s with no main or control process\n' "$audit_case"
 done
+
+# Verify symlink defenses in fix_database_permissions, restore_panel_state,
+# snapshot_panel_state, and restore_auth_snapshot, plus quoted DB_PATH unquoting.
+for symlink_suffix in '' '-wal' '-shm' '-journal'; do
+  set +e
+  audit_output=$( (
+    # shellcheck disable=SC1091
+    source "${REPO_ROOT}/install.sh"
+    SERVICE_USER=meridian; SERVICE_GROUP=meridian
+    as_root() {
+      local op="$1" target="${!#}"
+      shift
+      case "$op" in
+        test)
+          if [ "$1" = -L ]; then [ "$target" = "/srv/data/meridian.db${symlink_suffix}" ]; return; fi
+          if [ "$1" = -e ]; then return 0; fi
+          return 1
+          ;;
+        chown|chmod)
+          if [ "$target" = "/srv/data/meridian.db${symlink_suffix}" ]; then
+            printf 'TRACE mutated-symlink %s\n' "$target"
+          fi
+          return 0
+          ;;
+        *) return 99 ;;
+      esac
+    }
+    fix_database_permissions /srv/data/meridian.db
+  ) 2>&1 )
+  audit_status=$?
+  set -e
+  [ "$audit_status" != 0 ] || fail_test "fix_database_permissions accepted symlink for suffix '${symlink_suffix}'"
+  assert_absent "$audit_output" 'TRACE mutated-symlink' "fix_database_permissions chowned/chmodded symlink for suffix '${symlink_suffix}'"
+done
+printf 'PASS fix_database_permissions refuses symlinks on database and sidecar files\n'
+
+for panel_target in env env-restore nginx nginx-restore; do
+  case "$panel_target" in
+    env) expected_panel_symlink="/srv/panel-data/.env" ;;
+    env-restore) expected_panel_symlink="/srv/panel-data/.env.restore" ;;
+    nginx) expected_panel_symlink="/etc/nginx/conf.d/meridian-panel.conf" ;;
+    nginx-restore) expected_panel_symlink="/etc/nginx/conf.d/meridian-panel.conf.restore" ;;
+  esac
+  set +e
+  audit_output=$( (
+    # shellcheck disable=SC1091
+    source "${REPO_ROOT}/install.sh"
+    DATA_DIR=/srv/panel-data
+    NGINX_CONFIG=/etc/nginx/conf.d/meridian-panel.conf
+    cat() { printf '1\n'; }
+    as_root() {
+      local op="$1" target="${!#}"
+      shift
+      case "$op" in
+        test)
+          if [ "$1" = -L ]; then
+            [ "$target" = "$expected_panel_symlink" ]
+            return
+          fi
+          return 0
+          ;;
+        cp|mv|rm|install)
+          if [ "$op" = cp ] && [ "$panel_target" = env-restore ] && [ "$target" = "${DATA_DIR}/.env.restore" ]; then
+            printf 'TRACE wrote-symlink\n'
+          elif [ "$op" = cp ] && [ "$panel_target" = nginx-restore ] && [ "$target" = "${NGINX_CONFIG}.restore" ]; then
+            printf 'TRACE wrote-symlink\n'
+          fi
+          return 0
+          ;;
+        *) return 0 ;;
+      esac
+    }
+    restore_panel_state /srv/work
+  ) 2>&1 )
+  audit_status=$?
+  set -e
+  [ "$audit_status" != 0 ] || fail_test "restore_panel_state accepted symlink target $panel_target"
+  assert_absent "$audit_output" 'TRACE wrote-symlink' "restore_panel_state followed symlink target $panel_target"
+done
+printf 'PASS restore_panel_state refuses symlinks on env and nginx restore paths\n'
+
+for auth_target in env env-restore db wal; do
+  case "$auth_target" in
+    env) expected_auth_symlink="/srv/auth-data/.env" ;;
+    env-restore) expected_auth_symlink="/srv/auth-data/.env.restore" ;;
+    db) expected_auth_symlink="/srv/auth-data/meridian.db" ;;
+    wal) expected_auth_symlink="/srv/auth-data/meridian.db-wal" ;;
+  esac
+  set +e
+  audit_output=$( (
+    # shellcheck disable=SC1091
+    source "${REPO_ROOT}/install.sh"
+    DATA_DIR=/srv/auth-data
+    as_root() {
+      local op="$1" target="${!#}"
+      shift
+      case "$op" in
+        test)
+          if [ "$1" = -L ]; then
+            [ "$target" = "$expected_auth_symlink" ]
+            return
+          fi
+          return 0
+          ;;
+        cp) printf 'TRACE copied-over-symlink\n'; return 0 ;;
+        rm|mv) return 0 ;;
+        *) return 99 ;;
+      esac
+    }
+    restore_auth_snapshot /srv/snap "${DATA_DIR}/meridian.db"
+  ) 2>&1 )
+  audit_status=$?
+  set -e
+  [ "$audit_status" != 0 ] || fail_test "restore_auth_snapshot accepted symlink target $auth_target"
+  assert_absent "$audit_output" 'TRACE copied-over-symlink' "restore_auth_snapshot copied onto symlink target $auth_target"
+done
+printf 'PASS restore_auth_snapshot refuses symlinks on env and database paths\n'
+
+[ "$(unquote_env_value '"/var/lib/meridian/meridian.db"')" = '/var/lib/meridian/meridian.db' ] \
+  || fail_test 'unquote_env_value failed on double-quoted path'
+[ "$(unquote_env_value "'/var/lib/meridian/meridian.db'")" = '/var/lib/meridian/meridian.db' ] \
+  || fail_test 'unquote_env_value failed on single-quoted path'
+[ "$(unquote_env_value '/var/lib/meridian/meridian.db')" = '/var/lib/meridian/meridian.db' ] \
+  || fail_test 'unquote_env_value changed unquoted path'
+printf 'PASS unquote_env_value handles quoted and unquoted DB_PATH values\n'
 
 printf 'installer lifecycle safety tests passed (all mutations captured, none executed)\n'

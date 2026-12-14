@@ -42,12 +42,15 @@ type ProxyInstance struct {
 	// Lock order is pm.mu -> trafficMu; helpers that take trafficMu (e.g.
 	// flushProxyTraffic) must never be called from code that already holds it.
 	trafficMu          sync.Mutex
-	bytesIn            atomic.Int64
-	bytesOut           atomic.Int64
-	cumulativeBytesIn  atomic.Int64
-	cumulativeBytesOut atomic.Int64
-	persistedBytesIn   atomic.Int64
-	persistedBytesOut  atomic.Int64
+	bytesIn                 atomic.Int64
+	bytesOut                atomic.Int64
+	cacheBytesOut           atomic.Int64
+	cumulativeBytesIn       atomic.Int64
+	cumulativeBytesOut      atomic.Int64
+	cumulativeCacheBytesOut atomic.Int64
+	persistedBytesIn        atomic.Int64
+	persistedBytesOut       atomic.Int64
+	persistedCacheBytesOut  atomic.Int64
 	reqCount           atomic.Int64
 	pendingRequests    atomic.Int64
 	persistedTraffic   atomic.Int64
@@ -60,12 +63,14 @@ type ProxyInstance struct {
 	// the first stream to push it past quotaCheckBytes performs one shared
 	// check instead of each stream maintaining its own 16 MiB blind spot.
 	quotaCheckSince           atomic.Int64
-	trafficCycleStart         time.Time
-	trafficCycleMode          string
-	trafficCycleUsage         int64
-	trafficAckedCumulativeIn  int64
-	trafficAckedCumulativeOut int64
-	trafficCycleAuthoritative bool
+	trafficCycleStart              time.Time
+	trafficCycleMode               string
+	trafficCycleUsage              int64
+	trafficCycleNodeGen            uint64
+	trafficAckedCumulativeIn       int64
+	trafficAckedCumulativeOut      int64
+	trafficAckedCumulativeCacheOut int64
+	trafficCycleAuthoritative      bool
 	// trafficCounter is shared by every bundle that represents the same
 	// controller site. Config hot-apply replaces routing bundles while active
 	// requests from the old bundle drain; sharing these counters keeps that
@@ -100,11 +105,13 @@ func (inst *ProxyInstance) releaseRequestSlot() {
 // bundle can be replaced without resetting counters or losing bytes from
 // requests that are still draining on the previous bundle.
 type edgeSiteTrafficCounter struct {
-	bytesIn        atomic.Int64
-	bytesOut       atomic.Int64
-	cumulativeIn   atomic.Int64
-	cumulativeOut  atomic.Int64
-	requests       atomic.Int64
+	bytesIn            atomic.Int64
+	bytesOut           atomic.Int64
+	cacheBytesOut      atomic.Int64
+	cumulativeIn       atomic.Int64
+	cumulativeOut      atomic.Int64
+	cumulativeCacheOut atomic.Int64
+	requests           atomic.Int64
 	pendingRequest atomic.Int64
 	// flushGeneration advances after a successful persistence transaction. A
 	// dashboard trend snapshot uses it to detect a flush that raced its SQLite
@@ -149,6 +156,35 @@ func (inst *ProxyInstance) trafficCumulativeOut() *atomic.Int64 {
 		return &inst.trafficCounter.cumulativeOut
 	}
 	return &inst.cumulativeBytesOut
+}
+
+func (inst *ProxyInstance) trafficCacheBytesOut() *atomic.Int64 {
+	if inst != nil && inst.trafficCounter != nil {
+		return &inst.trafficCounter.cacheBytesOut
+	}
+	return &inst.cacheBytesOut
+}
+
+func (inst *ProxyInstance) trafficCumulativeCacheOut() *atomic.Int64 {
+	if inst != nil && inst.trafficCounter != nil {
+		return &inst.trafficCounter.cumulativeCacheOut
+	}
+	return &inst.cumulativeCacheBytesOut
+}
+
+// totalPendingBytesOut combines the disjoint proxied outbound counter and
+// cache-hit outbound counter into a consistent (totalOut, cacheOut) pair where
+// 0 <= cacheOut <= totalOut always holds even under concurrent writers.
+func (inst *ProxyInstance) totalPendingBytesOut() (int64, int64) {
+	cacheOut := inst.trafficCacheBytesOut().Load()
+	return saturatingAddInt64(inst.trafficBytesOut().Load(), cacheOut), cacheOut
+}
+
+// totalCumulativeOut combines the disjoint cumulative proxied outbound counter
+// and cumulative cache-hit outbound counter into a consistent pair.
+func (inst *ProxyInstance) totalCumulativeOut() (int64, int64) {
+	cacheOut := inst.trafficCumulativeCacheOut().Load()
+	return saturatingAddInt64(inst.trafficCumulativeOut().Load(), cacheOut), cacheOut
 }
 
 func (inst *ProxyInstance) trafficRequests() *atomic.Int64 {
@@ -223,10 +259,11 @@ type ProxyManager struct {
 // ProxyRuntimeStat is a non-persistent edge snapshot. Node scheduling quotas
 // continue to use NIC totals; these per-site counters are telemetry only.
 type ProxyRuntimeStat struct {
-	SiteID             int64
-	CumulativeBytesIn  int64
-	CumulativeBytesOut int64
-	Requests           int64
+	SiteID                  int64
+	CumulativeBytesIn       int64
+	CumulativeBytesOut      int64
+	CumulativeCacheBytesOut int64
+	Requests                int64
 }
 
 func (pm *ProxyManager) ProxyRuntimeStats() []ProxyRuntimeStat {
@@ -237,7 +274,8 @@ func (pm *ProxyManager) ProxyRuntimeStats() []ProxyRuntimeStat {
 		if inst == nil || inst.Site.ID <= 0 {
 			continue
 		}
-		stats = append(stats, ProxyRuntimeStat{SiteID: inst.Site.ID, CumulativeBytesIn: inst.trafficCumulativeIn().Load(), CumulativeBytesOut: inst.trafficCumulativeOut().Load(), Requests: inst.trafficRequests().Load()})
+		totalCumOut, cumCacheOut := inst.totalCumulativeOut()
+		stats = append(stats, ProxyRuntimeStat{SiteID: inst.Site.ID, CumulativeBytesIn: inst.trafficCumulativeIn().Load(), CumulativeBytesOut: totalCumOut, CumulativeCacheBytesOut: cumCacheOut, Requests: inst.trafficRequests().Load()})
 	}
 	return stats
 }
@@ -455,11 +493,14 @@ func (inst *ProxyInstance) shutdown(ctx context.Context) error {
 	select {
 	case <-drained:
 		inst.backgroundWG.Wait()
-		inst.dynamicState.close()
+		if inst.dynamicState != nil {
+			inst.dynamicState.close()
+		}
 		return nil
 	case <-ctx.Done():
-		inst.activeRequests.Wait()
-		inst.backgroundWG.Wait()
+		if inst.dynamicState != nil {
+			inst.dynamicState.close()
+		}
 		return ctx.Err()
 	}
 }
@@ -490,6 +531,9 @@ func (inst *ProxyInstance) drain(ctx context.Context) error {
 	}()
 	select {
 	case <-drained:
+		if inst.server != nil {
+			_ = inst.server.Close()
+		}
 		if inst.cancel != nil {
 			inst.cancel()
 		}
@@ -510,6 +554,9 @@ func (inst *ProxyInstance) drain(ctx context.Context) error {
 			_ = controller.SetWriteDeadline(expired)
 		}
 		inst.lifecycleMu.Unlock()
+		if inst.server != nil {
+			_ = inst.server.Close()
+		}
 		for _, conn := range connections {
 			_ = conn.Close()
 		}

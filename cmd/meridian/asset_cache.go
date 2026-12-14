@@ -258,8 +258,8 @@ func (c *assetCache) request(site Site, r *http.Request, target *url.URL) *asset
 		// route is added, removed, or reordered.
 		namespace,
 		target.String(),
-		r.Header.Get("Accept"),
-		r.Header.Get("Accept-Encoding"),
+		strings.Join(r.Header.Values("Accept"), ", "),
+		strings.Join(r.Header.Values("Accept-Encoding"), ", "),
 		assetCacheIdentity(r, policy),
 	}, "\n")
 	digest := sha256.Sum256([]byte(raw))

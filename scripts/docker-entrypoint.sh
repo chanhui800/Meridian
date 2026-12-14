@@ -59,9 +59,16 @@ if [ -e "$secrets_file" ]; then
     if [ ! -f "$secrets_file" ] || [ -L "$secrets_file" ]; then
         fail "$secrets_file must be a regular file"
     fi
-    while IFS='=' read -r name value || [ -n "$name$value" ]; do
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            ''|'#'*) continue ;;
+            *=*)
+                name=${line%%=*}
+                value=${line#*=}
+                ;;
+            *) fail "unexpected entry in $secrets_file: $line" ;;
+        esac
         case "$name" in
-            ''|'#'*) ;;
             JWT_SECRET) saved_jwt=$value ;;
             UPSTREAM_HEADER_KEY) saved_upstream=$value ;;
             DYNAMIC_ROUTE_KEY) saved_dynamic=$value ;;
@@ -128,9 +135,10 @@ export "DYNAMIC_ROUTE_KEY=$dynamic"
 export "SETUP_TOKEN=$setup"
 
 if [ "$(id -u)" -eq 0 ]; then
-    # Only the fixed application data directory is normalized. This makes a
-    # fresh bind mount writable without broadening the ownership scope.
-    chown -R "$meridian_user:$meridian_group" "$data_dir"
+    # Only the fixed application data directory is normalized. Refuse symlinks
+    # and use -hR so BusyBox chown never dereferences symlinks inside /app/data.
+    [ ! -L "$data_dir" ] || fail "$data_dir must not be a symlink"
+    chown -hR "$meridian_user:$meridian_group" "$data_dir"
     chmod 0700 "$data_dir"
     chmod 0600 "$secrets_file"
 fi

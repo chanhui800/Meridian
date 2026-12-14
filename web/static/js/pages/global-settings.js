@@ -184,6 +184,12 @@ function bindUpdateForm(root) {
       try {
         const status = await API.systemUpdate();
         if (finished) return;
+        if (!status) {
+          finished = true;
+          clearTimeout(pollTimer);
+          clearTimeout(deadlineTimer);
+          return;
+        }
         if (!isCurrent()) { finish(); return; }
         if (status && status.current_version === target) {
           latestStatus = status;
@@ -224,8 +230,10 @@ function bindUpdateForm(root) {
     }
     if (notesVersion) notesVersion.textContent = '最新正式版';
     try {
-      latestStatus = await API.systemUpdate(forceRefresh ? { refresh: true } : undefined);
-      if (isCurrent()) paint();
+      const status = await API.systemUpdate(forceRefresh ? { refresh: true } : undefined);
+      if (!status || !isCurrent()) return;
+      latestStatus = status;
+      paint();
     } catch (error) {
       if (isCurrent()) {
         statusBox.innerHTML = `<p class="settings-panel-help">检查更新失败：${esc(error.message)}</p>`;
@@ -255,8 +263,8 @@ function bindUpdateForm(root) {
       statusBox.innerHTML = '正在提交更新…';
       try {
         const result = await API.applySystemUpdate();
-        const acceptedTarget = (result && result.target_version) || target;
-        if (!isCurrent()) return;
+        if (!result || !isCurrent()) return;
+        const acceptedTarget = result.target_version || target;
         statusBox.innerHTML = `正在更新到 ${esc(acceptedTarget)}，等待服务就绪…`;
         await waitForVersion(acceptedTarget);
         if (!isCurrent()) return;
@@ -641,6 +649,13 @@ async function saveGlobalSettings() {
   }
 }
 
+function formatPanelAddressPreview(panelDomain, listenPort) {
+  const domain = String(panelDomain || '').trim().replace(/^\*\./, '');
+  if (!domain) return '—';
+  const port = Number(listenPort) || 9090;
+  return `https://${domain}${port === 443 ? '' : `:${port}`}`;
+}
+
 async function renderTLSSettings() {
   const page = document.getElementById('page-settings-tls');
   if (!page) return;
@@ -651,13 +666,14 @@ async function renderTLSSettings() {
     let status = await API.panelCertificate();
     if (!status) return;
     if (generation !== tlsSettingsRenderGeneration || Router.current !== 'settings-tls' || !page.isConnected) return;
+    const initialListenPort = status.listen_port || status.active_listen_port || 9090;
     page.innerHTML = settingsPageFrame('tls', 'TLS 与域名', '管理面板地址、HTTPS 证书与自动续签。', `
       <section class="console-panel settings-panel tls-overview"><header><h2>证书状态</h2><span class="console-status ${status.configured ? 'is-online' : ''}">${status.configured ? '已配置' : '未配置'}</span></header><div class="global-settings-status" id="p-panel-certificate-status">${renderPanelCertificateStatus(status)}</div></section>
       <section class="console-panel settings-panel"><header><h2>访问地址</h2><span>先保存，再申请证书</span></header><div class="settings-grid">
         <label class="settings-field"><span>面板访问域名</span><div><input type="text" class="form-input" id="p-panel-domain" maxlength="255" value="${esc(status.panel_domain || '')}" placeholder="panel.example.com" autocomplete="off" autocapitalize="none" spellcheck="false"></div><small>填写面板完整域名。</small></label>
         <label class="settings-field"><span>节点泛域名</span><div><input type="text" class="form-input" id="p-wildcard-domain" maxlength="255" value="${esc(status.wildcard_domain || (status.route_domain ? `*.${status.route_domain}` : ''))}" placeholder="*.example.com" autocomplete="off" autocapitalize="none" spellcheck="false"></div><small>证书覆盖节点泛域名及面板精确域名。</small></label>
-        <label class="settings-field"><span>面板监听端口</span><div><input type="number" class="form-input" id="p-panel-listen-port" min="1" max="65535" step="1" value="${esc(String(status.listen_port || status.active_listen_port || 9090))}"></div><small>修改后需重启；Docker host 网络与防火墙须放行端口。</small></label>
-        <div class="settings-field"><span>启用后的面板地址</span><div class="tls-address-preview console-mono" id="p-panel-address-preview">${esc(panelHTTPSPreview(status.panel_domain || ''))}</div></div>
+        <label class="settings-field"><span>面板监听端口</span><div><input type="number" class="form-input" id="p-panel-listen-port" min="1" max="65535" step="1" value="${esc(String(initialListenPort))}"></div><small>修改后需重启；Docker host 网络与防火墙须放行端口。</small></label>
+        <div class="settings-field"><span>启用后的面板地址</span><div class="tls-address-preview console-mono" id="p-panel-address-preview">${esc(formatPanelAddressPreview(status.panel_domain || '', initialListenPort))}</div></div>
       </div><div class="settings-save-bar"><button class="console-button" type="button" id="p-cert-save">保存设置</button></div></section>
       <section class="console-panel settings-panel"><header><h2>申请证书</h2><span>${status.acme_staging ? 'ACME 测试环境' : 'Cloudflare DNS-01'}</span></header><div class="settings-grid">
         <label class="settings-field"><span>ACME 邮箱</span><div><input type="email" class="form-input" id="p-acme-email" autocomplete="email" maxlength="254" value="${esc(status.acme_email || '')}" placeholder="admin@example.com"></div></label>
@@ -671,9 +687,7 @@ async function renderTLSSettings() {
     let formRevision = 0;
     const get = id => document.getElementById(`p-${id}`);
     const refreshPreview = () => {
-      const domain = get('panel-domain').value.trim().replace(/^\*\./, '');
-      const port = Number(get('panel-listen-port').value) || 9090;
-      get('panel-address-preview').textContent = domain ? `https://${domain}${port === 443 ? '' : `:${port}`}` : '—';
+      get('panel-address-preview').textContent = formatPanelAddressPreview(get('panel-domain').value, get('panel-listen-port').value);
     };
     ['panel-domain', 'wildcard-domain', 'panel-listen-port', 'acme-email', 'acme-token', 'acme-staging'].forEach(id => {
       const field = get(id);
@@ -688,12 +702,17 @@ async function renderTLSSettings() {
       restartButton.textContent = '正在重启…';
       try {
         const result = await API.restartSystem();
+        if (!result || generation !== tlsSettingsRenderGeneration || Router.current !== 'settings-tls') return;
         Toast.success('重启请求已发送，正在等待 HTTPS 服务恢复');
         await waitForPanelRestart(result.redirect_url);
       } catch (error) {
-        restartButton.disabled = false;
-        restartButton.textContent = status.configured ? '启用 HTTPS 并重启' : '重启应用';
+        if (generation !== tlsSettingsRenderGeneration || Router.current !== 'settings-tls') return;
         Toast.error(error.message);
+      } finally {
+        if (generation === tlsSettingsRenderGeneration && Router.current === 'settings-tls' && restartButton.isConnected) {
+          restartButton.disabled = false;
+          restartButton.textContent = status.configured ? '启用 HTTPS 并重启' : '重启应用';
+        }
       }
     };
     const settingsPayload = () => ({
@@ -713,12 +732,19 @@ async function renderTLSSettings() {
       const submittedRevision = formRevision;
       try {
         const savedStatus = await API.savePanelSettings(payload);
-        if (generation !== tlsSettingsRenderGeneration || Router.current !== 'settings-tls') return;
+        if (!savedStatus || generation !== tlsSettingsRenderGeneration || Router.current !== 'settings-tls') return;
         status = savedStatus && typeof savedStatus === 'object' && savedStatus.panel_domain
           && savedStatus.wildcard_domain && Number.isInteger(savedStatus.listen_port)
-          ? savedStatus : { ...status, ...payload };
+          ? savedStatus : { ...status, ...payload, ...(savedStatus && typeof savedStatus === 'object' ? savedStatus : {}) };
         Toast.success('面板设置已保存；证书会覆盖面板域名和节点站点泛域名');
-        if (formRevision === submittedRevision) await renderTLSSettings();
+        if (formRevision === submittedRevision) {
+          await renderTLSSettings();
+        } else {
+          const issueButton = get('cert-issue');
+          if (issueButton && status.settings_configured && status.available !== false && !status.issuing) {
+            issueButton.disabled = false;
+          }
+        }
       } catch (error) {
         if (generation !== tlsSettingsRenderGeneration || Router.current !== 'settings-tls') return;
         Toast.error(error.message);
@@ -754,7 +780,7 @@ async function renderTLSSettings() {
       const submittedRevision = formRevision;
       try {
         const updated = await API.requestPanelCertificate(payload);
-        if (generation !== tlsSettingsRenderGeneration || Router.current !== 'settings-tls') return;
+        if (!updated || generation !== tlsSettingsRenderGeneration || Router.current !== 'settings-tls') return;
         Toast.success(updated.staging_tested ? 'ACME 测试成功；正式证书未替换' : (updated.certificate_reused ? '证书与当前面板域名一致，继续使用现有证书' : (updated.restart_required ? '证书已签发，请点击重启按钮' : '证书已签发并热加载')));
         if (formRevision === submittedRevision) await renderTLSSettings();
       } catch (error) {

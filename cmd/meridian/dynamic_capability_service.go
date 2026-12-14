@@ -50,10 +50,14 @@ func validDynamicRetryAfter(values []string, now time.Time) string {
 }
 
 func rebuildDynamicResponseHeaders(resp *http.Response) {
+	rebuildDynamicResponseHeadersWithPrefix(resp, "")
+}
+
+func rebuildDynamicResponseHeadersWithPrefix(resp *http.Response, pathPrefix string) {
 	if resp == nil {
 		return
 	}
-	redirectLocation := dynamicCapabilityRedirectLocation(resp)
+	redirectLocation := dynamicCapabilityRedirectLocation(resp, pathPrefix)
 	allowed := []string{
 		"Accept-Ranges", "Content-Disposition", "Content-Encoding", "Content-Language",
 		"Content-Length", "Content-Range", "Content-Type", "Date", "ETag", "Last-Modified",
@@ -83,7 +87,7 @@ func rebuildDynamicResponseHeaders(resp *http.Response) {
 	resp.Header = header
 }
 
-func dynamicCapabilityRedirectLocation(resp *http.Response) string {
+func dynamicCapabilityRedirectLocation(resp *http.Response, pathPrefix string) string {
 	if resp == nil {
 		return ""
 	}
@@ -96,11 +100,30 @@ func dynamicCapabilityRedirectLocation(resp *http.Response) string {
 	if !ok {
 		return ""
 	}
+	if mainVideoDirectResponseResolved(resp) && resp.StatusCode == http.StatusTemporaryRedirect {
+		parsed, err := url.Parse(location)
+		if err != nil || !parsed.IsAbs() || parsed.Host == "" || parsed.User != nil {
+			return ""
+		}
+		scheme := strings.ToLower(parsed.Scheme)
+		if scheme != "http" && scheme != "https" {
+			return ""
+		}
+		return location
+	}
 	parsed, err := url.ParseRequestURI(location)
-	if err != nil || parsed.IsAbs() || parsed.Host != "" || parsed.User != nil || parsed.Fragment != "" || parsed.RawFragment != "" || parsed.RawPath != "" || parsed.RawQuery != "" || !isReservedDynamicRoute(parsed.Path) {
+	if err != nil || parsed.IsAbs() || parsed.Host != "" || parsed.User != nil || parsed.Fragment != "" || parsed.RawFragment != "" || parsed.RawPath != "" || parsed.RawQuery != "" {
 		return ""
 	}
-	return location
+	if isReservedDynamicRoute(parsed.Path) {
+		return location
+	}
+	if pathPrefix != "" {
+		if trimmed, matched := strings.CutPrefix(parsed.Path, pathPrefix); matched && isReservedDynamicRoute(trimmed) {
+			return location
+		}
+	}
+	return ""
 }
 
 type dynamicAuthorityLeaseContextKey struct{}
@@ -153,15 +176,18 @@ func rollbackDynamicResponseAuthorities(resp *http.Response) {
 
 type dynamicResponseBody struct {
 	io.ReadCloser
+	mu       sync.Mutex
 	once     sync.Once
 	release  func()
 	trailers *http.Header
 }
 
 func (b *dynamicResponseBody) clearTrailers() {
+	b.mu.Lock()
 	if b.trailers != nil {
 		*b.trailers = nil
 	}
+	b.mu.Unlock()
 }
 
 func (b *dynamicResponseBody) Read(payload []byte) (int, error) {
@@ -195,10 +221,14 @@ func writeDynamicCapabilityUnavailable(w http.ResponseWriter) {
 }
 
 func copyDynamicResponse(w http.ResponseWriter, resp *http.Response, method string) error {
+	return copyDynamicResponseWithPrefix(w, resp, method, "")
+}
+
+func copyDynamicResponseWithPrefix(w http.ResponseWriter, resp *http.Response, method, pathPrefix string) error {
 	if resp == nil {
 		return fmt.Errorf("dynamic response is unavailable")
 	}
-	rebuildDynamicResponseHeaders(resp)
+	rebuildDynamicResponseHeadersWithPrefix(resp, pathPrefix)
 	for name, values := range resp.Header {
 		for _, value := range values {
 			w.Header().Add(name, value)
@@ -689,7 +719,11 @@ func (i *dynamicCapabilityIssuer) serve(w http.ResponseWriter, r *http.Request) 
 	}
 
 	// #nosec G704 -- the target is either administrator-configured or normalized, policy-checked, DNS-pinned, and sent through a proxy-free transport.
-	outbound, err := http.NewRequestWithContext(isolateDynamicRequestDiagnosticsContext(upstreamCtx), r.Method, target.String(), nil)
+	outboundCtx := isolateDynamicRequestDiagnosticsContext(upstreamCtx)
+	if claims.Kind == dynamicCapabilityKindManifest && (claims.Source == dynamicDiscoverySourceHLS || claims.Source == dynamicDiscoverySourceDASH) {
+		outboundCtx = context.WithValue(outboundCtx, dynamicExpectedStructuredSourceContextKey{}, claims.Source)
+	}
+	outbound, err := http.NewRequestWithContext(outboundCtx, r.Method, target.String(), nil)
 	if err != nil {
 		rollback()
 		writeDynamicCapabilityUnavailable(w)
@@ -842,7 +876,7 @@ func (i *dynamicCapabilityIssuer) serve(w http.ResponseWriter, r *http.Request) 
 	if resp.Body != nil {
 		defer resp.Body.Close()
 	}
-	if err := copyDynamicResponse(w, resp, r.Method); err != nil {
+	if err := copyDynamicResponseWithPrefix(w, resp, r.Method, i.pathPrefix); err != nil {
 		// The response has started. Let net/http abort the transfer so a partial
 		// media body cannot end with a successful HTTP framing terminator.
 		panic(http.ErrAbortHandler)

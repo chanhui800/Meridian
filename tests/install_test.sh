@@ -1297,6 +1297,8 @@ printf 'JWT_SECRET=rollback-jwt-secret-00000000000000000000000000\nPORT=9090\nDB
 printf 'pre-update-db-state\n' > "${DATA_DIR}/meridian.db"
 cp "${DATA_DIR}/.env" "${TEST_ROOT}/rollback-env-before"
 cp "${DATA_DIR}/meridian.db" "${TEST_ROOT}/rollback-db-before"
+run_as_test_root chown 0:0 "${DATA_DIR}/.env"
+run_as_test_root chmod 0640 "${DATA_DIR}/.env"
 write_legacy_systemd_service
 cp "$SERVICE_FILE" "${TEST_ROOT}/rollback-service-before"
 # MOCK_DB_PATH must reach the mock binaries inside every subshell. Exporting
@@ -1641,6 +1643,8 @@ printf 'JWT_SECRET=retry-jwt-secret-0000000000000000000000000000\nPORT=9090\nDB_
 printf 'pre-update-db-state\n' > "${DATA_DIR}/meridian.db"
 cp "${DATA_DIR}/.env" "${TEST_ROOT}/restore-retry-env-before"
 cp "${DATA_DIR}/meridian.db" "${TEST_ROOT}/restore-retry-db-before"
+run_as_test_root chown 0:0 "${DATA_DIR}/.env"
+run_as_test_root chmod 0640 "${DATA_DIR}/.env"
 write_legacy_systemd_service
 restore_attempt_file="${TEST_ROOT}/restore-attempts"
 printf '0\n' > "$restore_attempt_file"

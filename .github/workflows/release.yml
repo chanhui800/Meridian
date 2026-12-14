@@ -30,9 +30,11 @@ jobs:
       release_commit: ${{ steps.release_tag.outputs.commit }}
 
     steps:
+      # Always check out trusted main first so release-policy, CI-gate, and
+      # CodeQL-policy scripts are NEVER executed from an untrusted tag commit.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.ref }}
+          ref: main
           fetch-depth: 0
 
       - name: Validate release tag
@@ -40,19 +42,24 @@ jobs:
         env:
           RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
         run: |
+          set -euo pipefail
+          if ! [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Release tags must use exactly vMAJOR.MINOR.PATCH without a suffix." >&2
+            exit 1
+          fi
           if ! bash scripts/release-policy.sh is-valid "$RELEASE_TAG"; then
             echo "Release tags must use exactly vMAJOR.MINOR.PATCH without a suffix." >&2
             exit 1
           fi
           git fetch --tags --force origin
+          git fetch --force origin main
           tag_commit="$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")"
-          head_commit="$(git rev-parse HEAD)"
-          if [ "$tag_commit" != "$head_commit" ]; then
-            echo "Checked out commit does not match release tag ${RELEASE_TAG}." >&2
-            echo "tag=${tag_commit} head=${head_commit}" >&2
+          if ! git merge-base --is-ancestor "$tag_commit" origin/main; then
+            echo "Release tag ${RELEASE_TAG} (${tag_commit}) is not an ancestor of origin/main." >&2
             exit 1
           fi
-          if [ ! -s "docs/releases/${RELEASE_TAG}.md" ]; then
+          if ! git cat-file -e "${tag_commit}:docs/releases/${RELEASE_TAG}.md" 2>/dev/null \
+            || [ -z "$(git show "${tag_commit}:docs/releases/${RELEASE_TAG}.md")" ]; then
             echo "Missing release notes for ${RELEASE_TAG}." >&2
             exit 1
           fi
@@ -83,9 +90,11 @@ jobs:
         run: node scripts/release-ci-gate.mjs "$GITHUB_REPOSITORY" "$RELEASE_COMMIT"
 
       - name: Require the exact release commit to pass CodeQL policy
+        env:
+          RELEASE_COMMIT: ${{ steps.release_tag.outputs.commit }}
         run: |
           node scripts/codeql-policy.mjs release \
-            --repo "$GITHUB_REPOSITORY" --sha "$(git rev-parse HEAD)" \
+            --repo "$GITHUB_REPOSITORY" --sha "$RELEASE_COMMIT" \
             --policy .github/codeql-reviewed-alerts.json
 
   build:
@@ -241,9 +250,9 @@ jobs:
           fi
           latest_tag="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq '.[] | select(.draft == false and .prerelease == false and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))) | .tag_name' | sort -V | tail -n1)"
           if [ -z "$latest_tag" ] || [ "$(printf '%s\n' "$latest_tag" "$RELEASE_TAG" | sort -V | tail -n1)" = "$RELEASE_TAG" ]; then
-            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${release_id}" -F draft=false -F make_latest=true >/dev/null
+            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${release_id}" -F draft=false -f make_latest=true >/dev/null
           else
-            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${release_id}" -F draft=false >/dev/null
+            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${release_id}" -F draft=false -f make_latest=false >/dev/null
           fi
 
   docker:
@@ -312,9 +321,10 @@ jobs:
       RELEASE_TAG: ${{ needs.verify.outputs.release_tag }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
+      # Always evaluate promotion policy from trusted main, never from a tag commit.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.verify.outputs.release_commit }}
+          ref: main
 
       - name: Check whether this is the newest successful release
         id: newest
