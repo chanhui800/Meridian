@@ -53,7 +53,12 @@ const Router = {
       stopNodesRefresh();
     }
 
-    if (previous !== hash && typeof invalidateModalIntent === 'function') invalidateModalIntent();
+    if (previous !== hash && typeof invalidateModalIntent === 'function') {
+      if (document.getElementById('modal-overlay')?.classList?.contains('active')
+          && document.getElementById('modal')?.classList?.contains('node-icon-quick-modal')) {
+        closeModal({ restoreFocus: false });
+      } else invalidateModalIntent();
+    }
     this.current = hash;
     document.body?.classList?.add('console-shell');
     if (previous !== hash) {

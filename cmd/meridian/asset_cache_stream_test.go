@@ -161,7 +161,7 @@ func TestAssetCacheStreamAbandonsIncompleteCanceledAndFailedFills(t *testing.T) 
 				}
 				wantReason = "generation_changed"
 			case "generation":
-				if err := cache.gcSiteGenerations(assetCacheSitePrefix(site), assetCacheSitePrefix(site)+"-config-next"); err != nil {
+				if err := cache.activateAgentNamespaces(map[string]string{assetCacheSitePrefix(site): assetCacheSitePrefix(site) + "-config-next"}); err != nil {
 					t.Fatal(err)
 				}
 				wantReason = "generation_changed"

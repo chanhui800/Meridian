@@ -238,6 +238,8 @@ func (a *App) enqueueNodeSchedulerJob(queue *nodeSchedulerQueue, job nodeSchedul
 type SiteNodeSchedule struct {
 	SiteID               int64  `json:"site_id"`
 	SiteName             string `json:"site_name"`
+	SiteIconName         string `json:"site_icon_name,omitempty"`
+	SiteIconURL          string `json:"site_icon_url,omitempty"`
 	PublicHost           string `json:"public_host"`
 	UpstreamMode         string `json:"upstream_mode,omitempty"`
 	Enabled              bool   `json:"enabled"`
@@ -305,6 +307,7 @@ type AgentRuntimeConfig struct {
 	// ListenInterface is accepted for compatibility with stale Agent config
 	// payloads but is deprecated and never used for listener selection.
 	ListenInterface      string          `json:"listen_interface,omitempty"`
+	BillingInterfaces    []string        `json:"billing_interfaces,omitempty"`
 	CertificatePEM       string          `json:"certificate_pem,omitempty"`
 	PrivateKeyPEM        string          `json:"private_key_pem,omitempty"`
 	DynamicKey           string          `json:"dynamic_key,omitempty"`
@@ -346,7 +349,7 @@ func scanSiteNodeSchedule(scanner interface{ Scan(...any) error }) (SiteNodeSche
 	var enabled, siteEnabled int
 	var fixed, desired, applied sql.NullInt64
 	var upstreamMode string
-	err := scanner.Scan(&value.SiteID, &value.SiteName, &value.PublicHost, &enabled, &value.Mode, &fixed, &desired, &applied,
+	err := scanner.Scan(&value.SiteID, &value.SiteName, &value.SiteIconName, &value.SiteIconURL, &value.PublicHost, &enabled, &value.Mode, &fixed, &desired, &applied,
 		&value.cfZoneID, &value.cfRecordID, &value.cfRecordType, &value.AppliedAddress, &value.AppliedNodePort, &value.DNSStatus,
 		&value.ConfigHash, &value.LastError, &value.DesiredNodeName, &value.AppliedNodeName,
 		&value.AgentBootID, &value.AgentRequestCount, &value.AgentLastRequestAtMS, &value.AgentLastStatus, &value.ConfigPendingSinceMS, &value.ScheduleRevision, &value.UpdatedAtMS, &siteEnabled, &upstreamMode)
@@ -374,7 +377,7 @@ func scanSiteNodeSchedule(scanner interface{ Scan(...any) error }) (SiteNodeSche
 	return value, err
 }
 
-const siteNodeScheduleSelect = `SELECT s.id,s.name,s.public_host,COALESCE(n.enabled,0),COALESCE(n.mode,'global'),
+const siteNodeScheduleSelect = `SELECT s.id,s.name,COALESCE(s.icon_name,''),COALESCE(s.icon_url,''),s.public_host,COALESCE(n.enabled,0),COALESCE(n.mode,'global'),
 	n.fixed_node_id,n.desired_node_id,n.applied_node_id,COALESCE(n.cf_zone_id,''),COALESCE(n.cf_record_id,''),
 	COALESCE(n.cf_record_type,''),COALESCE(n.applied_address,''),COALESCE(n.applied_node_port,0),COALESCE(n.dns_status,'disabled'),
 	COALESCE(n.config_hash,''),COALESCE(n.last_error,''),COALESCE(d.name,''),COALESCE(an.name,''),
@@ -690,7 +693,7 @@ func (d *DB) nodeByAgentToken(token string, now time.Time) (ControlNode, error) 
 }
 
 func (a *App) refreshSiteAssignments(now time.Time) error {
-	snapshot, err := a.db.NodeControlSnapshot(now)
+	snapshot, err := a.db.nodeSchedulingSnapshot(now)
 	if err != nil {
 		return err
 	}
@@ -1808,6 +1811,9 @@ func (a *App) buildAgentConfigForRequest(ctx context.Context, token string, now 
 	if err != nil {
 		return AgentRuntimeConfig{}, err
 	}
+	// Billing interface selection is a host telemetry preference and must not
+	// perturb the proxy route ConfigHash or trigger listener/pool rebuilds.
+	config.BillingInterfaces = append([]string(nil), node.BillingInterfaces...)
 	// Publish the snapshot with a compare-and-swap. If a site/node mutation
 	// increments config_revision while this response was being assembled, do
 	// not let the stale route set become the desired configuration.
@@ -2747,7 +2753,48 @@ func desiredNodeDNSAddresses(node ControlNode) ([]nodeDNSAddress, error) {
 	return result, nil
 }
 
-func (a *App) syncAdditionalSiteDNS(ctx context.Context, schedule SiteNodeSchedule, zoneID string, desired []nodeDNSAddress, now time.Time) error {
+// A successful probe is only evidence for this node and these addresses. The
+// site's revision does not change when a heartbeat spends the last quota byte,
+// the operator recalibrates, or the node goes offline while DNS is in flight.
+type siteDNSCandidate struct {
+	db             *DB
+	node           ControlNode
+	now, startedAt time.Time
+	primaryApplied bool
+}
+
+var errDNSCandidateUnavailable = errors.New("node is no longer eligible for DNS publication")
+
+func (c *siteDNSCandidate) check(ctx context.Context, tx *sql.Tx) error {
+	query := c.db.db.QueryRowContext
+	if tx != nil {
+		query = tx.QueryRowContext
+	}
+	current, err := scanControlNode(query(ctx, controlNodeSelect+" WHERE id=?", c.node.ID), c.now.Add(time.Since(c.startedAt)))
+	if err != nil {
+		return err
+	}
+	if !nodeRuntimeReady(current) || current.GUID != c.node.GUID || current.Port != c.node.Port ||
+		current.Address != c.node.Address || current.AddressV4 != c.node.AddressV4 || current.AddressV6 != c.node.AddressV6 ||
+		current.DNSPublish != c.node.DNSPublish || current.AppliedConfigHash != c.node.AppliedConfigHash {
+		return errDNSCandidateUnavailable
+	}
+	// The primary handoff itself invalidates the desired config so both Agents
+	// pick up the drain/grace changes. Do not reject its own secondary record.
+	if !c.primaryApplied && (current.ConfigRevision != c.node.ConfigRevision || current.DesiredConfigHash != c.node.DesiredConfigHash) {
+		return errDNSCandidateUnavailable
+	}
+	return nil
+}
+
+func (c *siteDNSCandidate) write(ctx context.Context, cf *cloudflareClient, zoneID, id, recordType, host, address, marker string) (string, error) {
+	if err := c.check(ctx, nil); err != nil {
+		return "", err
+	}
+	return cf.writeAddressRecord(ctx, zoneID, id, recordType, host, address, marker)
+}
+
+func (a *App) syncAdditionalSiteDNS(ctx context.Context, schedule SiteNodeSchedule, zoneID string, desired []nodeDNSAddress, now time.Time, candidate *siteDNSCandidate) error {
 	if len(desired) < 2 {
 		return a.deleteAdditionalSiteDNSExcept(ctx, schedule.SiteID, desired[0].family)
 	}
@@ -2792,8 +2839,13 @@ func (a *App) syncAdditionalSiteDNS(ctx context.Context, schedule SiteNodeSchedu
 		}
 	}
 	recordID := oldID
+	created := false
 	if !siteDNSRecordMatches(previous, secondary.recordType, schedule.PublicHost, secondary.address, marker) {
-		recordID, err = cf.writeAddressRecord(ctx, zoneID, oldID, secondary.recordType, schedule.PublicHost, secondary.address, marker)
+		recordID, err = candidate.write(ctx, cf, zoneID, oldID, secondary.recordType, schedule.PublicHost, secondary.address, marker)
+		if errors.Is(err, errDNSCandidateUnavailable) {
+			return err
+		}
+		created = err == nil && oldID == ""
 		if err != nil && oldID != "" && isCloudflareDuplicateAddressError(err) {
 			adopted, ok, adoptErr := recoverOwnedDuplicateSiteDNSRecord(ctx, cf, schedule.SiteID, zoneID, oldID,
 				schedule.PublicHost, secondary.recordType, secondary.address, a.db.installUUID)
@@ -2801,7 +2853,7 @@ func (a *App) syncAdditionalSiteDNS(ctx context.Context, schedule SiteNodeSchedu
 				return adoptErr
 			}
 			if ok {
-				recordID, err = adopted.ID, nil
+				recordID, previous, err = adopted.ID, &adopted, nil
 			}
 		}
 		if err != nil && oldID == "" {
@@ -2829,10 +2881,11 @@ func (a *App) syncAdditionalSiteDNS(ctx context.Context, schedule SiteNodeSchedu
 					return readErr
 				}
 				if stillOwned && latest.Type == secondary.recordType && strings.EqualFold(latest.Name, schedule.PublicHost) {
+					previous = &latest
 					if siteDNSRecordMatches(&latest, secondary.recordType, schedule.PublicHost, secondary.address, marker) {
 						recordID, err = latest.ID, nil
 					} else {
-						recordID, err = cf.writeAddressRecord(ctx, zoneID, latest.ID, secondary.recordType, schedule.PublicHost, secondary.address, marker)
+						recordID, err = candidate.write(ctx, cf, zoneID, latest.ID, secondary.recordType, schedule.PublicHost, secondary.address, marker)
 					}
 				}
 			}
@@ -2841,8 +2894,27 @@ func (a *App) syncAdditionalSiteDNS(ctx context.Context, schedule SiteNodeSchedu
 			return err
 		}
 	}
-	_, err = a.db.db.Exec(`INSERT INTO site_node_dns_records(site_id,family,zone_id,record_id,record_type,address,updated_at_ms) VALUES(?,?,?,?,?,?,?) ON CONFLICT(site_id,family) DO UPDATE SET zone_id=excluded.zone_id,record_id=excluded.record_id,record_type=excluded.record_type,address=excluded.address,updated_at_ms=excluded.updated_at_ms`, schedule.SiteID, secondary.family, zoneID, recordID, secondary.recordType, secondary.address, now.UnixMilli())
-	return err
+	commit := func() error {
+		tx, err := a.db.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if err := candidate.check(ctx, tx); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(`INSERT INTO site_node_dns_records(site_id,family,zone_id,record_id,record_type,address,updated_at_ms) VALUES(?,?,?,?,?,?,?) ON CONFLICT(site_id,family) DO UPDATE SET zone_id=excluded.zone_id,record_id=excluded.record_id,record_type=excluded.record_type,address=excluded.address,updated_at_ms=excluded.updated_at_ms`, schedule.SiteID, secondary.family, zoneID, recordID, secondary.recordType, secondary.address, now.UnixMilli()); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	if err := commit(); err != nil {
+		if created || !siteDNSRecordMatches(previous, secondary.recordType, schedule.PublicHost, secondary.address, marker) {
+			return errors.Join(err, compensateDNSRecordBestEffort(ctx, cf, zoneID, schedule.PublicHost, secondary.address, marker, recordID, created, previous))
+		}
+		return err
+	}
+	return nil
 }
 
 // stageSiteDNSFamilySwitchCleanupTx promotes the target-family record into the
@@ -3036,6 +3108,7 @@ func recoverOwnedDuplicateSiteDNSRecord(ctx context.Context, cf *cloudflareClien
 }
 
 func (a *App) reconcileOneSiteScheduleWithProbeLocked(ctx context.Context, schedule SiteNodeSchedule, now time.Time, probe func(context.Context, ControlNode, string, []byte) error) (resultErr error) {
+	startedAt := time.Now()
 	defer func() {
 		if resultErr != nil {
 			a.forgetSiteDNSMaintenance(schedule.SiteID)
@@ -3086,6 +3159,10 @@ func (a *App) reconcileOneSiteScheduleWithProbeLocked(ctx context.Context, sched
 	if !siteScheduleConfigReady(schedule, node) {
 		return readinessError(readinessConfig, errors.New("Agent has not applied the site configuration"))
 	}
+	if !nodeRuntimeReady(node) {
+		return errDNSCandidateUnavailable
+	}
+	publication := &siteDNSCandidate{db: a.db, node: node, now: now, startedAt: startedAt}
 	desiredAddresses, err := desiredNodeDNSAddresses(node)
 	if err != nil {
 		return readinessError(readinessProbe, err)
@@ -3102,6 +3179,9 @@ func (a *App) reconcileOneSiteScheduleWithProbeLocked(ctx context.Context, sched
 		return readinessError(readinessProbe, errors.New("node health probe secret is invalid"))
 	}
 	for _, candidate := range desiredAddresses {
+		if err := publication.check(ctx, nil); err != nil {
+			return err
+		}
 		probeNode := node
 		probeNode.Address = candidate.address
 		probeNode.AddressV4 = ""
@@ -3274,7 +3354,10 @@ func (a *App) reconcileOneSiteScheduleWithProbeLocked(ctx context.Context, sched
 	}
 	creatingRecord := strings.TrimSpace(recordID) == ""
 	if !siteDNSRecordMatches(previousRecord, recordType, schedule.PublicHost, ip.String(), marker) {
-		recordID, err = cf.writeAddressRecord(ctx, zoneID, recordID, recordType, schedule.PublicHost, ip.String(), marker)
+		recordID, err = publication.write(ctx, cf, zoneID, recordID, recordType, schedule.PublicHost, ip.String(), marker)
+		if errors.Is(err, errDNSCandidateUnavailable) {
+			return err
+		}
 		if err != nil && familySwitchRecord == nil && previousRecord != nil && previousRecord.Type == recordType && isCloudflareDuplicateAddressError(err) {
 			adopted, ok, adoptErr := recoverOwnedDuplicateSiteDNSRecord(ctx, cf, schedule.SiteID, zoneID, previousRecord.ID,
 				schedule.PublicHost, recordType, ip.String(), a.db.installUUID)
@@ -3312,7 +3395,7 @@ func (a *App) reconcileOneSiteScheduleWithProbeLocked(ctx context.Context, sched
 					if siteDNSRecordMatches(&latest, recordType, schedule.PublicHost, ip.String(), marker) {
 						err = nil
 					} else {
-						recordID, err = cf.writeAddressRecord(ctx, zoneID, latest.ID, recordType, schedule.PublicHost, ip.String(), marker)
+						recordID, err = publication.write(ctx, cf, zoneID, latest.ID, recordType, schedule.PublicHost, ip.String(), marker)
 					}
 				}
 				// A rejected POST followed by an owned exact record is ambiguous:
@@ -3355,7 +3438,7 @@ func (a *App) reconcileOneSiteScheduleWithProbeLocked(ctx context.Context, sched
 						if siteDNSRecordMatches(&latest, recordType, schedule.PublicHost, ip.String(), marker) {
 							err = nil
 						} else {
-							recordID, err = cf.writeAddressRecord(ctx, zoneID, latest.ID, recordType, schedule.PublicHost, ip.String(), marker)
+							recordID, err = publication.write(ctx, cf, zoneID, latest.ID, recordType, schedule.PublicHost, ip.String(), marker)
 						}
 						// This is an existing owned record, not a new POST. Leave it
 						// intact on a local CAS failure; if we updated it, the exact
@@ -3375,7 +3458,7 @@ func (a *App) reconcileOneSiteScheduleWithProbeLocked(ctx context.Context, sched
 			}
 		}
 		if err == nil && !recoveredRecord {
-			recordID, err = cf.writeAddressRecord(ctx, zoneID, "", recordType, schedule.PublicHost, ip.String(), marker)
+			recordID, err = publication.write(ctx, cf, zoneID, "", recordType, schedule.PublicHost, ip.String(), marker)
 			if err == nil {
 				dnsRecordCreated = true
 			}
@@ -3410,6 +3493,14 @@ func (a *App) reconcileOneSiteScheduleWithProbeLocked(ctx context.Context, sched
 			return errors.Join(cause, cleanupErr)
 		}
 		return cause
+	}
+	if err := publication.check(ctx, tx); err != nil {
+		if !dnsRecordCreated && siteDNSRecordMatches(previousRecord, recordType, schedule.PublicHost, ip.String(), marker) {
+			// The matching record predated this attempt. No external mutation
+			// took place, so a compensating PUT would itself be a stale write.
+			return err
+		}
+		return cleanupTransaction(err)
 	}
 	if schedule.AppliedNodeID != node.ID {
 		if schedule.AppliedNodeID > 0 {
@@ -3452,7 +3543,8 @@ func (a *App) reconcileOneSiteScheduleWithProbeLocked(ctx context.Context, sched
 	if err = a.db.commitControllerNodeAdmission(tx); err != nil {
 		return cleanupTransaction(err)
 	}
-	if err := a.syncAdditionalSiteDNS(ctx, schedule, zoneID, desiredAddresses, now); err != nil {
+	publication.primaryApplied = schedule.AppliedNodeID != node.ID
+	if err := a.syncAdditionalSiteDNS(ctx, schedule, zoneID, desiredAddresses, now, publication); err != nil {
 		return err
 	}
 	current, err := a.db.siteNodeSchedule(schedule.SiteID)

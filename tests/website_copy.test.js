@@ -22,6 +22,13 @@ test('website release links and cache versions match the announced release', () 
   const html = fs.readFileSync(path.join(__dirname, '../website/index.html'), 'utf8');
   const release = html.match(/class="hero-badge"[^>]*>[\s\S]*?(v\d+\.\d+\.\d+) 已发布/);
   assert.ok(release, 'the release badge should announce a version');
+  const latest = fs.readdirSync(path.join(__dirname, '../docs/releases'))
+    .filter(name => /^v\d+\.\d+\.\d+\.md$/.test(name))
+    .sort((a, b) => a.localeCompare(b, 'en', { numeric: true })).at(-1);
+  assert.equal(`${release[1]}.md`, latest, 'announce the newest documented stable release');
+  assert.ok(html.includes(`<span class="brand-version">${release[1]}</span>`));
+  assert.ok(html.includes(`${release[1]} 最新变化`));
+  assert.ok(html.includes(`/docs/releases/${latest}`));
   assert.match(html, new RegExp(`<script src="app-${release[1].replaceAll('.', '\\.')}\\.js">`));
   assert.ok(html.includes(`href="style.css?v=${release[1].slice(1)}"`));
   const releaseLinks = [...html.matchAll(/<a\b[^>]*href="([^\"]*\/releases\/tag\/[^\"]+)"/g)];

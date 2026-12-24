@@ -37,6 +37,10 @@ func newConfiguredProxyTransport(pathTargetMode bool) *http.Transport {
 }
 
 func (pm *ProxyManager) StartSite(site Site) error {
+	return pm.startSiteWithPlayback(site, nil)
+}
+
+func (pm *ProxyManager) startSiteWithPlayback(site Site, previous *dynamicSiteState) error {
 	pm.lifecycleMu.Lock()
 	defer pm.lifecycleMu.Unlock()
 	if pm.shutdownStarted.Load() {
@@ -156,7 +160,7 @@ func (pm *ProxyManager) StartSite(site Site) error {
 		// against the fixed-upstream discovery policy.
 		dynamicState = newDynamicSiteState(pm.dynamicRuntime, dynamicDefaultProfileLimits())
 	} else if redirectPolicy.configured {
-		dynamicState = newDynamicSiteState(pm.dynamicRuntime, redirectPolicy.limits)
+		dynamicState = newDynamicSiteStateForReload(pm.dynamicRuntime, redirectPolicy.limits, previous)
 	}
 	var dynamicIssuer *dynamicCapabilityIssuer
 	if redirectPolicy.configured {
@@ -789,8 +793,8 @@ func (pm *ProxyManager) StartSite(site Site) error {
 			var cacheWriter http.ResponseWriter
 			if speedLimitBytes > 0 {
 				limited := &rateLimitedWriter{
-					ResponseWriter:  w,
-					bytesPerSec:     speedLimitBytes,
+					ResponseWriter: w,
+					bytesPerSec:    speedLimitBytes,
 					written:        inst.trafficCacheBytesOut(),
 					cumulative:     inst.trafficCumulativeCacheOut(),
 					start:          time.Now(),

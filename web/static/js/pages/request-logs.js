@@ -590,7 +590,7 @@ function renderRequestLogs() {
   if (requestLogRefreshTimer) clearInterval(requestLogRefreshTimer);
   requestLogRefreshTimer = setInterval(() => {
     if (Router.current !== 'request-logs') return;
-    if (typeof meridianIsPageHidden === 'function' && meridianIsPageHidden()) return;
+    if (typeof meridianPollingPaused === 'function' && meridianPollingPaused()) return;
     if (Date.now() < requestLogBackoffUntilMS) return;
     loadRequestLogs({ showLoading: false, incremental: true, background: true });
     if (!requestLogPendingRegionTimer && !requestLogPendingRegionLoading && requestLogCollectPendingRegionIPs().length > 0) {
@@ -598,8 +598,8 @@ function renderRequestLogs() {
     }
   }, 5000);
   if (requestLogVisibilityUnsub) requestLogVisibilityUnsub();
-  requestLogVisibilityUnsub = typeof meridianOnPageVisible === 'function'
-    ? meridianOnPageVisible(() => {
+  requestLogVisibilityUnsub = typeof meridianOnPollingResume === 'function'
+    ? meridianOnPollingResume(() => {
       if (Router.current !== 'request-logs' || requestLogRenderGeneration !== renderGeneration) return;
       requestLogBackoffUntilMS = 0;
       loadRequestLogs({ showLoading: false, incremental: true, background: true });
@@ -706,7 +706,7 @@ function requestLogSchedulePendingRegionPoll(resetAttempts = false) {
   if (resetAttempts) requestLogPendingRegionAttempts = 0;
   if (typeof Router === 'undefined' || Router.current !== 'request-logs') return;
   if (typeof API === 'undefined' || typeof API.resolveRequestLogRegions !== 'function') return;
-  if (typeof meridianIsPageHidden === 'function' && meridianIsPageHidden()) return;
+  if (typeof meridianPollingPaused === 'function' && meridianPollingPaused()) return;
   if (requestLogPendingRegionAttempts >= REQUEST_LOG_PENDING_REGION_DELAYS_MS.length) return;
   if (!requestLogCollectPendingRegionIPs().length) return;
   const delay = REQUEST_LOG_PENDING_REGION_DELAYS_MS[requestLogPendingRegionAttempts];
@@ -720,7 +720,7 @@ async function requestLogPollPendingRegions() {
   if (requestLogPendingRegionLoading) return;
   if (typeof Router === 'undefined' || Router.current !== 'request-logs') return;
   if (typeof API === 'undefined' || typeof API.resolveRequestLogRegions !== 'function') return;
-  if (typeof meridianIsPageHidden === 'function' && meridianIsPageHidden()) return;
+  if (typeof meridianPollingPaused === 'function' && meridianPollingPaused()) return;
   const pendingIPs = requestLogCollectPendingRegionIPs();
   if (!pendingIPs.length) {
     requestLogPendingRegionAttempts = 0;
@@ -823,6 +823,7 @@ function requestLogMergeAndRenderIncremental(body, incoming) {
 async function loadRequestLogs(options = {}) {
   const body = document.getElementById('request-log-body');
   if ((typeof Router !== 'undefined' && Router.current !== 'request-logs') || !body) return;
+  if (options.background && typeof meridianPollingPaused === 'function' && meridianPollingPaused()) return;
   if (requestLogLoading) {
     requestLogReloadQueued = true;
     const isIncrementalBackground = options.incremental === true && options.background === true;
@@ -883,6 +884,7 @@ async function loadRequestLogs(options = {}) {
       ...(incremental ? (requestLogLatestCursor ? { after_cursor: requestLogLatestCursor, after_id: requestLogLatestID } : { after_id: requestLogLatestID }) : {}),
     }, background ? { priority: 'low' } : undefined);
     if (generation !== requestLogLoadGeneration || Router.current !== 'request-logs' || !response) return;
+    if (background && typeof meridianPollingPaused === 'function' && meridianPollingPaused()) return;
     if (!filtersUnchanged()) {
       requestLogReloadQueued = true;
       requestLogQueuedOptions = { showLoading: requestLogQueuedOptions?.showLoading === true };

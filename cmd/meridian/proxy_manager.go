@@ -41,7 +41,7 @@ type ProxyInstance struct {
 	// single-site history snapshot and the live overlay in global snapshots.
 	// Lock order is pm.mu -> trafficMu; helpers that take trafficMu (e.g.
 	// flushProxyTraffic) must never be called from code that already holds it.
-	trafficMu          sync.Mutex
+	trafficMu               sync.Mutex
 	bytesIn                 atomic.Int64
 	bytesOut                atomic.Int64
 	cacheBytesOut           atomic.Int64
@@ -51,9 +51,9 @@ type ProxyInstance struct {
 	persistedBytesIn        atomic.Int64
 	persistedBytesOut       atomic.Int64
 	persistedCacheBytesOut  atomic.Int64
-	reqCount           atomic.Int64
-	pendingRequests    atomic.Int64
-	persistedTraffic   atomic.Int64
+	reqCount                atomic.Int64
+	pendingRequests         atomic.Int64
+	persistedTraffic        atomic.Int64
 	// trafficGeneration backs the flush-generation fallback for controller
 	// local instances (no Agent runtime counter). The dashboard trend snapshot
 	// uses it to detect a flush that raced its SQLite history read.
@@ -62,7 +62,7 @@ type ProxyInstance struct {
 	// probes: writers and readers across all concurrent streams share it, so
 	// the first stream to push it past quotaCheckBytes performs one shared
 	// check instead of each stream maintaining its own 16 MiB blind spot.
-	quotaCheckSince           atomic.Int64
+	quotaCheckSince                atomic.Int64
 	trafficCycleStart              time.Time
 	trafficCycleMode               string
 	trafficCycleUsage              int64
@@ -112,7 +112,7 @@ type edgeSiteTrafficCounter struct {
 	cumulativeOut      atomic.Int64
 	cumulativeCacheOut atomic.Int64
 	requests           atomic.Int64
-	pendingRequest atomic.Int64
+	pendingRequest     atomic.Int64
 	// flushGeneration advances after a successful persistence transaction. A
 	// dashboard trend snapshot uses it to detect a flush that raced its SQLite
 	// history read and retries without double-counting the same bytes.
@@ -244,6 +244,7 @@ type ProxyManager struct {
 	dashboardRealtimeMu          sync.RWMutex
 	dashboardRealtimePoints      []dashboardTrendPoint
 	dashboardRealtimePrev        map[int64]dashboardRealtimeCounter
+	dashboardRealtimeNICPrev     map[string]dashboardNICCursor
 	dashboardRealtimeLastMS      int64
 	dashboardRealtimeEpoch       string
 	dashboardRealtimeRevision    uint64

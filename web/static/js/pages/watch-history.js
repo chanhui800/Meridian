@@ -496,6 +496,7 @@ function watchHistoryOpenDetails(index, source = 'history') {
   watchHistoryBindDetailImages(content);
   modal.hidden = false;
   document.body.classList.add('watch-history-dialog-open');
+  if (normalizedSource === 'live') scheduleWatchHistoryRefresh();
   const close = modal.querySelector('button[data-watch-history-close]') || modal.querySelector('[role="dialog"]');
   if (close) close.focus();
 }
@@ -1754,6 +1755,10 @@ function scheduleWatchHistoryRefresh() {
     watchHistoryRefreshTimer = 0;
     if (typeof Router === 'undefined' || Router.current !== 'watch-history') return;
     if (typeof meridianIsPageHidden === 'function' && meridianIsPageHidden()) return;
+    if (typeof meridianPollingPaused === 'function' && meridianPollingPaused()) {
+      if (watchHistoryDetailItemID && watchHistoryDetailSource === 'live') void pollWatchHistoryLiveDetail();
+      return;
+    }
     if (watchHistoryState.loading) {
       scheduleWatchHistoryRefresh();
       return;
@@ -1762,11 +1767,44 @@ function scheduleWatchHistoryRefresh() {
   }, delay);
 }
 
+async function pollWatchHistoryLiveDetail() {
+  const id = watchHistoryDetailItemID;
+  const generation = watchHistoryLoadGeneration;
+  const current = () => generation === watchHistoryLoadGeneration && Router.current === 'watch-history'
+    && watchHistoryDetailItemID === id && watchHistoryDetailSource === 'live';
+  const find = response => watchHistoryNormalizeItems(response).find(item => String(item.id) === id);
+  const opts = { priority: 'low' };
+  try {
+    const live = await API.getActiveWatchHistory(watchHistoryLiveFilters(), opts);
+    if (!live || !current()) return;
+    let item = find(live);
+    if (!item) {
+      const history = await API.getWatchHistory(watchHistoryFilters(true), opts);
+      if (!history || !current()) return;
+      item = find(history);
+      if (!item) return;
+      watchHistoryDetailSource = 'history';
+    }
+    const content = document.getElementById('watch-history-detail-content');
+    const markup = watchHistoryDetailsHTML(item);
+    if (content && markup !== watchHistoryDetailMarkup) {
+      watchHistoryDetailMarkup = markup;
+      watchHistoryReplaceDetailContent(content, markup);
+    }
+  } catch (_) {
+    // Keep the last detail snapshot and retry without replacing the list.
+  } finally {
+    if (current()) scheduleWatchHistoryRefresh();
+  }
+}
+
 async function loadWatchHistory(reset, options = {}) {
   if (typeof Router !== 'undefined' && Router.current !== 'watch-history') return;
   const page = document.getElementById('page-watch-history');
   if (!page) return;
   const background = options && options.background === true;
+  const paused = () => background && typeof meridianPollingPaused === 'function' && meridianPollingPaused();
+  if (paused()) return;
   if (!background) watchHistoryConsecutiveFailures = 0;
 	const preserveLoadedPages = !!(background && reset && watchHistoryState.items.length > WATCH_HISTORY_PAGE_SIZE);
 	const previousItems = preserveLoadedPages ? watchHistoryState.items.slice() : [];
@@ -1842,6 +1880,10 @@ async function loadWatchHistory(reset, options = {}) {
       bansRequest,
     ]);
     if (generation !== watchHistoryLoadGeneration || Router.current !== 'watch-history' || !page.isConnected || !response) return;
+    if (paused()) {
+      scheduleWatchHistoryRefresh();
+      return;
+    }
     watchHistoryConsecutiveFailures = 0;
     if (siteResult.fetched && !siteResult.error) watchHistorySitesFetchedAtMS = Date.now();
     if (tmdbResult.fetched && !tmdbResult.error) watchHistoryTMDBFetchedAtMS = Date.now();
@@ -2231,12 +2273,14 @@ function renderWatchHistory() {
   };
   if (typeof document.addEventListener === 'function') document.addEventListener('keydown', watchHistoryKeydownHandler);
   if (watchHistoryVisibilityUnsub) watchHistoryVisibilityUnsub();
-  watchHistoryVisibilityUnsub = typeof meridianOnPageVisible === 'function'
-    ? meridianOnPageVisible(() => {
+  watchHistoryVisibilityUnsub = typeof meridianOnPollingResume === 'function'
+    ? meridianOnPollingResume(() => {
       if (Router.current !== 'watch-history') return;
       watchHistoryConsecutiveFailures = 0;
       if (!watchHistoryState.loading) loadWatchHistory(true, { background: true });
-    })
+    }, { resumeDetail: () => {
+      if (Router.current === 'watch-history' && watchHistoryDetailItemID && watchHistoryDetailSource === 'live') scheduleWatchHistoryRefresh();
+    } })
     : null;
   loadWatchHistory(true);
 }

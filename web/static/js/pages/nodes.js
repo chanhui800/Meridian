@@ -19,6 +19,8 @@ let siteScheduleSaving = new Set();
 // replaces the server snapshot. Drafts are cleared after a successful save or
 // when the page is recreated.
 let siteScheduleDrafts = new Map();
+let nodeProviderLogoCatalog = null;
+let nodeProviderLogoCatalogPromise = null;
 const siteScheduleReactionDelay = 280;
 const siteScheduleReactionTimers = new Map();
 const siteScheduleConfigPendingWarningMS = 90 * 1000;
@@ -199,6 +201,25 @@ function siteScheduleFeedback(site, now = Date.now()) {
   return { kind: 'ready', className: '', text: 'DNS 只会在 Agent 配置与入口健康检查通过后生效' };
 }
 
+function nodeBillingModeLabel(mode) {
+  switch (String(mode || '').toLowerCase()) {
+    case 'bidirectional': return '双向（上下行 RX+TX）';
+    case 'inbound': return '单向入站（下行 RX）';
+    case 'max': return '取较大方向 max(RX,TX)';
+    default: return '单向出站（上行 TX）';
+  }
+}
+
+function nodeBillingInterfaceLabel(node) {
+  const manual = Array.isArray(node?.billing_interfaces) ? node.billing_interfaces.filter(Boolean) : [];
+  if (node?.interface_name === 'unavailable') return `网卡不可用，计费暂停${manual.length ? '：' + manual.join(' + ') : ''}`;
+  if (manual.length) {
+    const measured = node.interface_name && node.interface_name !== manual.join('+') ? ` · 实际采集：${node.interface_name}` : '';
+    return `指定网卡：${manual.join(' + ')}${measured}`;
+  }
+  return node?.interface_name ? `自动网卡：${node.interface_name}` : '等待识别网卡';
+}
+
 function renderNodeCards() {
   const container = document.getElementById('node-list');
   if (!container) return;
@@ -221,16 +242,40 @@ function renderNodeCards() {
     const open = nodeDetailOpen.has(id);
     const pending = nodeActionPending.has(id);
     const disabledAttr = pending ? ' disabled' : '';
+    const meridianBytes = Math.max(0, Number(node.meridian_traffic_bytes || 0));
+    const otherBytes = Math.max(0, Number(node.other_traffic_bytes || 0));
+    const meridianPct = Math.max(0, Math.min(100, Number(node.meridian_share_percent || 0)));
+    const usedBytes = Math.max(0, Number(node.traffic_used || 0));
+    const otherPct = usedBytes > 0 ? Math.max(0, 100 - meridianPct) : 0;
+    const barMeridian = quota > 0 ? (meridianPct * (ratio / 100)) : (usedBytes > 0 ? meridianPct : 0);
+    const barOther = quota > 0 ? (otherPct * (ratio / 100)) : 0;
+    const billingPaused = node.interface_name === 'unavailable';
+    const nicSpeedText = billingPaused ? '计费暂停' : node.nic_rate_valid && node.status === 'online'
+      ? `↓ ${typeof formatRate === 'function' ? formatRate(node.current_download_bps || 0) : nodeBytes(node.current_download_bps || 0) + '/s'} · ↑ ${typeof formatRate === 'function' ? formatRate(node.current_upload_bps || 0) : nodeBytes(node.current_upload_bps || 0) + '/s'}`
+      : '';
     return `<article class="fleet-row ${node.active ? 'is-active' : ''}" data-node-id="${id}">
       <div class="fleet-row-summary">
-        <div class="fleet-identity"><span class="fleet-symbol" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="7" rx="2"/><rect x="4" y="14" width="16" height="7" rx="2"/><path d="M8 6.5h.01M8 17.5h.01M12 6.5h4M12 17.5h4"/></svg></span><div><h3>${esc(node.name)}${node.active ? '<span class="fleet-active-label">当前出口</span>' : ''}</h3><p class="console-mono">${esc(nodeAddressLabel(node))}</p></div></div>
+        <div class="fleet-identity"><button type="button" class="fleet-symbol fleet-symbol-button" data-action="icon" data-id="${id}" title="点击更换节点图标" aria-label="更换 ${esc(node.name)} 的图标">${node.icon_url ? `<img class="fleet-symbol-img" src="${esc(node.icon_url)}" alt="${esc(node.icon_name || node.name)}" loading="lazy" decoding="async" referrerpolicy="no-referrer">` : '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="7" rx="2"/><rect x="4" y="14" width="16" height="7" rx="2"/><path d="M8 6.5h.01M8 17.5h.01M12 6.5h4M12 17.5h4"/></svg>'}</button><div><h3>${esc(node.name)}${node.active ? '<span class="fleet-active-label">当前出口</span>' : ''}</h3><p class="console-mono">${esc(nodeAddressLabel(node))}${nicSpeedText ? ` · ${esc(nicSpeedText)}` : ''}</p></div></div>
         <span class="console-status is-${state.kind}">${esc(state.label)}</span>
-        <div class="fleet-usage"><div><strong>${nodeBytes(node.traffic_used)}</strong><span>${quota > 0 ? ` / ${nodeBytes(quota)}` : ' / 不限'}</span></div>${quota > 0 ? `<div class="fleet-usage-track ${node.depleted ? 'is-depleted' : ''}" role="meter" aria-label="${esc(node.name)}流量额度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(ratio)}"><i style="width:${ratio.toFixed(2)}%"></i></div>` : '<small>未设流量上限</small>'}</div>
+        <div class="fleet-usage"><div><strong>${nodeBytes(node.traffic_used)}</strong><span>${quota > 0 ? ` / ${nodeBytes(quota)}` : ' / 不限'}</span></div>${quota > 0 ? `<div class="fleet-usage-track ${node.depleted ? 'is-depleted' : ''}" role="meter" aria-label="${esc(node.name)}流量额度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(ratio)}"><i style="width:${ratio.toFixed(2)}%"></i></div>` : '<small>未设上限</small>'}</div>
         <button type="button" class="console-button fleet-detail-button" data-action="details" data-id="${id}" aria-expanded="${open}" aria-controls="node-detail-${id}">详情<span aria-hidden="true">${open ? '−' : '+'}</span></button>
       </div>
       <div class="fleet-row-details" id="node-detail-${id}" ${open ? '' : 'hidden'}>
         ${node.depleted ? '<p class="fleet-warning">已超出流量上限，不再参与调度。提高上限、清除上限或改回每月重置日即可恢复。</p>' : ''}
-        <dl class="fleet-detail-grid"><div><dt>IPv4 / IPv6</dt><dd class="console-mono">${esc(node.address_v4 || '—')}<br>${esc(node.address_v6 || '—')}</dd></div><div><dt>入口与版本</dt><dd>HTTPS :${Number(node.port)}<small class="node-agent-version">Agent ${esc(node.agent_version || '未上报')}</small></dd></div><div><dt>流量周期</dt><dd>${esc(reset)}<small>${node.billing_mode === 'bidirectional' ? '上下行计费' : '上行计费'} · 优先级 ${Number(node.priority || 0)}</small></dd></div><div><dt>最近心跳</dt><dd>${node.last_seen_at_ms ? esc(meridianFormatDateTime(node.last_seen_at_ms)) : '等待 Agent 上报'}<small>${esc(node.interface_name || '等待识别网卡')}</small></dd></div></dl>
+        <div class="fleet-nic-attribution">
+          <div class="fleet-nic-attribution-head">
+            <span class="console-nic-breakdown">
+              <span><i class="is-meridian"></i>Meridian ${nodeBytes(meridianBytes)}</span>
+              <span><i class="is-other"></i>其他 ${nodeBytes(otherBytes)}</span>
+            </span>
+            <span class="console-mono fleet-nic-rxtx">RX ${nodeBytes(node.period_rx_bytes || 0)} · TX ${nodeBytes(node.period_tx_bytes || 0)}</span>
+          </div>
+          <div class="console-nic-split-track" role="img" aria-label="Meridian 占比 ${meridianPct.toFixed(1)}%，其他业务占比 ${otherPct.toFixed(1)}%">
+            <i class="is-meridian" style="width:${barMeridian.toFixed(2)}%"></i>
+            ${barOther > 0 ? `<i class="is-other" style="width:${barOther.toFixed(2)}%"></i>` : ''}
+          </div>
+        </div>
+        <dl class="fleet-detail-grid"><div><dt>IPv4 / IPv6</dt><dd class="console-mono">${esc(node.address_v4 || '—')}<br>${esc(node.address_v6 || '—')}</dd></div><div><dt>入口与版本</dt><dd>HTTPS :${Number(node.port)}<small class="node-agent-version">Agent ${esc(node.agent_version || '未上报')}</small></dd></div><div><dt>流量周期</dt><dd>${esc(reset)}<small>${esc(nodeBillingModeLabel(node.billing_mode))} · 优先级 ${Number(node.priority || 0)}</small></dd></div><div><dt>最近心跳与网卡</dt><dd>${node.last_seen_at_ms ? esc(meridianFormatDateTime(node.last_seen_at_ms)) : '等待 Agent 上报'}<small>${esc(nodeBillingInterfaceLabel(node))}${nicSpeedText && !billingPaused ? ` · ${esc(nicSpeedText)}` : ''}</small></dd></div></dl>
         ${['enrollment', 'report'].includes(node.address_source) || ['enrollment', 'report'].includes(node.address_v6_source) ? '<p class="fleet-warning">地址由 Agent 自动发现，请核对后再用于 DNS 发布。</p>' : ''}
         ${uninstallPending ? '<p class="fleet-warning">主控已停止为此节点调度并清理 DNS，正在等待 Agent 回传卸载完成。节点离线时会保留此状态；若主机已无法恢复，可强制移除面板记录，Agent 上的文件需手动清理。</p>' : (deletionPending ? '<p class="fleet-warning">主控已将此节点移出调度，站点或 DNS 清理尚未完成。可以重试完整删除流程，或先重试清理再强制移除面板记录。</p>' : '')}
         <p class="fleet-config-state ${applyError || listenerError ? 'is-error' : ''}">${esc(configState)}</p>
@@ -238,6 +283,7 @@ function renderNodeCards() {
       </div>
     </article>`;
   }).join('');
+  bindNodeIconImageFallbacks(container);
 }
 
 function renderScheduler() {
@@ -290,8 +336,17 @@ function nodesSnapshotRenderSignature(snapshot, siteSchedules) {
   ]);
 }
 
+function nodesEditorActive() {
+  return nodesActiveTab === 'routes' ? siteScheduleOpen.size > 0 : Boolean(nodeSchedulerDraft || nodeSchedulerSaving);
+}
+
+function nodesPollingPaused() {
+  return nodesEditorActive() || (typeof meridianPollingPaused === 'function' && meridianPollingPaused());
+}
+
 async function loadNodes(force = false, options = {}) {
   const background = options && options.background === true;
+  if (background && nodesPollingPaused()) return;
   if (!background) {
     nodesRefreshFailures = 0;
     nodesBackoffUntilMS = 0;
@@ -309,6 +364,7 @@ async function loadNodes(force = false, options = {}) {
    try {
     const [snapshot, siteSchedules] = await Promise.all([API.getNodes(fetchOpts), API.getSiteNodeSchedules(fetchOpts)]);
     if (!snapshot || !siteSchedules || Router.current !== 'nodes' || generation !== nodesPageGeneration || mutation !== nodesMutationVersion) return;
+    if (background && nodesPollingPaused()) return;
     nodesRefreshFailures = 0;
     nodesBackoffUntilMS = 0;
     nodesSnapshot = snapshot;
@@ -393,32 +449,295 @@ function showNodeInstallCommand(command, intent) {
   document.getElementById('node-close-script').onclick = closeModal;
 }
 
+function nodeIconControls() {
+  return '<div class="node-icon-field"><div class="node-icon-preview" id="node-icon-preview"></div><div class="node-icon-meta"><strong id="node-icon-label">默认服务器图标</strong><div class="node-icon-actions"><button type="button" class="console-button" id="node-icon-choose">选择图标</button><button type="button" class="console-button" id="node-icon-upload">上传图标</button><button type="button" class="console-button" id="node-icon-clear" hidden>清除</button><input id="node-icon-file" type="file" accept="image/png,image/jpeg,image/webp" hidden></div></div></div><div class="node-icon-picker" id="node-icon-picker" hidden><input class="form-input" id="node-icon-search" placeholder="搜索 422 家服务商（名称或域名）..."><div class="node-icon-grid" id="node-icon-grid"></div><div class="node-icon-custom"><input class="form-input" id="node-icon-custom-url" type="url" placeholder="自定义 HTTPS 地址"><button type="button" class="console-button" id="node-icon-apply-url">应用</button></div></div>';
+}
+
+function loadNodeProviderLogos() {
+  if (nodeProviderLogoCatalog) return Promise.resolve(nodeProviderLogoCatalog);
+  if (!nodeProviderLogoCatalogPromise) {
+    nodeProviderLogoCatalogPromise = API.searchProviderLogos().then(result => {
+      if (!Array.isArray(result?.providers)) throw new Error('图标目录不可用');
+      nodeProviderLogoCatalog = result.providers;
+      return nodeProviderLogoCatalog;
+    }).finally(() => { nodeProviderLogoCatalogPromise = null; });
+  }
+  return nodeProviderLogoCatalogPromise;
+}
+
+function bindProviderLogoGrid(grid, search, intent, selectedURL, choose) {
+  const current = () => grid.isConnected !== false && isModalIntentCurrent(intent);
+  const draw = () => {
+    if (!current() || !nodeProviderLogoCatalog) return;
+    const q = search.value.trim().toLowerCase();
+    const items = nodeProviderLogoCatalog.filter(item =>
+      item.name.toLowerCase().includes(q) || (item.domain || '').toLowerCase().includes(q));
+    if (!items.length) {
+      grid.innerHTML = '<span class="console-muted" role="status">未找到匹配的服务商图标</span>';
+      return;
+    }
+    const active = selectedURL();
+    grid.innerHTML = items.map(item => {
+      const selected = !!active && item.url === active;
+      return `<button type="button" class="node-icon-option${selected ? ' is-selected' : ''}" aria-pressed="${selected}" data-url="${esc(item.url)}" data-name="${esc(item.name)}"><img src="${esc(item.url)}" alt="" loading="lazy"><span>${esc(item.name)}</span></button>`;
+    }).join('');
+    grid.querySelectorAll('button').forEach(btn => {
+      btn.addEventListener('click', () => choose(btn.dataset.name || '', btn.dataset.url || ''));
+    });
+  };
+  const load = async () => {
+    grid.innerHTML = '<span class="console-muted" role="status">正在加载服务商图标…</span>';
+    try {
+      await loadNodeProviderLogos();
+    } catch {
+      if (!current()) return;
+      grid.innerHTML = '<span class="console-muted" role="status">图标目录加载失败</span><button type="button" class="console-button">重新加载</button>';
+      grid.querySelector?.('button')?.addEventListener('click', load);
+      return;
+    }
+    draw();
+  };
+  search.addEventListener('input', draw);
+  return load;
+}
+
+function bindNodeIconControls(node, modalIntent) {
+  const state = { name: String(node?.icon_name || ''), url: String(node?.icon_url || ''), uploading: false };
+  const preview = document.getElementById('node-icon-preview');
+  const label = document.getElementById('node-icon-label');
+  const clear = document.getElementById('node-icon-clear');
+  const picker = document.getElementById('node-icon-picker');
+  const grid = document.getElementById('node-icon-grid');
+  const syncSelected = () => {
+    if (!grid || typeof grid.querySelectorAll !== 'function') return;
+    grid.querySelectorAll('.node-icon-option').forEach(button => {
+      const selected = !!state.url && button.dataset.url === state.url;
+      button.classList.toggle('is-selected', selected);
+      button.setAttribute('aria-pressed', String(selected));
+    });
+  };
+  const select = (name, url) => {
+    if (!isModalIntentCurrent(modalIntent)) return;
+    state.name = name;
+    state.url = url;
+    preview.innerHTML = url ? `<img src="${esc(url)}" alt="" referrerpolicy="no-referrer">` : defaultNodeServerIconMarkup();
+    label.textContent = name || (url ? '自定义图标' : '默认服务器图标');
+    clear.hidden = !url;
+    const image = preview.querySelector?.('img');
+    image?.addEventListener('error', () => {
+      if (image.isConnected) preview.innerHTML = defaultNodeServerIconMarkup();
+    });
+    syncSelected();
+  };
+  const load = bindProviderLogoGrid(grid, document.getElementById('node-icon-search'), modalIntent, () => state.url, select);
+  document.getElementById('node-icon-choose').addEventListener('click', () => {
+    picker.hidden = !picker.hidden;
+    if (!picker.hidden) void load();
+  });
+  document.getElementById('node-icon-apply-url').addEventListener('click', () => {
+    const value = document.getElementById('node-icon-custom-url').value.trim();
+    if (value) select('', value);
+  });
+  clear.addEventListener('click', () => select('', ''));
+  const fileInput = document.getElementById('node-icon-file');
+  const upload = document.getElementById('node-icon-upload');
+  upload.addEventListener('click', () => fileInput.click());
+  fileInput.addEventListener('change', async () => {
+    const file = fileInput.files?.[0];
+    if (!file || state.uploading) return;
+    state.uploading = upload.disabled = true;
+    upload.textContent = '上传中…';
+    const previous = state.url;
+    try {
+      const result = await API.uploadNodeIcon(file);
+      if (result?.url && previous === state.url) select(result.name || '', result.url);
+    } catch (error) {
+      if (isModalIntentCurrent(modalIntent)) Toast.error(error.message || '上传失败');
+    } finally {
+      fileInput.value = '';
+      state.uploading = upload.disabled = false;
+      upload.textContent = '上传图标';
+    }
+  });
+  select(state.name, state.url);
+  return state;
+}
+
+function openProviderIconQuickModal({ title, iconName, iconURL, intentOwner = 'nodes', onSave }) {
+  const modalIntent = beginModalIntent(intentOwner);
+  let saving = false;
+  const currentURL = String(iconURL || '');
+  const currentName = String(iconName || '');
+
+  document.getElementById('modal-title').textContent = title || '更换图标';
+  document.getElementById('modal-body').innerHTML = `<div class="node-icon-quick-body">
+    <div class="node-icon-field node-icon-quick-head">
+      <div class="node-icon-preview" id="node-quick-icon-preview"></div>
+      <div class="node-icon-meta">
+        <strong id="node-quick-icon-label">默认服务器图标</strong>
+        <div class="node-icon-actions">
+          <button type="button" class="console-button" id="node-quick-icon-upload">上传本地图标</button>
+          <button type="button" class="console-button" id="node-quick-icon-clear" ${currentURL ? '' : 'hidden'}>恢复默认</button>
+          <input id="node-quick-icon-file" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+        </div>
+      </div>
+    </div>
+    <div class="node-icon-picker node-icon-quick-picker">
+      <input class="form-input" id="node-quick-icon-search" placeholder="搜索 422 家服务商（名称或域名，点击即生效）..." autocomplete="off">
+      <div class="node-icon-grid node-icon-quick-grid" id="node-quick-icon-grid"><span class="console-muted">正在加载服务商图标…</span></div>
+      <div class="node-icon-custom">
+        <input class="form-input" id="node-quick-icon-custom-url" type="url" placeholder="或粘贴自定义 HTTPS 图标地址" value="${currentURL.startsWith('https://') ? esc(currentURL) : ''}">
+        <button type="button" class="console-button is-primary" id="node-quick-icon-apply-url">应用</button>
+      </div>
+    </div>
+  </div>`;
+  document.getElementById('modal-footer').innerHTML = '<button type="button" class="console-button" id="node-quick-icon-close">关闭</button>';
+  openModal({ closeOnBackdrop: true, modalClass: 'node-icon-quick-modal', intent: modalIntent });
+
+  const preview = document.getElementById('node-quick-icon-preview');
+  const label = document.getElementById('node-quick-icon-label');
+  const clearBtn = document.getElementById('node-quick-icon-clear');
+  const grid = document.getElementById('node-quick-icon-grid');
+  const searchInput = document.getElementById('node-quick-icon-search');
+  const fileInput = document.getElementById('node-quick-icon-file');
+
+  const renderPreview = () => {
+    preview.innerHTML = currentURL ? `<img src="${esc(currentURL)}" alt="" referrerpolicy="no-referrer">` : defaultNodeServerIconMarkup();
+    label.textContent = currentName || (currentURL ? '自定义图标' : '默认服务器图标');
+    clearBtn.hidden = !currentURL;
+    const img = preview.querySelector?.('img');
+    img?.addEventListener('error', () => { preview.innerHTML = defaultNodeServerIconMarkup(); });
+  };
+
+  const upload = document.getElementById('node-quick-icon-upload');
+  const applyIcon = async (nextName, nextURL, file) => {
+    if (saving || typeof onSave !== 'function' || !isModalIntentCurrent(modalIntent)) return;
+    saving = true;
+    upload.disabled = true;
+    label.textContent = file ? '正在上传图标…' : '正在保存图标…';
+    try {
+      if (file) {
+        const uploaded = await API.uploadNodeIcon(file);
+        if (!uploaded?.url || !isModalIntentCurrent(modalIntent)) return;
+        nextName = uploaded.name || '';
+        nextURL = uploaded.url;
+        label.textContent = '正在保存图标…';
+      }
+      const ok = await onSave(nextName, nextURL, modalIntent);
+      if (ok !== false && isModalIntentCurrent(modalIntent)) closeModal({ intent: modalIntent });
+    } catch (error) {
+      if (isModalIntentCurrent(modalIntent)) Toast.error(error?.message || '更新图标失败');
+    } finally {
+      saving = false;
+      if (isModalIntentCurrent(modalIntent)) {
+        upload.disabled = false;
+        renderPreview();
+      }
+    }
+  };
+
+  renderPreview();
+  document.getElementById('node-quick-icon-close').onclick = () => closeModal({ intent: modalIntent });
+  clearBtn.addEventListener('click', () => applyIcon('', ''));
+  upload.addEventListener('click', () => fileInput.click());
+  fileInput.addEventListener('change', async () => {
+    const file = fileInput.files?.[0];
+    if (!file || saving) return;
+    fileInput.value = '';
+    await applyIcon('', '', file);
+  });
+  document.getElementById('node-quick-icon-apply-url').addEventListener('click', () => {
+    const value = document.getElementById('node-quick-icon-custom-url').value.trim();
+    if (!value) return Toast.error('请输入 HTTPS 图标地址');
+    applyIcon('', value);
+  });
+  const load = bindProviderLogoGrid(grid, searchInput, modalIntent, () => currentURL, applyIcon);
+  void load();
+  focusFleetModal('node-quick-icon-search');
+}
+
+function openNodeIconModal(node) {
+  if (!node) return;
+  const nodeID = Number(node.id);
+  openProviderIconQuickModal({
+    title: `更换节点图标 · ${node.name || ''}`,
+    iconName: node.icon_name || '',
+    iconURL: node.icon_url || '',
+    intentOwner: 'nodes',
+    onSave: async (nextName, nextURL, intent) => {
+      const generation = nodesPageGeneration;
+      nodesMutationVersion++;
+      const updated = await API.updateNodeIcon(nodeID, nextName, nextURL);
+      if (!updated) return false;
+      nodesMutationVersion++;
+      if (generation !== nodesPageGeneration || !isModalIntentCurrent(intent)) return false;
+      const list = nodesSnapshot.nodes || [];
+      const idx = list.findIndex(item => Number(item.id) === nodeID);
+      if (idx >= 0) list[idx] = { ...list[idx], icon_name: updated.icon_name || '', icon_url: updated.icon_url || '' };
+      renderNodeCards();
+      Toast.success(updated.icon_url ? '节点图标已更新' : '已恢复默认节点图标');
+      return true;
+    },
+  });
+}
+
+function defaultNodeServerIconMarkup() { return '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="7" rx="2"></rect><rect x="4" y="14" width="16" height="7" rx="2"></rect><path d="M8 6.5h.01M8 17.5h.01M12 6.5h4M12 17.5h4"></path></svg>'; }
+function bindNodeIconImageFallbacks(root = document) {
+  if (!root || typeof root.querySelectorAll !== 'function') return;
+  root.querySelectorAll('.fleet-symbol-img,.console-nic-node-icon').forEach(image => {
+    image.addEventListener('error', () => {
+      // A dashboard image can share its parent with the name and NIC status.
+      if (image.parentElement) image.outerHTML = defaultNodeServerIconMarkup();
+    });
+  });
+}
+
 function openNodeForm(node) {
   const modalIntent = beginModalIntent('nodes');
   const editing = !!node;
   const initialDNSPublish = node ? (node.dns_publish || 'auto') : 'auto';
   const initialAddressV4 = reportedNodeAddress(node, 'v4');
   const initialAddressV6 = reportedNodeAddress(node, 'v6');
+  const initialBillingIfaces = Array.isArray(node?.billing_interfaces) ? node.billing_interfaces.filter(Boolean) : [];
+  const reportedIfaces = Array.isArray(node?.network_interfaces) ? node.network_interfaces : [];
+  const ifaceCandidates = Array.from(new Set([...reportedIfaces.map(i => i.name).filter(Boolean), ...initialBillingIfaces])).sort();
+  const ifaceChecksHTML = ifaceCandidates.length
+    ? `<div class="nic-iface-chips" id="node-billing-iface-list">${ifaceCandidates.map(name => {
+      const checked = initialBillingIfaces.includes(name) ? ' checked' : '';
+      return `<label class="nic-iface-chip"><input type="checkbox" name="node-billing-iface" value="${esc(name)}"${checked}><span class="console-mono">${esc(name)}</span></label>`;
+    }).join('')}</div>`
+    : '<div class="form-help">节点上线后自动列出可选物理网卡，也可在下方手动填写。</div>';
   document.getElementById('modal-title').textContent = editing ? '编辑节点' : '创建节点';
   document.getElementById('modal-body').innerHTML = `<form id="node-form" class="fleet-form">
     <fieldset><legend>节点信息</legend><div class="fleet-form-grid"><label>节点名称<input class="form-input" id="node-name" maxlength="64" required value="${esc(node ? node.name : '')}"></label><label>端口<input class="form-input" id="node-port" type="number" min="1" max="65535" value="${node && node.port ? node.port : (location.port || 443)}"></label></div>
     <div class="fleet-form-grid"><label>IPv4 地址<input class="form-input" id="node-address-v4" value="${esc(initialAddressV4)}" placeholder="Agent 上报后自动填写"></label><label>IPv6 地址<input class="form-input" id="node-address-v6" value="${esc(initialAddressV6)}" placeholder="Agent 上报后自动填写"></label></div>
     <label>DNS 发布<select class="form-input" id="node-dns-publish"><option value="auto">自动（发布可用地址族）</option><option value="v4">仅 IPv4</option><option value="v6">仅 IPv6</option></select></label>
     <div class="form-help" id="node-dns-preview" role="status" aria-live="polite"></div>
-    <div class="form-help">监听地址族跟随 DNS 发布：IPv4、IPv6 或双栈。尚无可发布地址时会等待 Agent 上报，不会先占用两族端口。Agent 仅提供 TLS/HTTPS，所有调度站点共用此端口并按域名区分。</div>
+    ${nodeIconControls()}
+    <div class="form-help">Agent 仅提供 TLS/HTTPS，所有调度站点共用此端口并按域名区分。</div>
     ${editing ? '<label class="fleet-form-check"><input id="node-enabled" type="checkbox" checked> 启用节点</label>' : '<label>控制器地址<input class="form-input" id="node-controller" type="url" required></label>'}
     </fieldset>
-    <fieldset><legend>流量额度</legend><div class="fleet-form-grid"><label>流量上限（GiB，0 为不限）<input class="form-input" id="node-quota" type="number" min="0" step="0.01" value="${node ? (Number(node.traffic_quota) / 1073741824).toFixed(2) : '0'}"></label><label>计费方式<select class="form-input" id="node-billing"><option value="outbound">上行</option><option value="bidirectional">上下行</option></select></label></div></fieldset>
-    <details><summary>重置周期与高级设置</summary><div>
-      <div class="fleet-form-grid"><label>重置日<input class="form-input" id="node-reset" type="number" min="0" max="31" value="${node ? node.reset_day : 1}"></label><label>优先级<input class="form-input" id="node-priority" type="number" min="0" max="1000" value="${node ? node.priority : 100}"></label></div>
-      <div class="form-help">重置日 0 表示不自动重置，上限为累计值。额度耗尽后不会自动恢复；可调整上限或改回每月重置。</div>
-      ${editing ? `<label>流量校正（GiB，可正负）<input class="form-input" id="node-offset" type="number" step="0.01" value="${(Number(node.traffic_manual_offset_bytes || 0) / 1073741824).toFixed(2)}"></label><div class="form-help">校正值叠加在周期用量上，后续 Agent 上报不会覆盖。</div>` : ''}
+    <fieldset><legend>流量额度与网卡</legend><div class="fleet-form-grid"><label>流量上限（GiB，0 不限）<input class="form-input" id="node-quota" type="number" min="0" step="0.01" value="${node ? (Number(node.traffic_quota || 0) / 1073741824).toFixed(2) : '0'}"></label><label>计费方式<select class="form-input" id="node-billing"><option value="outbound">单向出站 (TX)</option><option value="bidirectional">双向 (RX+TX)</option><option value="inbound">单向入站 (RX)</option><option value="max">取大 max(RX,TX)</option></select></label></div>
+    <div class="fleet-nic-selector"><label>计费网卡<select class="form-input" id="node-billing-iface-mode"><option value="auto">自动识别物理网卡</option><option value="manual">手动指定网卡</option></select></label>
+    <div id="node-billing-iface-manual" class="fleet-nic-manual-box" ${initialBillingIfaces.length ? '' : 'hidden'}>${ifaceChecksHTML}<label>补充网卡名（可选）<input class="form-input console-mono" id="node-billing-iface-custom" maxlength="128" autocomplete="off" spellcheck="false" placeholder="逗号分隔，如 eth0,eth1" value=""></label></div></div></fieldset>
+    <details><summary>重置周期与账单校准</summary><div>
+      <div class="fleet-form-grid"><label>重置日（0 不重置）<input class="form-input" id="node-reset" type="number" min="0" max="31" value="${node ? node.reset_day : 1}"></label><label>节点优先级<input class="form-input" id="node-priority" type="number" min="0" max="1000" value="${node ? node.priority : 100}"></label></div>
+      <div class="form-help">重置日 0 为不重置；切换计费网卡不中断连接。</div>
+      ${editing ? `<div class="fleet-form-grid"><label>已用量校准（GiB）<input class="form-input" id="node-calibrate-used" type="number" min="0" step="0.01" placeholder="当前 ${(Number(node.traffic_used || 0) / 1073741824).toFixed(2)}"></label><label>手动偏移（GiB）<input class="form-input" id="node-offset" type="number" step="0.01" value="${(Number(node.traffic_manual_offset_bytes || 0) / 1073741824).toFixed(2)}"></label></div>` : ''}
       <label>兼容地址<input class="form-input" id="node-address" maxlength="255" value="${esc(node ? node.address : '')}" placeholder="可留空"></label>
-      <div class="form-help">Agent 地址上报仅填充空白地址，人工填写的地址不会被覆盖。</div>
+      <div class="form-help">Agent 仅补全空白地址，不覆盖手动填写值。</div>
     </div></details>
   </form>`;
   document.getElementById('node-billing').value = node ? node.billing_mode : 'outbound';
   document.getElementById('node-dns-publish').value = initialDNSPublish;
+  const ifaceModeSelect = document.getElementById('node-billing-iface-mode');
+  const ifaceManualBox = document.getElementById('node-billing-iface-manual');
+  if (ifaceModeSelect) {
+    ifaceModeSelect.value = initialBillingIfaces.length ? 'manual' : 'auto';
+    ifaceModeSelect.onchange = () => {
+      if (ifaceManualBox) ifaceManualBox.hidden = ifaceModeSelect.value !== 'manual';
+    };
+  }
   const refreshDNSPreview = () => {
     const v4 = document.getElementById('node-address-v4').value.trim();
     const v6 = document.getElementById('node-address-v6').value.trim();
@@ -463,12 +782,13 @@ function openNodeForm(node) {
   else document.getElementById('node-controller').value = location.origin;
   document.getElementById('modal-footer').innerHTML = '<button type="button" class="console-button" id="node-form-cancel">取消</button><button type="submit" form="node-form" class="console-button is-primary" id="node-form-save">保存节点</button>';
   openModal({ closeOnBackdrop: false, modalClass: 'fleet-modal', intent: modalIntent });
+  const iconSelection = bindNodeIconControls(node, modalIntent);
   focusFleetModal('node-name');
   document.getElementById('node-form-cancel').onclick = closeModal;
   let saving = false;
   document.getElementById('node-form').onsubmit = async event => {
     event.preventDefault();
-    if (saving) return;
+    if (saving || iconSelection.uploading) return;
     refreshDNSPreview();
     const nextV4 = v4Input.value.trim();
     const nextV6 = v6Input.value.trim();
@@ -482,7 +802,47 @@ function openNodeForm(node) {
         nextLegacy = '';
       }
     }
-    const payload = { name: document.getElementById('node-name').value.trim(), address: nextLegacy, address_v4: nextV4, address_v6: nextV6, dns_publish: document.getElementById('node-dns-publish').value, port: Number(document.getElementById('node-port').value), traffic_quota: Math.round(Number(document.getElementById('node-quota').value || 0) * 1073741824), reset_day: Number(document.getElementById('node-reset').value), billing_mode: document.getElementById('node-billing').value, priority: Number(document.getElementById('node-priority').value), traffic_manual_offset_bytes: Math.round(Number(document.getElementById('node-offset')?.value || 0) * 1073741824) };
+    let selectedBillingIfaces = [];
+    if (document.getElementById('node-billing-iface-mode')?.value === 'manual') {
+      const checked = Array.from(document.querySelectorAll('input[name="node-billing-iface"]:checked')).map(el => el.value.trim()).filter(Boolean);
+      const customRaw = String(document.getElementById('node-billing-iface-custom')?.value || '').split(',').map(v => v.trim()).filter(Boolean);
+      selectedBillingIfaces = Array.from(new Set([...checked, ...customRaw]));
+    }
+    const quotaGiB = Number(document.getElementById('node-quota').value || 0);
+    const offsetGiB = Number(document.getElementById('node-offset')?.value || 0);
+    if (!Number.isFinite(quotaGiB) || quotaGiB < 0) {
+      Toast.error('流量上限必须为非负数字');
+      return;
+    }
+    if (!Number.isFinite(offsetGiB)) {
+      Toast.error('手动偏移必须为有效数字');
+      return;
+    }
+    const payload = {
+      name: document.getElementById('node-name').value.trim(),
+      address: nextLegacy,
+      icon_name: iconSelection.name,
+      icon_url: iconSelection.url,
+      address_v4: nextV4,
+      address_v6: nextV6,
+      dns_publish: document.getElementById('node-dns-publish').value,
+      port: Number(document.getElementById('node-port').value),
+      traffic_quota: Math.round(quotaGiB * 1073741824),
+      reset_day: Number(document.getElementById('node-reset').value),
+      billing_mode: document.getElementById('node-billing').value,
+      billing_interfaces: selectedBillingIfaces,
+      priority: Number(document.getElementById('node-priority').value),
+      traffic_manual_offset_bytes: Math.round(offsetGiB * 1073741824),
+    };
+    const calibrateInput = document.getElementById('node-calibrate-used');
+    if (calibrateInput && String(calibrateInput.value || '').trim() !== '') {
+      const calGiB = Number(calibrateInput.value);
+      if (!Number.isFinite(calGiB) || calGiB < 0) {
+        Toast.error('校准已用量必须为非负数字');
+        return;
+      }
+      payload.calibrated_used_bytes = Math.round(calGiB * 1073741824);
+    }
     const generation = nodesPageGeneration;
     const button = document.getElementById('node-form-save');
     saving = true;
@@ -531,6 +891,7 @@ async function handleNodeAction(event) {
     return;
   }
   if (nodeActionPending.has(id)) return;
+  if (button.dataset.action === 'icon') return openNodeIconModal(node);
   if (button.dataset.action === 'edit') return openNodeForm(node);
   if (button.dataset.action === 'delete') {
     if (!confirm(`确认删除节点“${node.name}”并自动卸载 Agent？主控会先清理该节点的 DNS，再让 Linux systemd/OpenRC Agent 停服并删除自身文件。离线节点会保留为待卸载状态；不会修改 Nginx、Caddy、Xray 或其他业务。`)) return;
@@ -689,8 +1050,11 @@ function renderSiteSchedules() {
         : savedEnabled
           ? `期望 ${esc(site.desired_node_name || nodeName(site.desired_node_id))} · 生效 ${appliedNodeName}${site.applied_node_port ? ` :${esc(site.applied_node_port)}` : ''} · DNS ${esc(site.dns_status || 'disabled')}`
           : site.site_enabled === false ? '站点已停用 · 节点调度未启用' : '主控模式 · 节点调度未启用';
+    const siteAvatarHTML = typeof renderSiteIcon === 'function'
+      ? renderSiteIcon({ name: site.site_name, icon_name: site.site_icon_name, icon_url: site.site_icon_url }, 'route-site-icon')
+      : `<span class="site-icon route-site-icon" aria-hidden="true"><span class="site-icon-fallback">${esc(String(site.site_name || '?').trim().slice(0, 1) || '?')}</span></span>`;
     return `<article class="node-site-row route-row" data-site-id="${id}">
-      <div class="route-summary"><div class="route-identity"><strong>${esc(site.site_name)}</strong><span class="console-mono">${esc(site.public_host || '未配置域名')}</span></div><div class="route-destination"><strong>${routeDestination}</strong>${!cleanupPending && savedEnabled && site.site_enabled !== false && Number(site.desired_node_id) !== Number(site.applied_node_id) ? `<small>正在切换至 ${esc(site.desired_node_name || nodeName(site.desired_node_id))}</small>` : ''}</div><span class="route-policy">${routePolicy}</span><span class="console-status route-state is-${tone}" data-role="site-state" aria-label="${esc(stateLabel)}">${compactStatus}</span><button type="button" class="console-button route-edit-button" data-action="edit-site" aria-expanded="${open}" aria-controls="site-editor-${id}">${open ? '收起' : '调整'}</button></div>
+      <div class="route-summary"><div class="route-identity">${siteAvatarHTML}<div class="route-identity-text"><strong>${esc(site.site_name)}</strong><span class="console-mono">${esc(site.public_host || '未配置域名')}</span></div></div><div class="route-destination"><strong>${routeDestination}</strong>${!cleanupPending && savedEnabled && site.site_enabled !== false && Number(site.desired_node_id) !== Number(site.applied_node_id) ? `<small>正在切换至 ${esc(site.desired_node_name || nodeName(site.desired_node_id))}</small>` : ''}</div><span class="route-policy">${routePolicy}</span><span class="console-status route-state is-${tone}" data-role="site-state" aria-label="${esc(stateLabel)}">${compactStatus}</span><button type="button" class="console-button route-edit-button" data-action="edit-site" aria-expanded="${open}" aria-controls="site-editor-${id}">${open ? '收起' : '调整'}</button></div>
       <div class="route-editor" id="site-editor-${id}" ${open ? '' : 'hidden'}>
         <div class="route-editor-heading"><strong>调整 ${esc(site.site_name)} 的访问出口</strong><span class="console-muted">保存后生效</span></div>
         <div class="route-editor-fields">
@@ -703,6 +1067,7 @@ function renderSiteSchedules() {
       </div>
     </article>`;
   }).join('');
+  if (typeof bindSiteIconFallbacks === 'function') bindSiteIconFallbacks(container);
 }
 
 function refreshSiteScheduleRowState(row) {
@@ -951,16 +1316,15 @@ function renderNodes() {
   loadNodes();
   nodesRefreshTimer = setInterval(() => {
     if (Router.current !== 'nodes') return;
-    if (typeof meridianIsPageHidden === 'function' && meridianIsPageHidden()) return;
-    if (Date.now() < nodesBackoffUntilMS) return;
+    if (nodesPollingPaused() || Date.now() < nodesBackoffUntilMS) return;
     void loadNodes(false, { background: true });
   }, 5000);
   if (nodesVisibilityUnsub) nodesVisibilityUnsub();
-  nodesVisibilityUnsub = typeof meridianOnPageVisible === 'function'
-    ? meridianOnPageVisible(() => {
+  nodesVisibilityUnsub = typeof meridianOnPollingResume === 'function'
+    ? meridianOnPollingResume(() => {
       if (Router.current !== 'nodes') return;
       nodesBackoffUntilMS = 0;
       void loadNodes(false, { background: true });
-    })
+    }, { editing: nodesEditorActive })
     : null;
 }

@@ -144,3 +144,25 @@ func edgeCounter(interfaceName, name string) (int64, error) {
 func edgeCounterEpoch(interfaceName string) string {
 	return windowsBootTimestampID() + ":" + interfaceName
 }
+
+func edgeCollectBillingCounters(selected []string) (label string, active []string, epoch string, rxBytes, txBytes int64, err error) {
+	// The Windows source exposes an aggregate only. Never treat it as a
+	// reading of an explicitly selected subset of adapters.
+	if len(selected) != 0 {
+		return nicUnavailable, nil, edgeCounterEpoch(nicUnavailable), 0, 0, nil
+	}
+	iface := edgeDefaultInterface()
+	rx, rxErr := edgeCounter(iface, "rx_bytes")
+	if rxErr != nil {
+		return "", nil, "", 0, 0, rxErr
+	}
+	tx, txErr := edgeCounter(iface, "tx_bytes")
+	if txErr != nil {
+		return "", nil, "", 0, 0, txErr
+	}
+	return iface, []string{iface}, edgeCounterEpoch(iface), rx, tx, nil
+}
+
+func edgeDetectNetworkScope(_ []string) string {
+	return "host"
+}

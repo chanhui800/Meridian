@@ -71,6 +71,9 @@ var backupAllowedEntries = map[string]int64{
 }
 
 func backupEntryLimit(name string) (int64, bool) {
+	if _, ok := backupIconName(name); ok {
+		return maxNodeIconBytes, true
+	}
 	if limit, ok := backupAllowedEntries[name]; ok {
 		return limit, true
 	}
@@ -118,8 +121,9 @@ type restoreAppliedState struct {
 }
 
 type restoreMarker struct {
-	Files      []string `json:"files"`
-	IncludeTLS *bool    `json:"include_tls,omitempty"`
+	CreatedIcons []string `json:"created_icons,omitempty"`
+	Files        []string `json:"files"`
+	IncludeTLS   *bool    `json:"include_tls,omitempty"`
 }
 
 type backupPanelSettings struct {
@@ -826,6 +830,16 @@ func (a *App) buildBackupToFile(password string, includeTLS bool) (builtBackupFi
 			a.db.nodeTLSMutationMu.Unlock()
 		}
 	}()
+	if a == nil || a.db == nil {
+		return builtBackupFile{}, errors.New("database unavailable")
+	}
+	a.db.nodeIconMu.Lock()
+	iconsLocked := true
+	defer func() {
+		if iconsLocked {
+			a.db.nodeIconMu.Unlock()
+		}
+	}()
 	snapshot, cleanup, err := a.databaseSnapshot()
 	if err != nil {
 		return builtBackupFile{}, err
@@ -870,6 +884,11 @@ func (a *App) buildBackupToFile(password string, includeTLS bool) (builtBackupFi
 	if err := addBackupEntry(zipWriter, &files, &expandedSize, backupDatabaseEntry, snapshot); err != nil {
 		return builtBackupFile{}, err
 	}
+	if err := archiveNodeIcons(zipWriter, &files, &expandedSize, snapshot, a.dbPath); err != nil {
+		return builtBackupFile{}, err
+	}
+	a.db.nodeIconMu.Unlock()
+	iconsLocked = false
 	if includeTLS {
 		tlsDir := tlsStateDir(a.dbPath)
 		// The archived database is the authority for whether panel TLS is
@@ -1057,6 +1076,7 @@ type backupArchiveInspection struct {
 	ExpandedBytes int64
 	DatabaseBytes int64
 	TLSBytes      int64
+	IconBytes     int64
 }
 
 func inspectBackupArchiveFile(path string) (backupArchiveInspection, error) {
@@ -1104,6 +1124,9 @@ func inspectBackupArchiveFile(path string) (backupArchiveInspection, error) {
 		}
 		if strings.HasPrefix(archiveEntry.Name, "tls/") {
 			result.TLSBytes += int64(archiveEntry.UncompressedSize64)
+		}
+		if _, ok := backupIconName(archiveEntry.Name); ok {
+			result.IconBytes += int64(archiveEntry.UncompressedSize64)
 		}
 		if archiveEntry.Name == backupManifestEntry {
 			manifestFile = archiveEntry
@@ -1319,7 +1342,7 @@ func ensureRestoreDiskSpace(dbPath string, entries map[string]string) error {
 		return err
 	}
 	for name, path := range entries {
-		if !strings.HasPrefix(name, "tls/") {
+		if _, icon := backupIconName(name); !icon && !strings.HasPrefix(name, "tls/") {
 			continue
 		}
 		if info, err := os.Stat(path); err == nil {
@@ -1359,7 +1382,7 @@ func ensureRestoreDiskSpaceInspection(dbPath string, inspection backupArchiveIns
 	if encryptedBytes < 0 || plainBytes < 0 {
 		return errors.New("备份大小无效")
 	}
-	required := inspection.DatabaseBytes*2 + currentDB + inspection.TLSBytes*2 + encryptedBytes + plainBytes + (64 << 20)
+	required := inspection.DatabaseBytes*2 + currentDB + inspection.TLSBytes*2 + inspection.IconBytes*3 + encryptedBytes + plainBytes + (64 << 20)
 	return ensureDiskSpace(filepath.Dir(dbPath), required)
 }
 
@@ -2158,6 +2181,9 @@ func writeRestorePendingFromPaths(dbPath string, manifest backupManifest, entrie
 		return 0, fmt.Errorf("迁移站点入口配置: %w", err)
 	}
 	if err := reencryptRestoredSecrets(databasePath, oldJWT, oldHeaderKey, targetJWT, targetHeaderKey); err != nil {
+		return 0, err
+	}
+	if err := stageNodeIcons(tmp, databasePath, entries, schemaVersion); err != nil {
 		return 0, err
 	}
 	if err := validateSQLiteBackup(databasePath); err != nil {
@@ -2986,6 +3012,14 @@ func applyPendingRestore(dbPath string) (*restoreAppliedState, error) {
 	}
 	// Persist the scope before the first destructive action. If startup is
 	// interrupted later, automatic rollback must know whether TLS participated.
+	marker.CreatedIcons, err = planNodeIconRestore(dbPath, pending, marker.Files)
+	if err != nil {
+		return nil, err
+	}
+	markerData, err = json.Marshal(marker)
+	if err != nil {
+		return nil, err
+	}
 	if err := writePrivateFileAtomic(filepath.Join(rollback, "restore.json"), markerData); err != nil { // #nosec G703 G304 -- rollback is the fixed restore directory.
 		return nil, err
 	}
@@ -3004,6 +3038,11 @@ func applyPendingRestore(dbPath string) (*restoreAppliedState, error) {
 	// marker authorize rollback. Failures before this point leave the live DB
 	// and TLS namespace untouched.
 	rollbackReady = true
+	for _, name := range marker.CreatedIcons {
+		if err := copyPrivateFile(filepath.Join(pending, "node-icons", name), filepath.Join(filepath.Dir(dbPath), "node-icons", name)); err != nil {
+			return nil, err
+		}
+	}
 	if markerIncludesTLS(marker) {
 		if err := replaceTLSNamespaceWithPending(dbPath); err != nil {
 			return nil, err
@@ -3101,6 +3140,9 @@ func rollbackRestoreFiles(dbPath, rollback string) error {
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
+	}
+	if err := rollbackNewNodeIcons(dbPath, rollback); err != nil {
+		return err
 	}
 	// Copy-based restore: os.Rename would consume the only rollback snapshot,
 	// so a failure after the first rename would leave the deployment with a
@@ -3399,6 +3441,10 @@ func (a *App) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 	}
 	a.backupMu.Lock()
 	defer a.backupMu.Unlock()
+	if trial, trialErr := schemaTrialVersion(a.dbPath); trialErr != nil || trial != 0 || a.systemUpdateInProgress.Load() {
+		a.jsonErr(w, http.StatusConflict, "正在验证升级，请待验证完成后再恢复备份")
+		return
+	}
 	entriesDir := filepath.Join(restoreTemp, "entries")
 	manifest, entries, err := parseBackupArchiveFileToPaths(plainPath, entriesDir)
 	if err != nil {

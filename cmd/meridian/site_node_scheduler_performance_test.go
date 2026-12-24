@@ -106,7 +106,7 @@ func newSchedulerDNSFixture(t *testing.T, dual bool) *schedulerDNSFixture {
 		args []any
 	}{
 		{"UPDATE sites SET enabled=1 WHERE id=?", []any{site.ID}},
-		{"UPDATE control_nodes SET desired_config_hash='fixture-hash',applied_config_hash='fixture-hash' WHERE id=?", []any{node.ID}},
+		{"UPDATE control_nodes SET desired_config_hash='fixture-hash',applied_config_hash='fixture-hash',last_seen_at_ms=? WHERE id=?", []any{now.UnixMilli(), node.ID}},
 		{`UPDATE site_node_schedules SET desired_node_id=?,applied_node_id=?,dns_status='active',config_hash='fixture-hash',config_pending_since_ms=0,cf_zone_id='zone-1',cf_record_id='record-a',cf_record_type='A',applied_address='203.0.113.5' WHERE site_id=?`, []any{node.ID, node.ID, site.ID}},
 	} {
 		if _, err := app.db.db.Exec(statement.sql, statement.args...); err != nil {
@@ -262,6 +262,15 @@ func (f *schedulerDNSFixture) reconcile(at time.Time) error {
 		return err
 	}
 	return f.app.reconcileOneSiteScheduleWithProbeLocked(context.Background(), schedule, at, f.probe)
+}
+
+// Tests that advance the scheduler clock beyond the heartbeat window must
+// explicitly simulate a recent report from a still-online node.
+func (f *schedulerDNSFixture) heartbeat(t *testing.T, at time.Time) {
+	t.Helper()
+	if _, err := f.app.db.db.Exec("UPDATE control_nodes SET last_seen_at_ms=? WHERE id=?", at.UnixMilli(), f.node.ID); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestSiteDNSPrimaryRecordFamilySwitchPromotesTrackedTargetFamily(t *testing.T) {
@@ -481,6 +490,7 @@ func TestSiteDNSFamilySwitchFromIPv6ToIPv4OrAuto(t *testing.T) {
 				if secondaryCount != wantIPv6 {
 					t.Fatalf("reverse family switch secondary ledger count=%d, want %d", secondaryCount, wantIPv6)
 				}
+				f.heartbeat(t, f.now.Add(45*time.Second))
 				if err := f.reconcile(f.now.Add(45 * time.Second)); err != nil {
 					t.Fatalf("repeat stable reverse family switch: %v", err)
 				}
@@ -640,6 +650,7 @@ func TestSiteDNSMaintenanceSkipsStableWritesButProbesEveryRound(t *testing.T) {
 			if f.gets.Load() != families || f.puts.Load() != 0 || f.posts.Load() != 0 || f.probes.Load() != families*3 {
 				t.Fatalf("steady maintenance GET/PUT/POST/probes=%d/%d/%d/%d", f.gets.Load(), f.puts.Load(), f.posts.Load(), f.probes.Load())
 			}
+			f.heartbeat(t, f.now.Add(5*time.Minute))
 			if err := f.reconcile(f.now.Add(5 * time.Minute)); err != nil {
 				t.Fatal(err)
 			}
@@ -718,6 +729,7 @@ func TestSiteDNSMaintenanceOwnershipAndUnhealthyProbeRemainFailClosed(t *testing
 			if unhealthy {
 				checkAt = f.now.Add(15 * time.Second)
 			}
+			f.heartbeat(t, checkAt)
 			if err := f.reconcile(checkAt); err == nil {
 				t.Fatal("readiness/ownership failure was hidden by maintenance cache")
 			}

@@ -10,8 +10,8 @@ COPY . .
 ARG VERSION=dev
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="-s -w -X main.appVersion=${VERSION} -X main.buildMode=agent" -o meridian-agent-linux-amd64 ./cmd/meridian && \
-    CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags="-s -w -X main.appVersion=${VERSION} -X main.buildMode=agent" -o meridian-agent-linux-arm64 ./cmd/meridian
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags agent -trimpath -buildvcs=false -ldflags="-s -w -X main.appVersion=${VERSION} -X main.buildMode=agent" -o meridian-agent-linux-amd64 ./cmd/meridian && \
+    CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -tags agent -trimpath -buildvcs=false -ldflags="-s -w -X main.appVersion=${VERSION} -X main.buildMode=agent" -o meridian-agent-linux-arm64 ./cmd/meridian
 
 # Cross-compile on the native builder; never compile Go under QEMU. These
 # arguments are declared after the shared Agent build so both image platforms

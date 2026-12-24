@@ -198,13 +198,16 @@ type dynamicAuthorityEntry struct {
 }
 
 type dynamicCapabilityEntry struct {
-	expiresAt   time.Time
-	lastUsed    time.Time
-	token       string
-	cacheKey    string
-	pendingUses int
-	published   bool
-	reservation *dynamicAuthorityReservation
+	expiresAt time.Time
+	lastUsed  time.Time
+	// Only entries published by the same static HLS playlist share this
+	// activity clock. It is protected by dynamicPlaybackState.mu.
+	playlistLastUsed *time.Time
+	token            string
+	cacheKey         string
+	pendingUses      int
+	published        bool
+	reservation      *dynamicAuthorityReservation
 }
 
 type dynamicLearnedPlaybackPath struct {
@@ -213,11 +216,17 @@ type dynamicLearnedPlaybackPath struct {
 }
 
 type dynamicRuntime struct {
+	*dynamicRuntimeBudget
+	resolver    dynamicIPResolver
+	selfTargets dynamicSelfTargetPolicyState
+}
+
+// All generations of one Agent consume the same budgets. Resolvers, destination
+// policies and transport pools still belong to the generation that built them.
+type dynamicRuntimeBudget struct {
 	dnsWorkers           chan struct{}
 	streams              chan struct{}
 	parses               chan struct{}
-	resolver             dynamicIPResolver
-	selfTargets          dynamicSelfTargetPolicyState
 	transportPoolEntries atomic.Int64
 
 	mu                  sync.Mutex
@@ -231,14 +240,14 @@ type dynamicRuntime struct {
 }
 
 func newDynamicRuntime() *dynamicRuntime {
-	runtime := &dynamicRuntime{
+	budget := &dynamicRuntimeBudget{
 		dnsWorkers:  make(chan struct{}, globalDynamicMaxDNSWorkers),
 		streams:     make(chan struct{}, globalDynamicMaxStreams),
 		parses:      make(chan struct{}, globalDynamicMaxConcurrentParses),
-		resolver:    net.DefaultResolver,
 		authorities: make(map[string]int),
 		states:      make(map[*dynamicSiteState]struct{}),
 	}
+	runtime := &dynamicRuntime{dynamicRuntimeBudget: budget, resolver: net.DefaultResolver}
 	runtime.selfTargets.runtime = runtime
 	return runtime
 }
@@ -275,7 +284,9 @@ func (s *dynamicSelfTargetPolicyState) Store(policy *dynamicSelfTargetPolicy) {
 	s.runtime.mu.Lock()
 	pools := make([]*dynamicTransportPool, 0, len(s.runtime.states))
 	for state := range s.runtime.states {
-		pools = append(pools, state.transports)
+		if state.runtime == s.runtime {
+			pools = append(pools, state.transports)
+		}
 	}
 	s.runtime.mu.Unlock()
 	for _, pool := range pools {
@@ -284,40 +295,58 @@ func (s *dynamicSelfTargetPolicyState) Store(policy *dynamicSelfTargetPolicy) {
 }
 
 type dynamicSiteState struct {
-	runtime    *dynamicRuntime
-	limits     DynamicProfileLimits
-	streams    chan struct{}
-	parses     chan struct{}
-	transports *dynamicTransportPool
-	closed     atomic.Bool
+	*dynamicPlaybackState
+	runtime     *dynamicRuntime
+	limits      DynamicProfileLimits
+	transports  *dynamicTransportPool
+	closed      atomic.Bool
+	closeOnce   sync.Once
+	authorities map[string]*dynamicAuthorityEntry
+}
 
+// A manifest can finish on a draining generation after the new handler is
+// live. Share its registration table, including provisional uses, rather than
+// taking a one-time copy at cutover. Lock order remains budget.mu then mu.
+type dynamicPlaybackState struct {
 	mu                   sync.Mutex
-	authorities          map[string]*dynamicAuthorityEntry
+	owners               int
+	streams              chan struct{}
+	parses               chan struct{}
 	capabilities         map[[sha256.Size]byte]dynamicCapabilityEntry
 	capabilityByTarget   map[string]string
 	capabilityMemory     int64
 	learnedPlaybackPaths map[string]dynamicLearnedPlaybackPath
 	newAuthorities       []time.Time
 	parseMemory          int64
-	closeOnce            sync.Once
 }
 
 func newDynamicSiteState(runtime *dynamicRuntime, limits DynamicProfileLimits) *dynamicSiteState {
+	return newDynamicSiteStateForReload(runtime, limits, nil)
+}
+
+func newDynamicSiteStateForReload(runtime *dynamicRuntime, limits DynamicProfileLimits, previous *dynamicSiteState) *dynamicSiteState {
 	if runtime == nil {
 		return nil
 	}
 	state := &dynamicSiteState{
-		runtime:              runtime,
-		limits:               limits,
-		streams:              make(chan struct{}, limits.MaxStreams),
-		parses:               make(chan struct{}, globalDynamicMaxSiteConcurrentParses),
-		authorities:          make(map[string]*dynamicAuthorityEntry),
-		capabilities:         make(map[[sha256.Size]byte]dynamicCapabilityEntry),
-		capabilityByTarget:   make(map[string]string),
-		learnedPlaybackPaths: make(map[string]dynamicLearnedPlaybackPath),
-		transports:           newDynamicTransportPool(runtime, limits),
+		runtime:     runtime,
+		limits:      limits,
+		authorities: make(map[string]*dynamicAuthorityEntry),
+		transports:  newDynamicTransportPool(runtime, limits),
 	}
 	runtime.mu.Lock()
+	if previous != nil && previous.runtime.dynamicRuntimeBudget == runtime.dynamicRuntimeBudget && !previous.closed.Load() {
+		state.dynamicPlaybackState = previous.dynamicPlaybackState
+	} else {
+		state.dynamicPlaybackState = &dynamicPlaybackState{
+			streams:              make(chan struct{}, limits.MaxStreams),
+			parses:               make(chan struct{}, globalDynamicMaxSiteConcurrentParses),
+			capabilities:         make(map[[sha256.Size]byte]dynamicCapabilityEntry),
+			capabilityByTarget:   make(map[string]string),
+			learnedPlaybackPaths: make(map[string]dynamicLearnedPlaybackPath),
+		}
+	}
+	state.owners++
 	runtime.states[state] = struct{}{}
 	runtime.mu.Unlock()
 	return state
@@ -702,7 +731,11 @@ func dynamicCapabilityEntryMemory(token, cacheKey string) int64 {
 }
 
 func dynamicCapabilityEntryValid(entry dynamicCapabilityEntry, now time.Time, idleExpiry time.Duration) bool {
-	return entry.token != "" && now.Before(entry.expiresAt) && idleExpiry > 0 && now.Before(entry.lastUsed.Add(idleExpiry))
+	lastUsed := entry.lastUsed
+	if entry.playlistLastUsed != nil && entry.playlistLastUsed.After(lastUsed) {
+		lastUsed = *entry.playlistLastUsed
+	}
+	return entry.token != "" && now.Before(entry.expiresAt) && idleExpiry > 0 && now.Before(lastUsed.Add(idleExpiry))
 }
 
 func (s *dynamicSiteState) deleteCapabilityLocked(key [sha256.Size]byte, entry dynamicCapabilityEntry) {
@@ -744,7 +777,12 @@ func (r *dynamicRuntime) pruneCapabilitiesLocked(now time.Time) {
 		return
 	}
 	r.lastCapabilityPrune = now
+	seen := make(map[*dynamicPlaybackState]struct{})
 	for state := range r.states {
+		if _, ok := seen[state.dynamicPlaybackState]; ok {
+			continue
+		}
+		seen[state.dynamicPlaybackState] = struct{}{}
 		state.mu.Lock()
 		state.pruneCapabilitiesLocked(now)
 		state.mu.Unlock()
@@ -822,6 +860,10 @@ func (s *dynamicSiteState) registerCapability(token, cacheKey string, expiresAt,
 }
 
 func (s *dynamicSiteState) settleCapabilities(tokens []string, publish bool, now time.Time) bool {
+	return s.settlePlaybackCapabilities(tokens, publish, now, false)
+}
+
+func (s *dynamicSiteState) settlePlaybackCapabilities(tokens []string, publish bool, now time.Time, staticPlaylist bool) bool {
 	if len(tokens) == 0 {
 		return true
 	}
@@ -848,6 +890,12 @@ func (s *dynamicSiteState) settleCapabilities(tokens []string, publish bool, now
 			valid = false
 		}
 	}
+	// Attach the clock only on a successful publication. Failed parses, rejected
+	// requests and rollbacks must never renew an existing playlist.
+	var playlistLastUsed *time.Time
+	if publish && valid && staticPlaylist {
+		playlistLastUsed = &now
+	}
 	for key, count := range counts {
 		entry, exists := s.capabilities[key]
 		if !exists || entry.pendingUses < count {
@@ -856,6 +904,9 @@ func (s *dynamicSiteState) settleCapabilities(tokens []string, publish bool, now
 		entry.pendingUses -= count
 		if publish && valid {
 			entry.published = true
+			if playlistLastUsed != nil {
+				entry.playlistLastUsed = playlistLastUsed
+			}
 			if entry.reservation != nil {
 				entry.reservation.finishLocked(true)
 				entry.reservation = nil
@@ -916,6 +967,9 @@ func (s *dynamicSiteState) useCapability(token string, now time.Time) bool {
 		return false
 	}
 	entry.lastUsed = now
+	if entry.playlistLastUsed != nil && now.After(*entry.playlistLastUsed) {
+		*entry.playlistLastUsed = now
+	}
 	s.capabilities[key] = entry
 	return true
 }

@@ -31,7 +31,9 @@ function settingsHarness() {
       setAttribute() {},
       addEventListener(name, listener) { if (!listeners.has(name)) listeners.set(name, []); listeners.get(name).push(listener); },
       dispatch(name) { for (const listener of listeners.get(name) || []) listener({ target: this }); },
-      closest() { return null; },
+      closest(selector) {
+        return selector === '#host-traffic-section' && this.id.startsWith('host-traffic-') ? elements.get('host-traffic-section') : null;
+      },
       querySelector(selector) {
         if (selector.startsWith('#')) return elements.get(selector.slice(1)) || null;
         return this.children.find(child => child.classList.contains(selector.slice(1))) || null;
@@ -103,6 +105,62 @@ function settingsHarness() {
 }
 
 const flush = async () => { for (let index = 0; index < 5; index++) await Promise.resolve(); };
+
+test('host billing preserves drafts across unrelated saves and ignores stale reads after a billing save', async () => {
+  const h = settingsHarness();
+  const api = h.sandbox.API;
+  const field = 'host-traffic-quota';
+  const quota = () => Number(h.input(field).value);
+  const state = val => ({ traffic_quota: val * 1073741824, billing_mode: 'outbound', reset_day: 1 });
+  api.getHostTraffic = async () => state(12);
+  await h.sandbox.loadAppliedSystemSettings();
+  h.sandbox.renderGlobalSettings();
+  await flush();
+  assert.equal(quota(), 12);
+  h.edit(field, 66);
+  h.edit('host-traffic-calibrate', '0');
+  h.chooseSection('logs');
+  h.chooseSection('system-ui');
+  assert.equal(quota(), 66);
+  h.edit(field, 77);
+  await h.input('settings-save').onclick();
+  assert.equal(quota(), 77);
+  assert.equal(h.input('host-traffic-calibrate').value, '0');
+  const write = deferred();
+  api.saveHostTraffic = payload => {
+    assert.equal(payload.calibrated_used_bytes, 0);
+    assert.equal(payload.traffic_quota, 88 * 1073741824);
+    return write.promise;
+  };
+  h.edit(field, 88);
+  const saved = h.input('host-traffic-save').onclick();
+  h.edit(field, 99);
+  write.resolve(state(88));
+  await saved;
+  assert.equal(quota(), 99);
+  assert.equal(h.input('host-traffic-calibrate').value, '');
+  const read = deferred();
+  api.getHostTraffic = () => read.promise;
+  const pending = h.sandbox.loadGlobalSettings(h.page);
+  api.saveHostTraffic = async () => state(111);
+  h.edit(field, 111);
+  await h.input('host-traffic-save').onclick();
+  assert.equal(quota(), 111);
+  read.resolve(state(12));
+  await pending;
+  assert.equal(quota(), 111);
+});
+
+test('unavailable host interface reports paused billing while keeping a missing selection removable', () => {
+  const { sandbox } = settingsHarness();
+  const panel = sandbox.renderHostTrafficPanel({
+    interface_name: 'unavailable', billing_interfaces: ['eth7'], available_interfaces: [{ name: 'eth0' }],
+  });
+  assert.match(panel, /网卡不可用，计费暂停/);
+  assert.match(panel, /value="eth7" checked/);
+  assert.match(panel, /value="eth0"/);
+  assert.doesNotMatch(panel, /unavailable/);
+});
 
 test('a delayed settings read cannot undo a successful save or leak its old UI value into a logs save', async () => {
   const h = settingsHarness(), pending = deferred();

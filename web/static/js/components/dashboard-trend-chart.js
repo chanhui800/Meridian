@@ -396,8 +396,43 @@
     return trimmed;
   }
 
-  function buildSeriesDefinitions(metric, tokens) {
+  function buildSeriesDefinitions(metric, tokens, scope) {
+    const isNIC = scope === 'nic';
     if (metric === 'speed') {
+      if (isNIC) {
+        return [
+          {
+            key: 'download',
+            label: '网卡入站 (RX)',
+            color: tokens.downloadColor,
+            lineWidth: 2,
+            areaTopAlpha: tokens.isLight ? 0.18 : 0.22,
+            valueOf: point => (point && !point.nic_available ? null : Math.max(0, Number(point?.nic_download_bps) || 0)),
+          },
+          {
+            key: 'upload',
+            label: '网卡出站 (TX)',
+            color: tokens.uploadColor,
+            lineWidth: 1.75,
+            areaTopAlpha: tokens.isLight ? 0.10 : 0.14,
+            valueOf: point => (point && !point.nic_available ? null : Math.max(0, Number(point?.nic_upload_bps) || 0)),
+          },
+          {
+            key: 'meridian',
+            label: 'Meridian 代理',
+            color: tokens.trafficColor,
+            lineWidth: 1.5,
+            dashed: [5, 4],
+            areaTopAlpha: 0,
+            valueOf: point => {
+              if (point && point.nic_meridian_bps != null) {
+                return Math.max(0, Number(point.nic_meridian_bps) || 0);
+              }
+              return (point && point.speed_unavailable ? null : Math.max(0, (Number(point?.download_bps) || 0) + (Number(point?.upload_bps) || 0)));
+            },
+          },
+        ];
+      }
       return [
         {
           key: 'download',
@@ -421,11 +456,37 @@
       return [
         {
           key: 'requests',
-          label: '请求数',
+          label: isNIC ? '全站请求数' : '请求数',
           color: tokens.requestsColor,
           lineWidth: 2,
           areaTopAlpha: tokens.isLight ? 0.16 : 0.22,
           valueOf: point => Math.max(0, Number(point?.requests) || 0),
+        },
+      ];
+    }
+    if (isNIC) {
+      return [
+        {
+          key: 'traffic',
+          label: '整机网卡流量',
+          color: tokens.downloadColor,
+          lineWidth: 2,
+          areaTopAlpha: tokens.isLight ? 0.18 : 0.22,
+          valueOf: point => Math.max(0, Number(point?.nic_traffic_bytes) || 0),
+        },
+        {
+          key: 'meridian',
+          label: 'Meridian 代理',
+          color: tokens.trafficColor,
+          lineWidth: 1.5,
+          dashed: [5, 4],
+          areaTopAlpha: 0,
+          valueOf: point => {
+            if (point && point.nic_meridian_traffic_bytes != null) {
+              return Math.max(0, Number(point.nic_meridian_traffic_bytes) || 0);
+            }
+            return Math.max(0, Number(point?.traffic_bytes) || 0);
+          },
         },
       ];
     }
@@ -445,30 +506,74 @@
     const point = state.points[index];
     if (!point) return '';
     const metric = state.metric;
+    const isNIC = state.scope === 'nic';
     const headerTime = formatIntervalLabel(point, state.range, state.bucketSeconds);
     let rowsHTML = '';
     if (metric === 'speed') {
-      if (point.speed_unavailable) {
-        rowsHTML += `<div class="dtc-tip-row"><span class="dtc-tip-label">实时速度</span><span class="dtc-tip-val is-muted">暂不可用</span></div>`;
-      } else {
+      if (isNIC) {
+        if (!point.nic_available) {
+          rowsHTML += `<div class="dtc-tip-row"><span class="dtc-tip-label">整机网卡速率</span><span class="dtc-tip-val is-muted">暂不可用</span></div>`;
+        } else {
+          rowsHTML += `
+            <div class="dtc-tip-row">
+              <span class="dtc-tip-label"><i class="dtc-dot" style="background:${escapeHTML(state.tokens.downloadColor)}"></i>网卡入站 (RX)</span>
+              <span class="dtc-tip-val">${escapeHTML(formatBinaryValue(point.nic_download_bps, '/s'))}</span>
+            </div>
+            <div class="dtc-tip-row">
+              <span class="dtc-tip-label"><i class="dtc-dot" style="background:${escapeHTML(state.tokens.uploadColor)}"></i>网卡出站 (TX)</span>
+              <span class="dtc-tip-val">${escapeHTML(formatBinaryValue(point.nic_upload_bps, '/s'))}</span>
+            </div>`;
+        }
+        const meridianTotal = point.nic_meridian_bps != null
+          ? Math.max(0, Number(point.nic_meridian_bps) || 0)
+          : (Number(point.download_bps) || 0) + (Number(point.upload_bps) || 0);
         rowsHTML += `
           <div class="dtc-tip-row">
-            <span class="dtc-tip-label"><i class="dtc-dot" style="background:${escapeHTML(state.tokens.downloadColor)}"></i>下载</span>
-            <span class="dtc-tip-val">${escapeHTML(formatBinaryValue(point.download_bps, '/s'))}</span>
-          </div>
-          <div class="dtc-tip-row">
-            <span class="dtc-tip-label"><i class="dtc-dot" style="background:${escapeHTML(state.tokens.uploadColor)}"></i>上传</span>
-            <span class="dtc-tip-val">${escapeHTML(formatBinaryValue(point.upload_bps, '/s'))}</span>
+            <span class="dtc-tip-label"><i class="dtc-dot" style="background:${escapeHTML(state.tokens.trafficColor)}"></i>Meridian 代理</span>
+            <span class="dtc-tip-val">${escapeHTML(formatBinaryValue(meridianTotal, '/s'))}</span>
           </div>`;
-      }
-      if (Number(point.unavailable_sites || 0) > 0 && !point.speed_unavailable) {
-        rowsHTML += `<div class="dtc-tip-note">注：${Number(point.unavailable_sites)} 个节点采样暂不可用</div>`;
+      } else {
+        if (point.speed_unavailable) {
+          rowsHTML += `<div class="dtc-tip-row"><span class="dtc-tip-label">实时速度</span><span class="dtc-tip-val is-muted">暂不可用</span></div>`;
+        } else {
+          rowsHTML += `
+            <div class="dtc-tip-row">
+              <span class="dtc-tip-label"><i class="dtc-dot" style="background:${escapeHTML(state.tokens.downloadColor)}"></i>下载</span>
+              <span class="dtc-tip-val">${escapeHTML(formatBinaryValue(point.download_bps, '/s'))}</span>
+            </div>
+            <div class="dtc-tip-row">
+              <span class="dtc-tip-label"><i class="dtc-dot" style="background:${escapeHTML(state.tokens.uploadColor)}"></i>上传</span>
+              <span class="dtc-tip-val">${escapeHTML(formatBinaryValue(point.upload_bps, '/s'))}</span>
+            </div>`;
+        }
+        if (Number(point.unavailable_sites || 0) > 0 && !point.speed_unavailable) {
+          rowsHTML += `<div class="dtc-tip-note">注：${Number(point.unavailable_sites)} 个节点采样暂不可用</div>`;
+        }
       }
     } else if (metric === 'requests') {
       rowsHTML += `
         <div class="dtc-tip-row">
-          <span class="dtc-tip-label"><i class="dtc-dot" style="background:${escapeHTML(state.tokens.requestsColor)}"></i>请求数</span>
+          <span class="dtc-tip-label"><i class="dtc-dot" style="background:${escapeHTML(state.tokens.requestsColor)}"></i>${isNIC ? '全站请求数' : '请求数'}</span>
           <span class="dtc-tip-val">${escapeHTML(formatDetailedValue(point.requests, 'requests'))}</span>
+        </div>`;
+    } else if (isNIC) {
+      const nicTotal = Math.max(0, Number(point.nic_traffic_bytes) || 0);
+      const meridianTraffic = point.nic_meridian_traffic_bytes != null
+        ? Math.max(0, Number(point.nic_meridian_traffic_bytes) || 0)
+        : Math.max(0, Number(point.traffic_bytes) || 0);
+      const otherEst = Math.max(0, nicTotal - meridianTraffic);
+      rowsHTML += `
+        <div class="dtc-tip-row">
+          <span class="dtc-tip-label"><i class="dtc-dot" style="background:${escapeHTML(state.tokens.downloadColor)}"></i>整机网卡流量</span>
+          <span class="dtc-tip-val">${escapeHTML(formatBinaryValue(nicTotal, ''))}</span>
+        </div>
+        <div class="dtc-tip-row">
+          <span class="dtc-tip-label"><i class="dtc-dot" style="background:${escapeHTML(state.tokens.trafficColor)}"></i>Meridian 代理</span>
+          <span class="dtc-tip-val">${escapeHTML(formatBinaryValue(meridianTraffic, ''))}</span>
+        </div>
+        <div class="dtc-tip-subrow">
+          <span>RX ${escapeHTML(formatBinaryValue(point.nic_rx_bytes, ''))} · TX ${escapeHTML(formatBinaryValue(point.nic_tx_bytes, ''))}</span>
+          <span>其他约 ${escapeHTML(formatBinaryValue(otherEst, ''))}</span>
         </div>`;
     } else {
       rowsHTML += `
@@ -538,7 +643,9 @@
     const tooltipEl = container.querySelector('.dtc-tooltip');
     const emptyEl = container.querySelector('.dtc-empty');
 
+    const hiddenByView = new Map();
     const state = {
+      scope: 'proxy',
       metric: 'speed',
       range: 'realtime',
       bucketSeconds: 2,
@@ -565,6 +672,12 @@
       overlayRAF: 0,
       destroyed: false,
     };
+
+    function hiddenForView(scope = state.scope, metric = state.metric) {
+      const view = `${scope}:${metric}`;
+      if (!hiddenByView.has(view)) hiddenByView.set(view, new Set());
+      return hiddenByView.get(view);
+    }
 
     function syncCanvasSize(canvas, width, height, dpr) {
       if (!canvas) return false;
@@ -612,6 +725,9 @@
       ctx.setTransform(state.dpr, 0, 0, state.dpr, 0, 0);
       ctx.clearRect(0, 0, state.width, state.height);
 
+      const seriesDefs = buildSeriesDefinitions(state.metric, state.tokens, state.scope);
+      state.series = seriesDefs;
+      if (seriesDefs.every(s => state.hiddenSeries.has(s.key))) state.hiddenSeries.clear();
       const points = state.points;
       if (!points || points.length === 0) {
         state.geometry = null;
@@ -626,9 +742,6 @@
         return;
       }
       if (emptyEl) emptyEl.hidden = true;
-
-      const seriesDefs = buildSeriesDefinitions(state.metric, state.tokens);
-      state.series = seriesDefs;
 
       // Determine Y-axis max over visible series only
       let maxVal = 0;
@@ -742,17 +855,19 @@
         const segments = splitContinuousSegments(item.canvasPoints);
         for (const segment of segments) {
           if (segment.length >= 2) {
-            // Gradient area fill
-            const grad = ctx.createLinearGradient(0, top, 0, top + plotH);
-            grad.addColorStop(0, hexOrCssWithAlpha(ctx, item.def.color, item.def.areaTopAlpha));
-            grad.addColorStop(1, hexOrCssWithAlpha(ctx, item.def.color, 0));
-            ctx.beginPath();
-            traceSegmentPath(ctx, segment);
-            ctx.lineTo(segment[segment.length - 1].x, top + plotH);
-            ctx.lineTo(segment[0].x, top + plotH);
-            ctx.closePath();
-            ctx.fillStyle = grad;
-            ctx.fill();
+            // Gradient area fill (skipped for dashed comparison overlays)
+            if (item.def.areaTopAlpha > 0) {
+              const grad = ctx.createLinearGradient(0, top, 0, top + plotH);
+              grad.addColorStop(0, hexOrCssWithAlpha(ctx, item.def.color, item.def.areaTopAlpha));
+              grad.addColorStop(1, hexOrCssWithAlpha(ctx, item.def.color, 0));
+              ctx.beginPath();
+              traceSegmentPath(ctx, segment);
+              ctx.lineTo(segment[segment.length - 1].x, top + plotH);
+              ctx.lineTo(segment[0].x, top + plotH);
+              ctx.closePath();
+              ctx.fillStyle = grad;
+              ctx.fill();
+            }
 
             // Monotone smooth stroke
             ctx.beginPath();
@@ -761,7 +876,13 @@
             ctx.lineWidth = item.def.lineWidth;
             ctx.lineJoin = 'round';
             ctx.lineCap = 'round';
+            if (typeof ctx.setLineDash === 'function') {
+              ctx.setLineDash(Array.isArray(item.def.dashed) ? item.def.dashed : []);
+            }
             ctx.stroke();
+            if (typeof ctx.setLineDash === 'function') {
+              ctx.setLineDash([]);
+            }
           } else if (segment.length === 1) {
             ctx.beginPath();
             ctx.arc(segment[0].x, segment[0].y, 3, 0, Math.PI * 2);
@@ -995,6 +1116,7 @@
       update(next) {
         if (state.destroyed) return;
         if (next.metric !== undefined) state.metric = next.metric;
+        if (next.scope !== undefined) state.scope = next.scope === 'nic' ? 'nic' : 'proxy';
         if (next.range !== undefined) state.range = next.range;
         if (next.bucketSeconds !== undefined) state.bucketSeconds = Number(next.bucketSeconds) || 2;
         if (next.startMS !== undefined) state.startMS = Number(next.startMS) || 0;
@@ -1002,7 +1124,11 @@
         if (next.points !== undefined) state.points = Array.isArray(next.points) ? next.points : [];
         if (next.loading !== undefined) state.loading = Boolean(next.loading);
         if (next.emptyText !== undefined) state.emptyText = String(next.emptyText || '');
-        if (next.hiddenSeries instanceof Set) state.hiddenSeries = new Set(next.hiddenSeries);
+        state.hiddenSeries = hiddenForView();
+        if (next.hiddenSeries instanceof Set) {
+          state.hiddenSeries.clear();
+          for (const key of next.hiddenSeries) state.hiddenSeries.add(key);
+        }
         if (state.hoverIndex >= state.points.length) {
           state.hoverIndex = state.points.length - 1;
         }
@@ -1022,8 +1148,8 @@
         drawBase();
         return !state.hiddenSeries.has(key);
       },
-      isSeriesHidden(key) {
-        return state.hiddenSeries.has(key);
+      isSeriesHidden(key, scope, metric) {
+        return hiddenForView(scope, metric).has(key);
       },
       resize() {
         if (!state.destroyed) {

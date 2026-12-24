@@ -324,7 +324,7 @@ function startTMDBCacheRefresh(page, generation) {
       stopTMDBCacheRefresh();
       return;
     }
-    if (background && typeof meridianIsPageHidden === 'function' && meridianIsPageHidden()) return;
+    if (background && typeof meridianPollingPaused === 'function' && meridianPollingPaused()) return;
     try {
       const settings = await API.getTMDBSettings(background ? { priority: 'low' } : undefined);
       if (generation !== tmdbSettingsLoadGeneration || Router.current !== 'settings-tmdb' || !page.isConnected || !settings) return;
@@ -335,8 +335,8 @@ function startTMDBCacheRefresh(page, generation) {
   };
   void refresh();
   tmdbSettingsCacheRefreshTimer = setInterval(refresh, 15000);
-  tmdbSettingsVisibilityUnsub = typeof meridianOnPageVisible === 'function'
-    ? meridianOnPageVisible(() => {
+  tmdbSettingsVisibilityUnsub = typeof meridianOnPollingResume === 'function'
+    ? meridianOnPollingResume(() => {
       if (Router.current === 'settings-tmdb' && page.isConnected) void refresh();
     })
     : null;

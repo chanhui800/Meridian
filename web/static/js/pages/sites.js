@@ -188,12 +188,14 @@ function renderSites() {
   document.getElementById('sites-refresh').onclick = () => loadSites();
   document.getElementById('sites-search').addEventListener('input', event => filterSiteCards(event.target.value));
   if (siteVisibilityUnsub) siteVisibilityUnsub();
-  siteVisibilityUnsub = typeof meridianOnPageVisible === 'function'
-    ? meridianOnPageVisible(() => {
+  siteVisibilityUnsub = typeof meridianOnPollingResume === 'function'
+    ? meridianOnPollingResume(() => {
       if (typeof Router === 'undefined' || Router.current !== 'sites') return;
       siteRefreshFailures = 0;
       void loadSites({ background: true });
-    })
+    }, { resumeDetail: () => {
+      if (Router.current === 'sites' && siteLiveDetailsAreCurrent(siteLiveDetail)) scheduleSitesRefresh();
+    } })
     : null;
   void loadSites();
 }
@@ -264,6 +266,7 @@ function bindSiteRowDisclosure(card) {
 }
 
 function scheduleSitesRefresh() {
+  if (typeof window === 'undefined' || typeof window.setTimeout !== 'function') return;
   if (siteRefreshTimer) window.clearTimeout(siteRefreshTimer);
   siteRefreshTimer = 0;
   if (typeof Router === 'undefined' || Router.current !== 'sites') return;
@@ -275,8 +278,27 @@ function scheduleSitesRefresh() {
     siteRefreshTimer = 0;
     if (typeof Router === 'undefined' || Router.current !== 'sites') return;
     if (typeof meridianIsPageHidden === 'function' && meridianIsPageHidden()) return;
+    if (typeof meridianPollingPaused === 'function' && meridianPollingPaused()) {
+      const detail = siteLiveDetail;
+      if (siteLiveDetailsAreCurrent(detail)) void pollSiteLiveDetail(detail);
+      return;
+    }
     void loadSites({ background: true });
   }, delay);
+}
+
+async function pollSiteLiveDetail(detail) {
+  const generation = siteLoadGeneration;
+  try {
+    const response = await API.getActiveWatchHistory({ site_id: detail.siteID }, { priority: 'low' });
+    if (response && generation === siteLoadGeneration && siteLiveDetailsAreCurrent(detail)) {
+      await refreshSiteLiveDetails(siteActivePlaybackItems(response));
+    }
+  } catch (_) {
+    // Preserve the open detail during a transient read failure.
+  } finally {
+    if (generation === siteLoadGeneration && siteLiveDetailsAreCurrent(detail)) scheduleSitesRefresh();
+  }
 }
 
 function stopSitesRefresh() {
@@ -335,6 +357,8 @@ async function loadSites() {
   const options = arguments[0] || {};
   const background = options && options.background === true;
   if (!page || typeof Router === 'undefined' || Router.current !== 'sites') return;
+  const paused = () => background && typeof meridianPollingPaused === 'function' && meridianPollingPaused();
+  if (paused()) return;
   const generation = ++siteLoadGeneration;
   const searchInput = document.getElementById('sites-search');
   const preservedSearch = String((searchInput && searchInput.value) || '');
@@ -351,8 +375,9 @@ async function loadSites() {
 		capabilitiesRequest,
 		API.getActiveWatchHistory({}).catch(() => ({ items: [], active_read_failed: true })),
 	]);
+	if (generation !== siteLoadGeneration || Router.current !== 'sites' || paused()) return;
 	const sites = await API.listSites();
-	if (generation !== siteLoadGeneration || Router.current !== 'sites' || !page.isConnected) return;
+	if (generation !== siteLoadGeneration || Router.current !== 'sites' || !page.isConnected || paused()) return;
 	if (!Array.isArray(sites)) {
 		shouldScheduleRefresh = false;
 		return;
@@ -1041,6 +1066,7 @@ async function showSiteLiveDetails(site, button) {
 		document.getElementById('modal-footer').innerHTML = '';
 		openModal({ closeOnBackdrop: true, modalClass: 'site-live-modal', intent: modalIntent });
 		siteLiveDetail = { siteID, siteName: site.name, itemID: String(items[0].id || ''), item: items[0], intent: modalIntent, markup, active: true, readGeneration: 0, historyReadPending: false };
+		scheduleSitesRefresh();
 		watchHistoryBindDetailImages(document.getElementById('modal-body'));
 	} catch (error) {
 		if (isModalIntentCurrent(modalIntent)) Toast.error(error && error.message ? error.message : '读取正在播放失败');
@@ -1909,7 +1935,7 @@ async function showSiteModal(site) {
                 <div class="form-group site-field-video" id="m-fixed-video-policy">
                   <label for="m-main-video-mode">主视频流策略</label>
                   <select class="form-select modal-select" id="m-main-video-mode"><option value="proxy" ${!isEdit || site.main_video_stream_mode !== 'direct' ? 'selected' : ''}>反代</option><option value="direct" ${isEdit && site.main_video_stream_mode === 'direct' ? 'selected' : ''}>直连</option></select>
-                  <details class="site-field-help"><summary>直连范围与限制</summary><p>直连会校验网盘或 CDN 的 302 等最终公网地址，再将 MP4、MKV、MOV、AVI、WebM 及 /Videos/.../stream、original、download、file 等主视频体通过 307 交给播放器；面板、API、PlaybackInfo、HLS / DASH、字幕、图片和必要静态资源仍由 Meridian 反代。自动发现保持启用；localhost、私网、链路本地及回环目标始终拒绝。</p></details>
+                  <details class="site-field-help"><summary>直连范围与限制</summary><p>主视频通过 307 交给播放器。优先使用网盘或 CDN 的 302 等有效跳转地址，新发现的目标须通过公网校验。源站直接返回视频、普通错误或连接失败时，播放器会收到原播放线路地址。如果播放器无法直接访问该线路，请选“反代”。面板、API、PlaybackInfo、HLS / DASH、字幕、图片和必要静态资源仍由 Meridian 反代。</p></details>
                 </div>
                 <div class="form-group site-field-history" id="m-fixed-history-policy">
                   <label for="m-watch-history">观看历史记录</label>

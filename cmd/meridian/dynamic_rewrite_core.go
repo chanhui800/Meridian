@@ -37,6 +37,7 @@ type dynamicRewriteSession struct {
 	inheritedHeaders         []dynamicCapabilityHeaderClaim
 	seen                     map[string]string
 	minted                   []string
+	vodScope                 string
 	urlCount                 int
 	learnedPlaybackPaths     []string
 	validation               *dynamicRewriteValidation
@@ -791,7 +792,6 @@ func dashScanDecodedValues(value string) []string {
 	return values
 }
 
-
 // dynamicURLScanValue classifies one extracted string.
 func dynamicURLScanValue(value string) (candidate, unsafe bool) {
 	candidate, safe := dynamicURLScanCandidate(value)
@@ -958,7 +958,7 @@ func (s *dynamicRewriteSession) rewriteAgainstSourceKindDepthWithRequiredHeaders
 		if !resourceDepthValid {
 			return "", fmt.Errorf("manifest nesting exceeds its depth limit")
 		}
-		route, acquired, discoveryErr := s.issuer.mintTrustedValidatedWithRequiredHeadersTracked(target, target.String(), nil, nil, requiredHeaders, source, kind, depth)
+		route, acquired, discoveryErr := s.issuer.mintTrustedValidatedWithRequiredHeadersTracked(target, target.String(), nil, nil, requiredHeaders, source, kind, depth, s.vodScope)
 		if discoveryErr != nil {
 			return "", discoveryErr
 		}
@@ -995,7 +995,7 @@ func (s *dynamicRewriteSession) rewriteAgainstSourceKindDepthWithRequiredHeaders
 	if !resourceDepthValid {
 		return "", fmt.Errorf("manifest nesting exceeds its depth limit")
 	}
-	route, acquired, discoveryErr := s.issuer.mintValidatedResourceWithRequiredHeadersTracked(s.validationContext(), base, target, source, target.String(), nil, nil, requiredHeaders, kind, depth)
+	route, acquired, discoveryErr := s.issuer.mintValidatedResourceWithRequiredHeadersTracked(s.validationContext(), base, target, source, target.String(), nil, nil, requiredHeaders, kind, depth, s.vodScope)
 	if discoveryErr != nil {
 		return "", discoveryErr
 	}
@@ -1015,7 +1015,7 @@ func (s *dynamicRewriteSession) commit() bool {
 	}
 	tokens := s.minted
 	s.minted = nil
-	return s.issuer.state.settleCapabilities(tokens, true, time.Now())
+	return s.issuer.state.settlePlaybackCapabilities(tokens, true, time.Now(), s.vodScope != "")
 }
 
 func (s *dynamicRewriteSession) rollback() {

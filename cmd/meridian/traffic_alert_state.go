@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"strings"
 	"time"
 )
 
@@ -18,7 +19,7 @@ type telegramTrafficAlertClaim struct {
 
 func ensureTelegramTrafficAlertStateSchema(ctx context.Context, conn *sql.Conn, previousVersion int) error {
 	if _, err := conn.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS telegram_traffic_alert_state (
-		kind TEXT NOT NULL CHECK(kind IN ('node','site')),
+		kind TEXT NOT NULL CHECK(kind IN ('node','site','host')),
 		resource_id INTEGER NOT NULL CHECK(resource_id>0),
 		cycle_start_ms INTEGER NOT NULL CHECK(cycle_start_ms>=0),
 		highest_bucket INTEGER NOT NULL DEFAULT 0 CHECK(highest_bucket>=0),
@@ -34,6 +35,40 @@ func ensureTelegramTrafficAlertStateSchema(ctx context.Context, conn *sql.Conn, 
 	CREATE TRIGGER IF NOT EXISTS telegram_alert_state_site_deleted AFTER DELETE ON sites
 	BEGIN DELETE FROM telegram_traffic_alert_state WHERE kind='site' AND resource_id=OLD.id; END;`); err != nil {
 		return err
+	}
+	var alertStateSQL string
+	if err := conn.QueryRowContext(ctx, "SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='telegram_traffic_alert_state'").Scan(&alertStateSQL); err != nil {
+		return err
+	}
+	if strings.Contains(alertStateSQL, "CHECK(kind IN ('node','site'))") {
+		if _, err := conn.ExecContext(ctx, `
+			DROP TRIGGER IF EXISTS telegram_alert_state_node_deleted;
+			DROP TRIGGER IF EXISTS telegram_alert_state_site_deleted;
+			CREATE TABLE telegram_traffic_alert_state_v2 (
+				kind TEXT NOT NULL CHECK(kind IN ('node','site','host')),
+				resource_id INTEGER NOT NULL CHECK(resource_id>0),
+				cycle_start_ms INTEGER NOT NULL CHECK(cycle_start_ms>=0),
+				highest_bucket INTEGER NOT NULL DEFAULT 0 CHECK(highest_bucket>=0),
+				lease_id TEXT NOT NULL DEFAULT '',
+				lease_until_ms INTEGER NOT NULL DEFAULT 0,
+				retry_attempts INTEGER NOT NULL DEFAULT 0,
+				next_attempt_at_ms INTEGER NOT NULL DEFAULT 0,
+				updated_at_ms INTEGER NOT NULL DEFAULT 0,
+				PRIMARY KEY(kind,resource_id,cycle_start_ms)
+			) WITHOUT ROWID;
+			INSERT INTO telegram_traffic_alert_state_v2
+				(kind,resource_id,cycle_start_ms,highest_bucket,lease_id,lease_until_ms,retry_attempts,next_attempt_at_ms,updated_at_ms)
+				SELECT kind,resource_id,cycle_start_ms,highest_bucket,lease_id,lease_until_ms,retry_attempts,next_attempt_at_ms,updated_at_ms
+				FROM telegram_traffic_alert_state;
+			DROP TABLE telegram_traffic_alert_state;
+			ALTER TABLE telegram_traffic_alert_state_v2 RENAME TO telegram_traffic_alert_state;
+			CREATE TRIGGER IF NOT EXISTS telegram_alert_state_node_deleted AFTER DELETE ON control_nodes
+			BEGIN DELETE FROM telegram_traffic_alert_state WHERE kind='node' AND resource_id=OLD.id; END;
+			CREATE TRIGGER IF NOT EXISTS telegram_alert_state_site_deleted AFTER DELETE ON sites
+			BEGIN DELETE FROM telegram_traffic_alert_state WHERE kind='site' AND resource_id=OLD.id; END;
+		`); err != nil {
+			return err
+		}
 	}
 	if previousVersion >= 59 {
 		return nil
@@ -84,9 +119,10 @@ func (d *DB) claimTelegramTrafficAlert(alert telegramTrafficAlert, now time.Time
 	if _, err := tx.Exec(`INSERT INTO telegram_traffic_alert_state
 		(kind,resource_id,cycle_start_ms,updated_at_ms) SELECT ?,?,?,?
 		WHERE EXISTS(SELECT 1 FROM control_nodes WHERE ?='node' AND id=?) OR
-			EXISTS(SELECT 1 FROM sites WHERE ?='site' AND id=?)
+			EXISTS(SELECT 1 FROM sites WHERE ?='site' AND id=?) OR
+			EXISTS(SELECT 1 FROM host_traffic_state WHERE ?='host' AND id=?)
 		ON CONFLICT(kind,resource_id,cycle_start_ms) DO NOTHING`, alert.kind, alert.id, alert.cycleStartMS, now.UnixMilli(),
-		alert.kind, alert.id, alert.kind, alert.id); err != nil {
+		alert.kind, alert.id, alert.kind, alert.id, alert.kind, alert.id); err != nil {
 		return telegramTrafficAlertClaim{}, false, err
 	}
 	claim := telegramTrafficAlertClaim{leaseID: rand.Text()}
@@ -146,6 +182,10 @@ func pruneTelegramTrafficAlertResourceTx(tx *sql.Tx, alert telegramTrafficAlert,
 	currentCycleMS := int64(0)
 	if alert.kind == "node" {
 		if err := tx.QueryRow(`SELECT COALESCE(cycle_started_at_ms,0) FROM control_nodes WHERE id=?`, alert.id).Scan(&currentCycleMS); err != nil {
+			return err
+		}
+	} else if alert.kind == "host" {
+		if err := tx.QueryRow(`SELECT COALESCE(cycle_started_at_ms,0) FROM host_traffic_state WHERE id=?`, alert.id).Scan(&currentCycleMS); err != nil {
 			return err
 		}
 	} else {

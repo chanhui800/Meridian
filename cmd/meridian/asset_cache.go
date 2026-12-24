@@ -119,7 +119,7 @@ func newAssetCache(dir string) *assetCache {
 	if dir == "" {
 		return nil
 	}
-	return &assetCache{dir: dir, sizeBySiteMap: make(map[int64]int64), sizeByNamespace: make(map[string]int64), entriesByNamespace: make(map[string]map[string]struct{}), activeNamespaces: make(map[string]string), fills: make(map[*assetCacheFillBody]struct{}), entries: make(map[string]assetCacheIndexedEntry)}
+	return &assetCache{dir: dir, sizeBySiteMap: make(map[int64]int64), sizeByNamespace: make(map[string]int64), entriesByNamespace: make(map[string]map[string]struct{}), fills: make(map[*assetCacheFillBody]struct{}), entries: make(map[string]assetCacheIndexedEntry)}
 }
 
 func assetCacheTargetURL(r *http.Request, upstream *url.URL) *url.URL {
@@ -553,21 +553,21 @@ func (c *assetCache) clear() error {
 	return nil
 }
 
-// gcSiteGenerations removes cache generations for one stable central site
-// after a new configuration generation has been successfully materialized.
-// It never uses the Agent's local SQLite ID and never touches another site's
-// namespace.
-func (c *assetCache) gcSiteGenerations(sitePrefix, keepNamespace string) error {
-	if c == nil || strings.TrimSpace(sitePrefix) == "" {
+// activateAgentNamespaces publishes the complete immutable set of central site
+// generations. One directory walk suffices for a whole bundle, and a rejected
+// candidate must not disable fills from the still-serving generation.
+func (c *assetCache) activateAgentNamespaces(next map[string]string) (err error) {
+	if c == nil || next == nil {
 		return nil
 	}
 	c.maintenanceMu.Lock()
 	defer c.maintenanceMu.Unlock()
 	c.mu.Lock()
-	c.activeNamespaces[sitePrefix] = keepNamespace
+	previous := c.activeNamespaces
+	c.activeNamespaces = next
 	fills := make([]*assetCacheFillBody, 0)
 	for fill := range c.fills {
-		if assetCacheNamespacePrefix(fill.request.namespace) == sitePrefix && fill.request.namespace != keepNamespace {
+		if !c.fillCurrentLocked(fill.request) {
 			fills = append(fills, fill)
 		}
 	}
@@ -577,6 +577,22 @@ func (c *assetCache) gcSiteGenerations(sitePrefix, keepNamespace string) error {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	defer func() {
+		if err != nil {
+			c.activeNamespaces = previous
+			c.sizeLoaded = false
+		}
+	}()
+	changed := false
+	for prefix, namespace := range next {
+		if previous[prefix] != namespace {
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		return nil
+	}
 	root, err := c.openRoot(false)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -592,14 +608,20 @@ func (c *assetCache) gcSiteGenerations(sitePrefix, keepNamespace string) error {
 		}
 		return err
 	}
-	prefix := strings.TrimSuffix(sitePrefix, "-") + "-"
+	removed := false
 	for _, entry := range entries {
-		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), prefix) || entry.Name() == keepNamespace {
+		prefix := assetCacheNamespacePrefix(entry.Name())
+		keep, active := next[prefix]
+		if !entry.IsDir() || !active || prefix == entry.Name() || entry.Name() == keep {
 			continue
 		}
 		if err := root.RemoveAll(entry.Name()); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
+		removed = true
+	}
+	if !removed {
+		return nil
 	}
 	return c.rebuildSizeIndexLocked()
 }

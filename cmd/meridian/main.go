@@ -106,7 +106,7 @@ func main() {
 		log.Fatalf("invalid dynamic route key: %v", err)
 	}
 
-	restoreState, err := applyPendingRestore(dbPath)
+	restoreState, schemaTrial, err := prepareControllerDatabase(dbPath)
 	if err != nil {
 		log.Fatalf("apply pending restore: %v", err)
 	}
@@ -227,6 +227,7 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	pm.startDashboardRealtimeSampler(ctx)
+	db.startHostNICCollector(ctx)
 	assetCache.startReconcile(ctx)
 
 	go func() {
@@ -356,8 +357,13 @@ func main() {
 	mux.HandleFunc("/api/telegram-alerts", cors(app.authMiddleware(app.handleTelegramTrafficAlerts)))
 	mux.HandleFunc("/api/ua-profiles", cors(app.authMiddleware(app.handleUAProfiles)))
 	mux.HandleFunc("/api/events", cors(app.authMiddleware(app.handleSSE)))
+	mux.HandleFunc("/api/host-traffic", cors(app.authMiddleware(app.handleHostTraffic)))
+	mux.HandleFunc("/api/host-traffic/icon", cors(app.authMiddleware(app.handleHostTrafficIcon)))
 	mux.HandleFunc("/api/nodes", cors(app.authMiddleware(app.handleNodes)))
 	mux.HandleFunc("/api/nodes/", cors(app.authMiddleware(app.handleNodeByID)))
+	mux.HandleFunc("/api/provider-logos", cors(app.authMiddleware(app.handleProviderLogos)))
+	mux.HandleFunc("/api/provider-logos/", cors(app.authMiddleware(app.handleProviderLogos)))
+	mux.HandleFunc("/api/node-icons/", cors(app.authMiddleware(app.handleNodeIcons)))
 	mux.HandleFunc("/api/node-scheduler", cors(app.authMiddleware(app.handleNodeScheduler)))
 	mux.HandleFunc("/api/node-scheduler/sites", cors(app.authMiddleware(app.handleSiteNodeSchedules)))
 	mux.HandleFunc("/api/node-scheduler/sites/", cors(app.authMiddleware(app.handleSiteNodeScheduleByID)))
@@ -431,6 +437,9 @@ func main() {
 	}
 
 	restartRequested := false
+	if schemaTrial {
+		go app.finishSchemaTrial(ctx)
+	}
 	select {
 	case <-sigCh:
 		log.Println("\nReceived shutdown signal, stopping Meridian...")

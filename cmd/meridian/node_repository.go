@@ -12,6 +12,7 @@ import (
 	"io"
 	"log"
 	"math"
+	"math/bits"
 	"net"
 	"net/http"
 	"net/netip"
@@ -42,6 +43,8 @@ type ControlNode struct {
 	ID                int64                  `json:"id"`
 	GUID              string                 `json:"guid"`
 	Name              string                 `json:"name"`
+	IconName          string                 `json:"icon_name"`
+	IconURL           string                 `json:"icon_url"`
 	Address           string                 `json:"address"`
 	AddressV4         string                 `json:"address_v4"`
 	AddressV6         string                 `json:"address_v6"`
@@ -53,49 +56,57 @@ type ControlNode struct {
 	// operator entered it, "enrollment" when the Agent's registration request
 	// supplied it, or "report" when an authenticated heartbeat supplied it. The
 	// panel surfaces inferred addresses so they are reviewed before DNS use.
-	AddressSource               string `json:"address_source"`
-	Port                        int    `json:"port"`
-	Enabled                     bool   `json:"enabled"`
-	Priority                    int    `json:"priority"`
-	TrafficQuota                int64  `json:"traffic_quota"`
-	TrafficManualOffset         int64  `json:"traffic_manual_offset_bytes"`
-	BillingMode                 string `json:"billing_mode"`
-	ResetDay                    int    `json:"reset_day"`
-	CycleStartedAtMS            int64  `json:"cycle_started_at_ms"`
-	PeriodRXBytes               int64  `json:"period_rx_bytes"`
-	PeriodTXBytes               int64  `json:"period_tx_bytes"`
-	LifetimeRXBytes             int64  `json:"lifetime_rx_bytes"`
-	LifetimeTXBytes             int64  `json:"lifetime_tx_bytes"`
-	InterfaceName               string `json:"interface_name"`
-	AgentVersion                string `json:"agent_version"`
-	DesiredConfigHash           string `json:"desired_config_hash"`
-	ConfigDirty                 bool   `json:"config_dirty"`
-	AppliedConfigHash           string `json:"applied_config_hash"`
-	ConfigRevision              int64  `json:"config_revision"`
-	DesiredConfigRevision       int64  `json:"desired_config_revision"`
-	AppliedConfigRevision       int64  `json:"applied_config_revision"`
-	AgentApplyError             string `json:"agent_apply_error"`
-	AgentApplyErrorAtMS         int64  `json:"agent_apply_error_at_ms"`
-	AgentApplyFailures          int64  `json:"agent_apply_failures"`
-	AgentListenerError          string `json:"agent_listener_error"`
-	UninstallPending            bool   `json:"uninstall_pending"`
-	UninstallRequestedAtMS      int64  `json:"uninstall_requested_at_ms,omitempty"`
-	DeletionPending             bool   `json:"deletion_pending"`
-	EventSpoolError             string `json:"event_spool_error"`
-	EventQueueDepth             int    `json:"event_queue_depth"`
-	EventDropped                int64  `json:"event_dropped"`
-	CacheClearGeneration        int64  `json:"cache_clear_generation"`
-	CacheClearAppliedGeneration int64  `json:"cache_clear_applied_generation"`
-	EnrolledAtMS                int64  `json:"enrolled_at_ms"`
-	LastSeenAtMS                int64  `json:"last_seen_at_ms"`
-	CreatedAtMS                 int64  `json:"created_at_ms"`
-	UpdatedAtMS                 int64  `json:"updated_at_ms"`
-	Status                      string `json:"status"`
-	TrafficUsed                 int64  `json:"traffic_used"`
-	TrafficRemaining            int64  `json:"traffic_remaining"`
-	EnrollmentAvailable         bool   `json:"enrollment_available"`
-	Depleted                    bool   `json:"depleted"`
-	Active                      bool   `json:"active"`
+	AddressSource               string   `json:"address_source"`
+	Port                        int      `json:"port"`
+	Enabled                     bool     `json:"enabled"`
+	Priority                    int      `json:"priority"`
+	TrafficQuota                int64    `json:"traffic_quota"`
+	TrafficManualOffset         int64    `json:"traffic_manual_offset_bytes"`
+	BillingMode                 string   `json:"billing_mode"`
+	BillingInterfaces           []string `json:"billing_interfaces"`
+	ResetDay                    int      `json:"reset_day"`
+	CycleStartedAtMS            int64    `json:"cycle_started_at_ms"`
+	PeriodRXBytes               int64    `json:"period_rx_bytes"`
+	PeriodTXBytes               int64    `json:"period_tx_bytes"`
+	LifetimeRXBytes             int64    `json:"lifetime_rx_bytes"`
+	LifetimeTXBytes             int64    `json:"lifetime_tx_bytes"`
+	InterfaceName               string   `json:"interface_name"`
+	AgentVersion                string   `json:"agent_version"`
+	DesiredConfigHash           string   `json:"desired_config_hash"`
+	ConfigDirty                 bool     `json:"config_dirty"`
+	AppliedConfigHash           string   `json:"applied_config_hash"`
+	ConfigRevision              int64    `json:"config_revision"`
+	DesiredConfigRevision       int64    `json:"desired_config_revision"`
+	AppliedConfigRevision       int64    `json:"applied_config_revision"`
+	AgentApplyError             string   `json:"agent_apply_error"`
+	AgentApplyErrorAtMS         int64    `json:"agent_apply_error_at_ms"`
+	AgentApplyFailures          int64    `json:"agent_apply_failures"`
+	AgentListenerError          string   `json:"agent_listener_error"`
+	UninstallPending            bool     `json:"uninstall_pending"`
+	UninstallRequestedAtMS      int64    `json:"uninstall_requested_at_ms,omitempty"`
+	DeletionPending             bool     `json:"deletion_pending"`
+	EventSpoolError             string   `json:"event_spool_error"`
+	EventQueueDepth             int      `json:"event_queue_depth"`
+	EventDropped                int64    `json:"event_dropped"`
+	CacheClearGeneration        int64    `json:"cache_clear_generation"`
+	CacheClearAppliedGeneration int64    `json:"cache_clear_applied_generation"`
+	EnrolledAtMS                int64    `json:"enrolled_at_ms"`
+	LastSeenAtMS                int64    `json:"last_seen_at_ms"`
+	CreatedAtMS                 int64    `json:"created_at_ms"`
+	UpdatedAtMS                 int64    `json:"updated_at_ms"`
+	Status                      string   `json:"status"`
+	TrafficUsed                 int64    `json:"traffic_used"`
+	TrafficRemaining            int64    `json:"traffic_remaining"`
+	MeridianTrafficBytes        int64    `json:"meridian_traffic_bytes"`
+	OtherTrafficBytes           int64    `json:"other_traffic_bytes"`
+	MeridianSharePercent        float64  `json:"meridian_share_percent"`
+	OtherSharePercent           float64  `json:"other_share_percent"`
+	CurrentDownloadBPS          float64  `json:"current_download_bps"`
+	CurrentUploadBPS            float64  `json:"current_upload_bps"`
+	NICRateValid                bool     `json:"nic_rate_valid"`
+	EnrollmentAvailable         bool     `json:"enrollment_available"`
+	Depleted                    bool     `json:"depleted"`
+	Active                      bool     `json:"active"`
 
 	lastRawRXBytes        int64
 	lastRawTXBytes        int64
@@ -124,6 +135,7 @@ type NodeControlSnapshot struct {
 	Nodes         []ControlNode            `json:"nodes"`
 	Scheduler     NodeSchedulerSettings    `json:"scheduler"`
 	AgentSecurity AgentSecurityDiagnostics `json:"agent_security"`
+	HostTraffic   *HostTrafficState        `json:"host_traffic,omitempty"`
 }
 
 // AgentSecurityDiagnostics contains bounded, aggregate counters for report
@@ -141,6 +153,8 @@ type AgentSecurityDiagnostics struct {
 
 type NodeCreateInput struct {
 	Name                     string
+	IconName                 string
+	IconURL                  string
 	Address                  string
 	AddressV4                string
 	AddressV6                string
@@ -149,8 +163,10 @@ type NodeCreateInput struct {
 	Priority                 int
 	TrafficQuota             int64
 	BillingMode              string
+	BillingInterfaces        []string
 	ResetDay                 int
 	TrafficManualOffsetBytes int64
+	CalibratedUsedBytes      *int64
 }
 
 type NodeReport struct {
@@ -221,6 +237,12 @@ type NodeLiveReport struct {
 	Sequence          int64                 `json:"sequence"`
 	TelemetrySequence int64                 `json:"telemetry_sequence,omitempty"`
 	SampledAtMS       int64                 `json:"sampled_at_ms"`
+	InterfaceName     string                `json:"interface_name,omitempty"`
+	RXBytes           int64                 `json:"rx_bytes,omitempty"`
+	TXBytes           int64                 `json:"tx_bytes,omitempty"`
+	NICDownloadBPS    float64               `json:"nic_download_bps,omitempty"`
+	NICUploadBPS      float64               `json:"nic_upload_bps,omitempty"`
+	NICRateValid      bool                  `json:"nic_rate_valid,omitempty"`
 	SiteStats         []NodeLiveSiteTraffic `json:"site_stats,omitempty"`
 }
 
@@ -246,38 +268,38 @@ type NodeLiveSiteTraffic struct {
 // validation/commit decision made by the controller. Handlers must not infer
 // ACKs from their original request slice after invalid events are filtered.
 type NodeReportResult struct {
-	Node                        ControlNode
-	AcceptedSiteIDs             []int64
-	DiscardedSiteIDs            []int64
-	AcceptedMediaSiteIDs        []int64
-	DiscardedMediaSiteIDs       []int64
-	AcceptedRetentionSiteIDs    []int64
-	DiscardedRetentionSiteIDs   []int64
+	Node                         ControlNode
+	AcceptedSiteIDs              []int64
+	DiscardedSiteIDs             []int64
+	AcceptedMediaSiteIDs         []int64
+	DiscardedMediaSiteIDs        []int64
+	AcceptedRetentionSiteIDs     []int64
+	DiscardedRetentionSiteIDs    []int64
 	AcceptedObservationSiteIDs   []int64
 	DiscardedObservationSiteIDs  []int64
 	AcceptedUserIdentitySiteIDs  []int64
 	DiscardedUserIdentitySiteIDs []int64
 	AcceptedEventIDs             []int64
-	AcceptedEventUIDs           []string
-	DiscardedEventIDs           []int64
-	DiscardedEventUIDs          []string
+	AcceptedEventUIDs            []string
+	DiscardedEventIDs            []int64
+	DiscardedEventUIDs           []string
 }
 
 type NodeSiteStat struct {
 	// SiteID is the Controller-stable identity. Host is retained for protocol
 	// compatibility and must agree with SiteID when both are supplied.
-	SiteID             int64  `json:"site_id,omitempty"`
-	Host               string `json:"host"`
-	RequestCount       int64  `json:"request_count"`
-	LastRequestAtMS    int64  `json:"last_request_at_ms"`
-	LastStatus         int    `json:"last_status"`
+	SiteID                  int64  `json:"site_id,omitempty"`
+	Host                    string `json:"host"`
+	RequestCount            int64  `json:"request_count"`
+	LastRequestAtMS         int64  `json:"last_request_at_ms"`
+	LastStatus              int    `json:"last_status"`
 	BytesIn                 int64  `json:"bytes_in"`
 	BytesOut                int64  `json:"bytes_out"`
 	CacheBytesOut           int64  `json:"cache_bytes_out,omitempty"`
 	CumulativeBytesIn       int64  `json:"cumulative_bytes_in"`
 	CumulativeBytesOut      int64  `json:"cumulative_bytes_out"`
 	CumulativeCacheBytesOut int64  `json:"cumulative_cache_bytes_out,omitempty"`
-	CacheSizeBytes     int64  `json:"cache_size_bytes,omitempty"`
+	CacheSizeBytes          int64  `json:"cache_size_bytes,omitempty"`
 	// CacheSizeValid distinguishes a failed cache directory read from a real
 	// zero-byte cache. Older Agents omit the field and therefore never erase a
 	// previously known Controller value by reporting an unknown size.
@@ -399,8 +421,18 @@ func normalizeNetworkInterfaceName(value string) (string, error) {
 	if value == "" {
 		return "", nil
 	}
-	if len(value) > 15 || strings.EqualFold(value, "metadata") || strings.ContainsAny(value, "\x00/\\ \t\r\n") {
+	if len(value) > 15 || value == "." || value == ".." || strings.Contains(value, "..") || strings.EqualFold(value, "metadata") {
 		return "", errors.New("invalid network interface name")
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if i == 0 && !isAlphaNum {
+			return "", errors.New("invalid network interface name")
+		}
+		if !isAlphaNum && c != '.' && c != '_' && c != ':' && c != '@' && c != '-' {
+			return "", errors.New("invalid network interface name")
+		}
 	}
 	return value, nil
 }
@@ -434,6 +466,11 @@ func normalizeReportedNetworkInterfaces(interfaces []NodeNetworkInterface) []Nod
 
 func normalizeNodeInput(input NodeCreateInput) (NodeCreateInput, error) {
 	input.Name = strings.TrimSpace(input.Name)
+	var err error
+	input.IconName, input.IconURL, err = normalizeNodeIconSelection(input.IconName, input.IconURL)
+	if err != nil {
+		return input, err
+	}
 	input.Address = strings.TrimSpace(input.Address)
 	input.AddressV4 = strings.TrimSpace(input.AddressV4)
 	input.AddressV6 = strings.TrimSpace(input.AddressV6)
@@ -499,9 +536,19 @@ func normalizeNodeInput(input NodeCreateInput) (NodeCreateInput, error) {
 	if input.ResetDay < 0 || input.ResetDay > 31 {
 		return input, errors.New("reset day must be between 0 and 31")
 	}
-	if input.BillingMode != "outbound" && input.BillingMode != "bidirectional" {
-		return input, errors.New("billing mode must be outbound or bidirectional")
+	if input.CalibratedUsedBytes != nil && *input.CalibratedUsedBytes < 0 {
+		return input, errors.New("calibrated used bytes cannot be negative")
 	}
+	normalizedMode, modeErr := normalizeNICBillingMode(input.BillingMode, nicBillingModeOutbound)
+	if modeErr != nil {
+		return input, errors.New("billing mode must be outbound, inbound, bidirectional, or max")
+	}
+	input.BillingMode = normalizedMode
+	normalizedIfaces, ifaceErr := normalizeBillingInterfacesList(input.BillingInterfaces)
+	if ifaceErr != nil {
+		return input, ifaceErr
+	}
+	input.BillingInterfaces = normalizedIfaces
 	return input, nil
 }
 
@@ -551,15 +598,15 @@ func prorateCrossCycleBytes(delta, previousSeenMS, cycleStartMS, nowMS int64) in
 	if inCycleElapsed >= totalElapsed {
 		return delta
 	}
-	ratio := float64(inCycleElapsed) / float64(totalElapsed)
-	allocated := int64(float64(delta) * ratio)
-	if allocated < 0 {
-		return 0
-	}
-	if allocated > delta {
+	// 0 < inCycleElapsed < totalElapsed, so the quotient fits in int64 even
+	// when delta is saturated. Use the same exact cut for every minute bucket.
+	// #nosec G115 -- delta, inCycleElapsed, and totalElapsed are all verified strictly positive above.
+	hi, lo := bits.Mul64(uint64(delta), uint64(inCycleElapsed))
+	allocated, _ := bits.Div64(hi, lo, uint64(totalElapsed))
+	if allocated > math.MaxInt64 {
 		return delta
 	}
-	return allocated
+	return int64(allocated)
 }
 
 // rebaseActiveNodeCyclesForTimezoneTx aligns active nodes' cycle_started_at_ms
@@ -605,6 +652,17 @@ func rebaseActiveNodeCyclesForTimezoneTx(tx *sql.Tx, oldOffsetMinutes, newOffset
 			return err
 		}
 	}
+	var hostResetDay int
+	var hostStarted int64
+	if err := tx.QueryRow("SELECT reset_day, cycle_started_at_ms FROM host_traffic_state WHERE id=1").Scan(&hostResetDay, &hostStarted); err == nil && hostResetDay > 0 {
+		oldStart := nodeCycleStart(now, hostResetDay, oldOffsetMinutes)
+		newStart := nodeCycleStart(now, hostResetDay, newOffsetMinutes)
+		if hostStarted >= oldStart && hostStarted != newStart {
+			if _, err := tx.Exec(`UPDATE host_traffic_state SET cycle_started_at_ms=?, updated_at_ms=? WHERE id=1`, newStart, nowMS); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
@@ -636,7 +694,7 @@ func (d *DB) resetDueNodeCycles(now time.Time) error {
 		return err
 	}
 	for _, cycle := range due {
-		if _, err := d.db.Exec(`UPDATE control_nodes SET period_rx_bytes=0, period_tx_bytes=0, traffic_manual_offset_bytes=0,
+		if _, err := d.db.Exec(`UPDATE control_nodes SET period_rx_bytes=0, period_tx_bytes=0, period_proxy_rx=0, period_proxy_tx=0, traffic_manual_offset_bytes=0,
 			cycle_started_at_ms=?, updated_at_ms=? WHERE id=? AND cycle_started_at_ms < ?`, cycle.start, now.UnixMilli(), cycle.id, cycle.start); err != nil {
 			return err
 		}
@@ -656,6 +714,11 @@ func (d *DB) CreateControlNode(input NodeCreateInput, now time.Time) (ControlNod
 	if err != nil {
 		return ControlNode{}, "", err
 	}
+	releaseIcon, err := d.lockNodeIconReference(input.IconURL)
+	if err != nil {
+		return ControlNode{}, "", err
+	}
+	defer releaseIcon()
 	guid, err := newNodeToken()
 	if err != nil {
 		return ControlNode{}, "", err
@@ -678,13 +741,17 @@ func (d *DB) CreateControlNode(input NodeCreateInput, now time.Time) (ControlNod
 	if input.AddressV6 != "" {
 		addressV6Source = nodeAddressSourceManual
 	}
+	manualOffset := input.TrafficManualOffsetBytes
+	if input.CalibratedUsedBytes != nil {
+		manualOffset = *input.CalibratedUsedBytes
+	}
 	// address_source is left to its column default here: a row created from the
 	// panel always carries an operator-entered address.
 	result, err := d.db.Exec(`INSERT INTO control_nodes
-		(guid,name,address,address_v4,address_v6,address_v6_source,dns_publish,entry_mode,http_port,https_port,priority,traffic_quota,billing_mode,reset_day,traffic_manual_offset_bytes,cycle_started_at_ms,
+		(guid,name,icon_name,icon_url,address,address_v4,address_v6,address_v6_source,dns_publish,entry_mode,http_port,https_port,priority,traffic_quota,billing_mode,billing_interfaces,reset_day,traffic_manual_offset_bytes,cycle_started_at_ms,
 		 enrollment_token_hash,enrollment_expires_at_ms,probe_secret_ciphertext,created_at_ms,updated_at_ms)
-		VALUES(?,?,?,?,?,?,?,'direct',0,?,?,?,?,?,?,?,?,?,?,?,?)`, guid, input.Name, input.Address, input.AddressV4, input.AddressV6, addressV6Source, input.DNSPublish, input.Port, input.Priority, input.TrafficQuota,
-		input.BillingMode, input.ResetDay, input.TrafficManualOffsetBytes, cycleStart, hashNodeToken(enrollmentToken), now.Add(nodeEnrollmentLifetime).UnixMilli(), probeSecretCiphertext, nowMS, nowMS)
+		VALUES(?,?,?,?,?,?,?,?,?,'direct',0,?,?,?,?,?,?,?,?,?,?,?,?,?)`, guid, input.Name, input.IconName, input.IconURL, input.Address, input.AddressV4, input.AddressV6, addressV6Source, input.DNSPublish, input.Port, input.Priority, input.TrafficQuota,
+		input.BillingMode, encodeBillingInterfacesCSV(input.BillingInterfaces), input.ResetDay, manualOffset, cycleStart, hashNodeToken(enrollmentToken), now.Add(nodeEnrollmentLifetime).UnixMilli(), probeSecretCiphertext, nowMS, nowMS)
 	if err != nil {
 		if isSQLiteUniqueConstraintError(err) {
 			return ControlNode{}, "", errNodeNameConflict
@@ -701,8 +768,8 @@ func (d *DB) CreateControlNode(input NodeCreateInput, now time.Time) (ControlNod
 
 type rowScanner interface{ Scan(...interface{}) error }
 
-const controlNodeSelect = `SELECT id,guid,name,address,address_v4,address_v6,address_v6_source,dns_publish,reported_net_addresses,reported_interfaces,address_source,https_port,enabled,priority,traffic_quota,billing_mode,reset_day,
-	cycle_started_at_ms,period_rx_bytes,period_tx_bytes,lifetime_rx_bytes,lifetime_tx_bytes,traffic_manual_offset_bytes,
+const controlNodeSelect = `SELECT id,guid,name,icon_name,icon_url,address,address_v4,address_v6,address_v6_source,dns_publish,reported_net_addresses,reported_interfaces,address_source,https_port,enabled,priority,traffic_quota,billing_mode,billing_interfaces,reset_day,
+	cycle_started_at_ms,period_rx_bytes,period_tx_bytes,lifetime_rx_bytes,lifetime_tx_bytes,traffic_manual_offset_bytes,period_proxy_rx,period_proxy_tx,
 	last_raw_rx_bytes,last_raw_tx_bytes,last_boot_id,last_report_session_id,active_agent_session_id,agent_session_epoch,agent_lease_id,last_sequence,interface_name,agent_version,desired_config_hash,config_dirty,applied_config_hash,agent_apply_error,agent_apply_error_at_ms,agent_apply_failures,agent_listener_error,event_spool_error,event_queue_depth,event_dropped,
 	config_revision,desired_config_revision,applied_config_revision,
 	enrollment_token_hash,enrollment_expires_at_ms,probe_secret_ciphertext,agent_token_hash,cache_clear_generation,cache_clear_applied_generation,enrolled_at_ms,last_seen_at_ms,created_at_ms,updated_at_ms,uninstall_request_id,uninstall_requested_at_ms,deletion_pending
@@ -711,10 +778,11 @@ const controlNodeSelect = `SELECT id,guid,name,address,address_v4,address_v6,add
 func scanControlNode(scanner rowScanner, now time.Time) (ControlNode, error) {
 	var node ControlNode
 	var enabled, configDirty int
-	var reportedAddresses, reportedInterfaces string
-	err := scanner.Scan(&node.ID, &node.GUID, &node.Name, &node.Address, &node.AddressV4, &node.AddressV6, &node.AddressV6Source, &node.DNSPublish, &reportedAddresses, &reportedInterfaces, &node.AddressSource, &node.Port, &enabled, &node.Priority, &node.TrafficQuota,
-		&node.BillingMode, &node.ResetDay, &node.CycleStartedAtMS, &node.PeriodRXBytes, &node.PeriodTXBytes,
-		&node.LifetimeRXBytes, &node.LifetimeTXBytes, &node.TrafficManualOffset, &node.lastRawRXBytes, &node.lastRawTXBytes, &node.lastBootID, &node.lastReportSessionID, &node.activeAgentSessionID, &node.agentSessionEpoch, &node.agentLeaseID,
+	var proxyRX, proxyTX int64
+	var reportedAddresses, reportedInterfaces, billingInterfacesCSV string
+	err := scanner.Scan(&node.ID, &node.GUID, &node.Name, &node.IconName, &node.IconURL, &node.Address, &node.AddressV4, &node.AddressV6, &node.AddressV6Source, &node.DNSPublish, &reportedAddresses, &reportedInterfaces, &node.AddressSource, &node.Port, &enabled, &node.Priority, &node.TrafficQuota,
+		&node.BillingMode, &billingInterfacesCSV, &node.ResetDay, &node.CycleStartedAtMS, &node.PeriodRXBytes, &node.PeriodTXBytes,
+		&node.LifetimeRXBytes, &node.LifetimeTXBytes, &node.TrafficManualOffset, &proxyRX, &proxyTX, &node.lastRawRXBytes, &node.lastRawTXBytes, &node.lastBootID, &node.lastReportSessionID, &node.activeAgentSessionID, &node.agentSessionEpoch, &node.agentLeaseID,
 		&node.lastSequence, &node.InterfaceName, &node.AgentVersion, &node.DesiredConfigHash, &configDirty, &node.AppliedConfigHash, &node.AgentApplyError, &node.AgentApplyErrorAtMS, &node.AgentApplyFailures, &node.AgentListenerError, &node.EventSpoolError, &node.EventQueueDepth, &node.EventDropped,
 		&node.ConfigRevision, &node.DesiredConfigRevision, &node.AppliedConfigRevision,
 		&node.enrollmentTokenHash, &node.enrollmentExpiresMS, &node.probeSecretCiphertext,
@@ -722,6 +790,10 @@ func scanControlNode(scanner rowScanner, now time.Time) (ControlNode, error) {
 		&node.uninstallRequestID, &node.UninstallRequestedAtMS, &node.deletionPending)
 	if err != nil {
 		return ControlNode{}, err
+	}
+	node.BillingInterfaces = parseBillingInterfacesCSV(billingInterfacesCSV)
+	if node.BillingInterfaces == nil {
+		node.BillingInterfaces = []string{}
 	}
 	_ = json.Unmarshal([]byte(reportedAddresses), &node.NetAddresses)
 	node.NetAddresses = normalizeReportedNodeNetAddresses(node.NetAddresses)
@@ -739,11 +811,7 @@ func scanControlNode(scanner rowScanner, now time.Time) (ControlNode, error) {
 	} else {
 		node.Status = "pending"
 	}
-	if node.BillingMode == "bidirectional" {
-		node.TrafficUsed = saturatingAddInt64(node.PeriodRXBytes, node.PeriodTXBytes)
-	} else {
-		node.TrafficUsed = node.PeriodTXBytes
-	}
+	node.TrafficUsed = nicBillableBytes(node.BillingMode, node.PeriodRXBytes, node.PeriodTXBytes)
 	node.TrafficUsed = saturatingAddInt64(node.TrafficUsed, node.TrafficManualOffset)
 	if node.TrafficUsed < 0 {
 		node.TrafficUsed = 0
@@ -755,6 +823,8 @@ func scanControlNode(scanner rowScanner, now time.Time) (ControlNode, error) {
 		}
 		node.Depleted = node.TrafficUsed >= node.TrafficQuota
 	}
+	node.MeridianTrafficBytes, node.OtherTrafficBytes, node.MeridianSharePercent, node.OtherSharePercent =
+		computeTrafficShares(node.TrafficUsed, nicBillableBytes(node.BillingMode, proxyRX, proxyTX))
 	return node, nil
 }
 
@@ -945,16 +1015,23 @@ func (d *DB) listControlNodes(now time.Time) ([]ControlNode, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	nodes := make([]ControlNode, 0)
 	for rows.Next() {
 		node, err := scanControlNode(rows, now)
 		if err != nil {
+			_ = rows.Close()
 			return nil, err
 		}
 		nodes = append(nodes, node)
 	}
-	return nodes, rows.Err()
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	return nodes, nil
 }
 
 // nodeAssignmentEligible answers whether a node may remain the desired
@@ -1196,6 +1273,27 @@ func cooledDownAcrossAllAutoSitesTx(tx *sql.Tx, now time.Time) map[int64]bool {
 }
 
 func (d *DB) NodeControlSnapshot(now time.Time) (NodeControlSnapshot, error) {
+	snapshot, err := d.nodeSchedulingSnapshot(now)
+	if err != nil {
+		return NodeControlSnapshot{}, err
+	}
+	live := d.LiveNICTelemetrySnapshot(now)
+	for i := range snapshot.Nodes {
+		node := &snapshot.Nodes[i]
+		if sample, ok := nodeLiveNIC(*node, live); ok && sample.RateValid {
+			node.CurrentDownloadBPS, node.CurrentUploadBPS, node.NICRateValid = sample.DownloadBPS, sample.UploadBPS, true
+		}
+	}
+	if host, hostErr := d.hostTrafficState(now, live); hostErr == nil {
+		snapshot.HostTraffic = &host
+	}
+	snapshot.AgentSecurity = d.agentSecuritySnapshot()
+	return snapshot, nil
+}
+
+// Heartbeat acknowledgements and route selection need only scheduler state.
+// Live gauges, host inventory and presentation diagnostics belong to the UI.
+func (d *DB) nodeSchedulingSnapshot(now time.Time) (NodeControlSnapshot, error) {
 	if err := d.resetDueNodeCycles(now); err != nil {
 		return NodeControlSnapshot{}, err
 	}
@@ -1250,7 +1348,7 @@ func (d *DB) NodeControlSnapshot(now time.Time) (NodeControlSnapshot, error) {
 	for i := range nodes {
 		nodes[i].Active = nodes[i].ID == scheduler.ActiveNodeID
 	}
-	return NodeControlSnapshot{Nodes: nodes, Scheduler: scheduler, AgentSecurity: d.agentSecuritySnapshot()}, nil
+	return NodeControlSnapshot{Nodes: nodes, Scheduler: scheduler}, nil
 }
 
 func nullableNodeID(id int64) interface{} {
@@ -1420,6 +1518,17 @@ func (d *DB) UpdateControlNode(id int64, input NodeCreateInput, enabled bool, no
 	if err != nil {
 		return ControlNode{}, err
 	}
+	releaseIcon, err := d.lockNodeIconReference(input.IconURL)
+	if err != nil {
+		return ControlNode{}, err
+	}
+	defer releaseIcon()
+	// Roll over any due billing cycles before computing calibration offsets so a
+	// newly calibrated offset is never subtracted against stale previous-cycle
+	// counters and immediately wiped on the next reset check.
+	if err := d.resetDueNodeCycles(now); err != nil {
+		return ControlNode{}, err
+	}
 	// Read the timezone before opening the write transaction. The database is
 	// intentionally configured with a single SQLite connection, so issuing a
 	// nested query while the transaction is open would deadlock.
@@ -1429,10 +1538,11 @@ func (d *DB) UpdateControlNode(id int64, input NodeCreateInput, enabled bool, no
 		return ControlNode{}, err
 	}
 	defer tx.Rollback()
-	var currentAddress, currentDNSPublish, currentAddressV4, currentAddressV6, uninstallRequestID string
+	var currentAddress, currentDNSPublish, currentAddressV4, currentAddressV6, currentBillingInterfaces, uninstallRequestID string
 	var deletionPending int
 	var currentPort, currentResetDay, currentEnabled int
-	if err := tx.QueryRow("SELECT address,dns_publish,address_v4,address_v6,https_port,reset_day,enabled,uninstall_request_id,deletion_pending FROM control_nodes WHERE id=?", id).Scan(&currentAddress, &currentDNSPublish, &currentAddressV4, &currentAddressV6, &currentPort, &currentResetDay, &currentEnabled, &uninstallRequestID, &deletionPending); errors.Is(err, sql.ErrNoRows) {
+	var currentPeriodRX, currentPeriodTX int64
+	if err := tx.QueryRow("SELECT address,dns_publish,address_v4,address_v6,billing_interfaces,https_port,reset_day,enabled,uninstall_request_id,deletion_pending,period_rx_bytes,period_tx_bytes FROM control_nodes WHERE id=?", id).Scan(&currentAddress, &currentDNSPublish, &currentAddressV4, &currentAddressV6, &currentBillingInterfaces, &currentPort, &currentResetDay, &currentEnabled, &uninstallRequestID, &deletionPending, &currentPeriodRX, &currentPeriodTX); errors.Is(err, sql.ErrNoRows) {
 		return ControlNode{}, errNodeNotFound
 	} else if err != nil {
 		return ControlNode{}, err
@@ -1448,18 +1558,28 @@ func (d *DB) UpdateControlNode(id int64, input NodeCreateInput, enabled bool, no
 	listenerFamilyChanged := currentListenFamily != nextListenFamily || (currentListenErr == nil) != (nextListenErr == nil)
 	listenerChanged := portChanged || currentDNSPublish != input.DNSPublish || listenerFamilyChanged
 	enabledChanged := currentEnabled != sqliteBool(enabled)
+	manualOffset := input.TrafficManualOffsetBytes
+	if input.CalibratedUsedBytes != nil {
+		effectiveRX, effectiveTX := currentPeriodRX, currentPeriodTX
+		if currentResetDay != input.ResetDay {
+			effectiveRX, effectiveTX = 0, 0
+		}
+		rawUsed := nicBillableBytes(input.BillingMode, effectiveRX, effectiveTX)
+		manualOffset = *input.CalibratedUsedBytes - rawUsed
+	}
+	billingInterfacesCSV := encodeBillingInterfacesCSV(input.BillingInterfaces)
 	// Saving from the panel always records the address as operator-confirmed, so
 	// an address that enrollment once inferred loses its "please verify" marker
 	// the moment a human touches the form.
 	var result sql.Result
 	if currentResetDay != input.ResetDay {
 		cycleStart := nodeCycleStart(now, input.ResetDay, scheduleTimezone)
-		result, err = tx.Exec(`UPDATE control_nodes SET name=?,address=?,address_v4=?,address_v6=?,dns_publish=?,address_source='manual',address_v6_source='manual',entry_mode='direct',http_port=0,https_port=?,enabled=?,priority=?,traffic_quota=?,billing_mode=?,reset_day=?,traffic_manual_offset_bytes=?,
-			cycle_started_at_ms=?,period_rx_bytes=0,period_tx_bytes=0,updated_at_ms=? WHERE id=?`, input.Name, input.Address,
-			input.AddressV4, input.AddressV6, input.DNSPublish, input.Port, sqliteBool(enabled), input.Priority, input.TrafficQuota, input.BillingMode, input.ResetDay, input.TrafficManualOffsetBytes, cycleStart, now.UnixMilli(), id)
+		result, err = tx.Exec(`UPDATE control_nodes SET name=?,icon_name=?,icon_url=?,address=?,address_v4=?,address_v6=?,dns_publish=?,address_source='manual',address_v6_source='manual',entry_mode='direct',http_port=0,https_port=?,enabled=?,priority=?,traffic_quota=?,billing_mode=?,billing_interfaces=?,reset_day=?,traffic_manual_offset_bytes=?,
+			cycle_started_at_ms=?,period_rx_bytes=0,period_tx_bytes=0,period_proxy_rx=0,period_proxy_tx=0,updated_at_ms=? WHERE id=?`,
+			input.Name, input.IconName, input.IconURL, input.Address, input.AddressV4, input.AddressV6, input.DNSPublish, input.Port, sqliteBool(enabled), input.Priority, input.TrafficQuota, input.BillingMode, billingInterfacesCSV, input.ResetDay, manualOffset, cycleStart, now.UnixMilli(), id)
 	} else {
-		result, err = tx.Exec(`UPDATE control_nodes SET name=?,address=?,address_v4=?,address_v6=?,dns_publish=?,address_source='manual',address_v6_source='manual',entry_mode='direct',http_port=0,https_port=?,enabled=?,priority=?,traffic_quota=?,billing_mode=?,traffic_manual_offset_bytes=?,updated_at_ms=? WHERE id=?`,
-			input.Name, input.Address, input.AddressV4, input.AddressV6, input.DNSPublish, input.Port, sqliteBool(enabled), input.Priority, input.TrafficQuota, input.BillingMode, input.TrafficManualOffsetBytes, now.UnixMilli(), id)
+		result, err = tx.Exec(`UPDATE control_nodes SET name=?,icon_name=?,icon_url=?,address=?,address_v4=?,address_v6=?,dns_publish=?,address_source='manual',address_v6_source='manual',entry_mode='direct',http_port=0,https_port=?,enabled=?,priority=?,traffic_quota=?,billing_mode=?,billing_interfaces=?,traffic_manual_offset_bytes=?,updated_at_ms=? WHERE id=?`,
+			input.Name, input.IconName, input.IconURL, input.Address, input.AddressV4, input.AddressV6, input.DNSPublish, input.Port, sqliteBool(enabled), input.Priority, input.TrafficQuota, input.BillingMode, billingInterfacesCSV, manualOffset, now.UnixMilli(), id)
 	}
 	if err != nil {
 		if isSQLiteUniqueConstraintError(err) {
@@ -1567,8 +1687,11 @@ func transferNodeSiteTrafficToSiteLogs(tx *sql.Tx, nodeID int64) error {
 			wallBucket := time.Date(instant.Year(), instant.Month(), instant.Day(), instant.Hour(), instant.Minute(), 0, 0, time.Local).
 				Format("2006-01-02 15:04:05")
 			wallBucketMS := trafficWallClockMillis(wallBucket)
-			if _, err := tx.Exec(`INSERT INTO traffic_logs(site_id,bytes_in,bytes_out,cache_bytes_out,requests,recorded_at,recorded_at_ms)
-				VALUES(?,?,?,?,?,?,?) ON CONFLICT(site_id,recorded_at) DO UPDATE SET
+			if _, err := tx.Exec(`INSERT INTO traffic_logs(site_id,bytes_in,bytes_out,cache_bytes_out,requests,recorded_at,recorded_at_ms,local_bytes_in,local_bytes_out,local_cache_out)
+				VALUES(?,?,?,?,?,?,?,0,0,0) ON CONFLICT(site_id,recorded_at) DO UPDATE SET
+				local_bytes_in=COALESCE(traffic_logs.local_bytes_in,traffic_logs.bytes_in),
+				local_bytes_out=COALESCE(traffic_logs.local_bytes_out,traffic_logs.bytes_out),
+				local_cache_out=COALESCE(traffic_logs.local_cache_out,traffic_logs.cache_bytes_out),
 				bytes_in=CASE WHEN traffic_logs.bytes_in > 9223372036854775807 - excluded.bytes_in THEN 9223372036854775807 ELSE traffic_logs.bytes_in + excluded.bytes_in END,
 				bytes_out=CASE WHEN traffic_logs.bytes_out > 9223372036854775807 - excluded.bytes_out THEN 9223372036854775807 ELSE traffic_logs.bytes_out + excluded.bytes_out END,
 				cache_bytes_out=CASE WHEN traffic_logs.cache_bytes_out > 9223372036854775807 - excluded.cache_bytes_out THEN 9223372036854775807 ELSE traffic_logs.cache_bytes_out + excluded.cache_bytes_out END,
@@ -1658,6 +1781,13 @@ func (d *DB) DeleteControlNode(id int64) error {
 	if _, err := tx.Exec("DELETE FROM node_site_traffic_logs WHERE node_id=?", id); err != nil {
 		return err
 	}
+	if _, err := tx.Exec("DELETE FROM node_nic_traffic_logs WHERE node_id=?", id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM node_nic_traffic_spans WHERE node_id=?", id); err != nil {
+		return err
+	}
+	d.ClearLiveNICTelemetry(id)
 	result, err := tx.Exec("DELETE FROM control_nodes WHERE id=?", id)
 	if err != nil {
 		return err
@@ -1969,6 +2099,7 @@ func (d *DB) EnrollControlNodeFromSource(token string, now time.Time, sourceIP s
 		return ControlNode{}, "", err
 	}
 	d.clearNodeLiveTraffic(id)
+	d.ClearLiveNICTelemetry(id)
 	node, err := d.controlNodeByID(id, now)
 	return node, agentToken, err
 }
@@ -1984,7 +2115,7 @@ func validateNodeReport(report NodeReport) error {
 	if report.Sequence <= 0 || report.TelemetrySequence < 0 || report.RXBytes < 0 || report.TXBytes < 0 || report.CacheClearGeneration < 0 {
 		return errors.New("invalid traffic counters")
 	}
-	if report.InterfaceName == "" || len(report.InterfaceName) > 64 || len(report.AgentVersion) > 128 || len(report.AppliedConfigHash) > 128 || len(report.ApplyError) > 1024 || len(report.ListenerError) > 1024 || len(report.EventSpoolError) > 1024 || report.EventQueueDepth < 0 || report.EventQueueDepth > edgeEventQueueLimit || report.EventDropped < 0 {
+	if report.InterfaceName == "" || len(report.InterfaceName) > 160 || len(report.AgentVersion) > 128 || len(report.AppliedConfigHash) > 128 || len(report.ApplyError) > 1024 || len(report.ListenerError) > 1024 || len(report.EventSpoolError) > 1024 || report.EventQueueDepth < 0 || report.EventQueueDepth > edgeEventQueueLimit || report.EventDropped < 0 {
 		return errors.New("invalid agent metadata")
 	}
 	if len(report.NetAddresses) > 32 {
@@ -2431,15 +2562,15 @@ func recordNodeSiteTrafficTx(tx *sql.Tx, nodeID int64, counterEpoch string, stat
 }
 
 type nodeReportCommitResult struct {
-	node                        ControlNode
-	acceptedSiteIDs             []int64
-	appliedTelemetrySiteIDs     []int64
-	appliedTelemetryStats       []NodeSiteStat
-	discardedSiteIDs            []int64
-	acceptedMediaSiteIDs        []int64
-	discardedMediaSiteIDs       []int64
-	acceptedRetentionSiteIDs    []int64
-	discardedRetentionSiteIDs   []int64
+	node                         ControlNode
+	acceptedSiteIDs              []int64
+	appliedTelemetrySiteIDs      []int64
+	appliedTelemetryStats        []NodeSiteStat
+	discardedSiteIDs             []int64
+	acceptedMediaSiteIDs         []int64
+	discardedMediaSiteIDs        []int64
+	acceptedRetentionSiteIDs     []int64
+	discardedRetentionSiteIDs    []int64
 	acceptedObservationSiteIDs   []int64
 	discardedObservationSiteIDs  []int64
 	acceptedUserIdentitySiteIDs  []int64
@@ -2447,10 +2578,10 @@ type nodeReportCommitResult struct {
 	appliedUserIdentities        []NodeUserIdentity
 	appliedSourceNames           []appliedNodeSourceName
 	acceptedNew                  []NodeRequestEvent
-	acceptedDuplicate           []NodeRequestEvent
-	pendingEffects              []NodeRequestEvent
-	discardedIDs                []int64
-	discardedUIDs               []string
+	acceptedDuplicate            []NodeRequestEvent
+	pendingEffects               []NodeRequestEvent
+	discardedIDs                 []int64
+	discardedUIDs                []string
 }
 
 func appendUniqueNodeSiteID(ids *[]int64, siteID int64) {
@@ -2573,11 +2704,11 @@ func (d *DB) recordNodeReportCommit(agentToken string, report NodeReport, now ti
 	var previousApplyFailures int64
 	var cacheClearGeneration int64
 	var lastBootID, lastSessionID, activeSessionID, desiredConfigHash, previousApplyError, previousAgentVersion, agentLeaseID, previousInterfacesJSON, previousAddressesJSON string
-	var legacyAddress, addressSource, nodeDNSPublish, nodeAddressV4, nodeAddressV6, nodeAddressV6Source string
+	var legacyAddress, addressSource, nodeDNSPublish, nodeAddressV4, nodeAddressV6, nodeAddressV6Source, selectedInterfaces string
 	var activeSessionEpoch int64
 	var configDirty, configRevision, desiredConfigRevision, appliedConfigRevision int64
-	err = tx.QueryRow(`SELECT id,last_sequence,last_raw_rx_bytes,last_raw_tx_bytes,cycle_started_at_ms,last_seen_at_ms,last_boot_id,last_report_session_id,active_agent_session_id,agent_session_epoch,agent_lease_id,cache_clear_generation,desired_config_hash,config_dirty,agent_apply_error,agent_apply_failures,config_revision,desired_config_revision,applied_config_revision,agent_version,address,address_source,reported_interfaces,dns_publish,address_v4,address_v6,address_v6_source,reported_net_addresses FROM control_nodes WHERE agent_token_hash=?`, hashNodeToken(agentToken)).Scan(
-		&id, &lastSequence, &lastRX, &lastTX, &cycleStartedAtMS, &lastSeenAtMS, &lastBootID, &lastSessionID, &activeSessionID, &activeSessionEpoch, &agentLeaseID, &cacheClearGeneration, &desiredConfigHash, &configDirty, &previousApplyError, &previousApplyFailures, &configRevision, &desiredConfigRevision, &appliedConfigRevision, &previousAgentVersion, &legacyAddress, &addressSource, &previousInterfacesJSON, &nodeDNSPublish, &nodeAddressV4, &nodeAddressV6, &nodeAddressV6Source, &previousAddressesJSON)
+	err = tx.QueryRow(`SELECT id,last_sequence,last_raw_rx_bytes,last_raw_tx_bytes,cycle_started_at_ms,last_seen_at_ms,last_boot_id,last_report_session_id,active_agent_session_id,agent_session_epoch,agent_lease_id,cache_clear_generation,desired_config_hash,config_dirty,agent_apply_error,agent_apply_failures,config_revision,desired_config_revision,applied_config_revision,agent_version,address,address_source,reported_interfaces,dns_publish,address_v4,address_v6,address_v6_source,reported_net_addresses,billing_interfaces FROM control_nodes WHERE agent_token_hash=?`, hashNodeToken(agentToken)).Scan(
+		&id, &lastSequence, &lastRX, &lastTX, &cycleStartedAtMS, &lastSeenAtMS, &lastBootID, &lastSessionID, &activeSessionID, &activeSessionEpoch, &agentLeaseID, &cacheClearGeneration, &desiredConfigHash, &configDirty, &previousApplyError, &previousApplyFailures, &configRevision, &desiredConfigRevision, &appliedConfigRevision, &previousAgentVersion, &legacyAddress, &addressSource, &previousInterfacesJSON, &nodeDNSPublish, &nodeAddressV4, &nodeAddressV6, &nodeAddressV6Source, &previousAddressesJSON, &selectedInterfaces)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nodeReportCommitResult{}, errInvalidAgentToken
 	}
@@ -2641,7 +2772,11 @@ func (d *DB) recordNodeReportCommit(agentToken string, report NodeReport, now ti
 		}
 	}
 	deltaRX, deltaTX := int64(0), int64(0)
-	if counterEpoch == lastBootID && (sessionID != lastSessionID || report.Sequence > lastSequence) {
+	if !billingInterfaceMatches(parseBillingInterfacesCSV(selectedInterfaces), strings.TrimSpace(report.InterfaceName)) {
+		// Preserve the site's separate report epoch and the 5s heartbeat.
+		// Empty the NIC baseline so recovery cannot charge the missing interval.
+		report.InterfaceName, counterEpoch, report.RXBytes, report.TXBytes = nicUnavailable, "", 0, 0
+	} else if counterEpoch == lastBootID && (sessionID != lastSessionID || report.Sequence > lastSequence) {
 		if report.RXBytes >= lastRX {
 			deltaRX = report.RXBytes - lastRX
 		}
@@ -2769,6 +2904,9 @@ func (d *DB) recordNodeReportCommit(agentToken string, report NodeReport, now ti
 			clearAppliedConfig,
 			report.CacheClearGeneration, report.CacheClearGeneration, cacheClearGeneration, report.CacheClearGeneration,
 			now.Add(agentLeaseTTL).UnixMilli(), now.UnixMilli(), now.UnixMilli(), id); err != nil {
+			return nodeReportCommitResult{}, err
+		}
+		if err := recordNICIntervalTx(tx, id, deltaRX, deltaTX, lastSeenAtMS, now.UnixMilli()); err != nil {
 			return nodeReportCommitResult{}, err
 		}
 		if clearAppliedConfig && report.AppliedConfigRevision > 0 {
@@ -3201,7 +3339,7 @@ func (d *DB) recordNodeReportCommit(agentToken string, report NodeReport, now ti
 		}
 		result.acceptedNew = append(result.acceptedNew, event)
 	}
-	_, _ = d.NodeControlSnapshot(now)
+	_, _ = d.nodeSchedulingSnapshot(now)
 	return result, nil
 }
 
@@ -3357,7 +3495,7 @@ func (d *DB) RecordNodeObservedAddress(agentToken, family, sourceIP string, now 
 	if err := tx.Commit(); err != nil {
 		return "", err
 	}
-	_, _ = d.NodeControlSnapshot(now)
+	_, _ = d.nodeSchedulingSnapshot(now)
 	return observed, nil
 }
 

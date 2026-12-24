@@ -142,6 +142,133 @@ test('dashboard trends API encodes a custom minute-precision time range', async 
   );
 });
 
+test('only historical NIC requests opt in to machine attribution, including the whole cluster', async () => {
+  const sandbox = loadAPIClient();
+  const urls = [];
+  sandbox.fetch = async url => {
+    urls.push(String(url));
+    return { status: 200, ok: true, json: async () => ({}) };
+  };
+  const api = vm.runInContext('API', sandbox);
+  for (const [range, target] of [['hour'], ['hour', 'all'], ['day', 'host'], ['7d', 'node:4'], ['realtime', 'node:4']]) {
+    await api.dashboardTrends('all', range, '', '', undefined, target);
+  }
+  assert.deepEqual(urls.map(url => new URLSearchParams(url.split('?')[1]).get('nic_target')), [null, 'all', 'host', 'node:4', null]);
+});
+
+test('polls resume once after the last tab, modal or editor blocker clears, including after a focus transfer', async () => {
+  const s = loadAPIClient();
+  const events = new Map();
+  const classes = new Set();
+  let resumed = 0, editor = false, observeBody;
+  s.document = {
+    body: { classList: { contains: name => classes.has(name) } },
+    addEventListener: (type, listener) => events.set(type, listener),
+    removeEventListener: type => events.delete(type),
+  };
+  s.MutationObserver = class {
+    constructor(callback) { observeBody = callback; }
+    observe() {}
+    disconnect() { observeBody = null; }
+  };
+  let details = 0;
+  const unsubscribe = s.meridianOnPollingResume(() => { resumed++; }, {
+    editing: () => editor,
+    resumeDetail: () => { details++; },
+  });
+  s.document.hidden = true;
+  events.get('visibilitychange')();
+  classes.add('modal-open');
+  observeBody();
+  s.document.hidden = false;
+  events.get('visibilitychange')();
+  assert.equal(resumed, 0);
+  assert.equal(details, 1);
+  s.document.activeElement = { matches: () => true };
+  classes.clear();
+  observeBody();
+  events.get('focusout')();
+  events.get('focusin')();
+  await new Promise(setImmediate);
+  assert.equal(resumed, 0);
+  s.document.activeElement = null;
+  events.get('focusout')();
+  events.get('click')();
+  await new Promise(setImmediate);
+  assert.equal(resumed, 1);
+  editor = true;
+  events.get('change')();
+  await new Promise(setImmediate);
+  editor = false;
+  events.get('click')();
+  await new Promise(setImmediate);
+  assert.equal(resumed, 2);
+  for (const modal of ['watch-history-modal-open', 'watch-history-dialog-open', 'watch-history-image-open']) {
+    classes.add(modal);
+    assert.equal(s.meridianPollingPaused(), true);
+    classes.clear();
+  }
+  s.document.activeElement = { matches: () => true };
+  events.get('focusin')();
+  s.document.activeElement = null;
+  events.get('focusout')();
+  unsubscribe();
+  await new Promise(setImmediate);
+  assert.equal(resumed, 2);
+  assert.equal(events.size, 0);
+  assert.equal(observeBody, null);
+});
+
+test('list polls wait for editing to finish; a playing item can update independently of its list', async () => {
+  const s = loadAPIClient();
+  const calls = [];
+  const routes = ['sites', 'nodes', 'request-logs', 'watch-history'];
+  const fields = new Map();
+  const classes = new Set(['modal-open']);
+  const body = { classList: { contains: name => classes.has(name) } };
+  const modal = { classList: { contains: name => name === 'site-live-modal' } };
+  const overlay = { classList: { contains: name => name === 'active' } };
+  fields.set('modal', modal);
+  fields.set('modal-overlay', overlay);
+  fields.set('page-sites', { isConnected: true });
+  fields.set('page-watch-history', { isConnected: true });
+  fields.set('request-log-body', {});
+  s.document = { body, getElementById: id => fields.get(id), querySelectorAll: () => [] };
+  s.Router = { current: 'sites' };
+  s.isModalIntentCurrent = () => true;
+  s.window.setTimeout = callback => { s.tick = callback; return 1; };
+  s.window.clearTimeout = () => {};
+  for (const route of routes) {
+    vm.runInContext(fs.readFileSync(path.join(STATIC_JS, 'pages', `${route}.js`), 'utf8'), s);
+  }
+  const api = vm.runInContext('API', s);
+  api.request = async (method, url) => { calls.push(url); return {}; };
+  const background = { background: true };
+  await s.loadSites(background);
+  s.Router.current = 'nodes';
+  await s.loadNodes(false, background);
+  s.Router.current = 'request-logs';
+  await s.loadRequestLogs(background);
+  s.Router.current = 'watch-history';
+  await s.loadWatchHistory(true, background);
+  assert.deepEqual(calls, []);
+  s.Router.current = 'sites';
+  vm.runInContext(`siteLiveDetail = { siteID: 11, itemID: 'sample', intent: {} };`, s);
+  s.refreshSiteLiveDetails = async () => { calls.push('detail refreshed'); };
+  s.scheduleSitesRefresh();
+  s.tick();
+  await new Promise(setImmediate);
+  assert.deepEqual(calls, ['/api/watch-history/active?site_id=11', 'detail refreshed']);
+  classes.clear();
+  s.Router.current = 'nodes';
+  vm.runInContext(`nodesActiveTab = 'routes'; siteScheduleOpen.add(2);`, s);
+  await s.loadNodes(false, background);
+  assert.equal(calls.length, 2);
+  vm.runInContext('siteScheduleOpen.clear()', s);
+  await s.loadNodes(false, background);
+  assert.ok(calls.includes('/api/nodes'));
+});
+
 test('mobile credential inputs disable keyboard text transformations', () => {
   const html = fs.readFileSync(path.join(__dirname, '..', 'web', 'static', 'index.html'), 'utf8');
 

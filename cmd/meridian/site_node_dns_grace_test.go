@@ -40,6 +40,7 @@ func TestControllerDNSGraceCoversCachedEntryUntilAbsoluteDeadline(t *testing.T) 
 		t.Fatal(err)
 	}
 	f.app.forgetSiteDNSMaintenance(f.site.ID)
+	f.heartbeat(t, cutover.Add(time.Minute))
 	if err := f.reconcile(cutover.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
@@ -275,7 +276,7 @@ func TestAgentDNSGraceMovesBetweenNodesAndDoesNotExpireReturningOwner(t *testing
 		if _, err := f.app.db.SaveSiteNodeSchedule(f.site.ID, true, "fixed", owner, at); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := f.app.db.db.Exec("UPDATE control_nodes SET desired_config_hash='fixture-hash',applied_config_hash='fixture-hash' WHERE id=?", owner); err != nil {
+		if _, err := f.app.db.db.Exec("UPDATE control_nodes SET desired_config_hash='fixture-hash',applied_config_hash='fixture-hash',last_seen_at_ms=? WHERE id=?", at.UnixMilli(), owner); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := f.app.db.db.Exec("UPDATE site_node_schedules SET desired_node_id=?,config_hash='fixture-hash',config_pending_since_ms=0 WHERE site_id=?", owner, f.site.ID); err != nil {

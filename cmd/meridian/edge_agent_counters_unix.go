@@ -4,6 +4,8 @@ package main
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"net"
 	"os"
@@ -41,14 +43,14 @@ func edgeDefaultInterfaceFromRoutes(ipv4Route, ipv6Route string, interfaces []ne
 		if iface, ok := edgeInterfaceByName(interfaces, name); ok {
 			return edgeNetworkInterfaceEligible(iface)
 		}
-		return edgeNetworkInterfaceNameEligible(name)
+		// Only trust route names alone if the interface inventory was unavailable.
+		return len(interfaces) == 0 && edgeNetworkInterfaceNameEligible(name)
 	}
 
 	if ipv4Route != "" {
 		bestIface := ""
 		bestMetric := uint64(0)
 		bestGateway := false
-		bestEligible := false
 		scanner := bufio.NewScanner(strings.NewReader(ipv4Route))
 		_ = scanner.Scan() // header
 		for scanner.Scan() {
@@ -65,19 +67,14 @@ func edgeDefaultInterfaceFromRoutes(ipv4Route, ipv6Route string, interfaces []ne
 				metric = ^uint64(0)
 			}
 			iface := fields[0]
-			if iface == "" || iface == "lo" {
+			if !eligibleByName(iface) {
 				continue
 			}
 			hasGateway := flags&2 != 0
-			eligible := eligibleByName(iface)
-			if bestIface == "" ||
-				metric < bestMetric ||
-				(metric == bestMetric && hasGateway && !bestGateway) ||
-				(metric == bestMetric && hasGateway == bestGateway && eligible && !bestEligible) {
+			if bestIface == "" || metric < bestMetric || (metric == bestMetric && hasGateway && !bestGateway) {
 				bestIface = iface
 				bestMetric = metric
 				bestGateway = hasGateway
-				bestEligible = eligible
 			}
 		}
 		if bestIface != "" {
@@ -88,7 +85,6 @@ func edgeDefaultInterfaceFromRoutes(ipv4Route, ipv6Route string, interfaces []ne
 	if ipv6Route != "" {
 		bestIface := ""
 		bestMetric := uint64(0)
-		bestEligible := false
 		scanner := bufio.NewScanner(strings.NewReader(ipv6Route))
 		for scanner.Scan() {
 			fields := strings.Fields(scanner.Text())
@@ -102,20 +98,16 @@ func edgeDefaultInterfaceFromRoutes(ipv4Route, ipv6Route string, interfaces []ne
 				continue
 			}
 			iface := fields[9]
-			if iface == "" || iface == "lo" {
+			if !eligibleByName(iface) {
 				continue
 			}
 			metric, err := strconv.ParseUint(fields[5], 16, 64)
 			if err != nil {
 				metric = ^uint64(0)
 			}
-			eligible := eligibleByName(iface)
-			if bestIface == "" ||
-				metric < bestMetric ||
-				(metric == bestMetric && eligible && !bestEligible) {
+			if bestIface == "" || metric < bestMetric {
 				bestIface = iface
 				bestMetric = metric
-				bestEligible = eligible
 			}
 		}
 		if bestIface != "" {
@@ -125,11 +117,6 @@ func edgeDefaultInterfaceFromRoutes(ipv4Route, ipv6Route string, interfaces []ne
 
 	for _, candidate := range interfaces {
 		if edgeNetworkInterfaceEligible(candidate) {
-			return candidate.Name
-		}
-	}
-	for _, candidate := range interfaces {
-		if candidate.Flags&net.FlagUp != 0 && candidate.Flags&net.FlagLoopback == 0 {
 			return candidate.Name
 		}
 	}
@@ -160,4 +147,80 @@ func edgeCounterEpoch(interfaceName string) string {
 		kernelBootID = strings.TrimSpace(string(data))
 	}
 	return kernelBootID + ":" + interfaceName
+}
+
+// edgeCollectBillingCounters reads rx_bytes and tx_bytes for either the
+// auto-discovered default physical interface or an explicit list of interfaces.
+func edgeCollectBillingCounters(selected []string) (label string, active []string, epoch string, rxBytes, txBytes int64, err error) {
+	if len(selected) == 0 {
+		selected = []string{edgeDefaultInterface()}
+	}
+	return edgeReadBillingCounters(selected, edgeCounter)
+}
+
+func edgeReadBillingCounters(selected []string, read func(string, string) (int64, error)) (label string, active []string, epoch string, rxBytes, txBytes int64, err error) {
+	var totalRX, totalTX int64
+	active = make([]string, 0, len(selected))
+	for _, raw := range selected {
+		iface, nameErr := normalizeNetworkInterfaceName(raw)
+		if nameErr != nil || iface == "" {
+			continue
+		}
+		rx, rxErr := read(iface, "rx_bytes")
+		if rxErr != nil {
+			continue
+		}
+		tx, txErr := read(iface, "tx_bytes")
+		if txErr != nil {
+			continue
+		}
+		totalRX = saturatingAddInt64(totalRX, rx)
+		totalTX = saturatingAddInt64(totalTX, tx)
+		active = append(active, iface)
+	}
+	if len(active) == 0 {
+		// Keep reporting site counters and heartbeat metadata, but never
+		// substitute another device for the operator's billing selection.
+		return nicUnavailable, nil, edgeCounterEpoch(nicUnavailable), 0, 0, nil
+	}
+	label = strings.Join(active, "+")
+	if len(active) == 1 {
+		return label, active, edgeCounterEpoch(active[0]), totalRX, totalTX, nil
+	}
+	sum := sha256.Sum256([]byte(strings.Join(active, ",")))
+	return label, active, edgeCounterEpoch("multi:" + hex.EncodeToString(sum[:8])), totalRX, totalTX, nil
+}
+
+// edgeDetectNetworkScope reports whether the monitored interfaces appear to be
+// real host physical/hypervisor NICs ("host") or container veth pairs
+// ("container", e.g. Docker bridge networking where only container traffic is
+// visible).
+func edgeDetectNetworkScope(active []string) string {
+	if len(active) == 0 {
+		return "unknown"
+	}
+	inContainer := false
+	if _, err := os.Stat("/.dockerenv"); err == nil {
+		inContainer = true
+	} else if _, err := os.Stat("/run/.containerenv"); err == nil {
+		inContainer = true
+	}
+	hasHardwareDevice := false
+	for _, raw := range active {
+		iface, err := normalizeNetworkInterfaceName(raw)
+		if err != nil || iface == "" {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join("/sys/class/net", iface, "device")); err == nil { // #nosec G304 -- interface name is validated to a single non-traversal netdev identifier.
+			hasHardwareDevice = true
+			break
+		}
+	}
+	if hasHardwareDevice {
+		return "host"
+	}
+	if inContainer {
+		return "container"
+	}
+	return "host"
 }

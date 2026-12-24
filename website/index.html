@@ -4,301 +4,247 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>Meridian · Emby / Jellyfin 多站点反向代理与节点调度</title>
-  <meta name="description" content="Meridian 为 Emby / Jellyfin 提供固定回源与通用反代、HTTP/2 入站与回源、播放地址改写、观看历史、实时趋势与 TLS 证书，并通过 Agent 扩展多节点入口。">
+  <title>Meridian Wiki · Emby / Jellyfin 多站点反向代理与节点调度文档</title>
+  <meta name="description" content="Meridian 官方 Wiki：覆盖快速安装、固定回源、通用反代、HTTP/2 协议日志、边缘节点调度、Agent 管理、观看历史、TLS 证书与环境变量参考。">
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
-  <link rel="stylesheet" href="style.css?v=1.11.24">
+  <script>
+    try {
+      var savedTheme = localStorage.getItem('meridian-site-theme');
+      if (savedTheme === 'light' || savedTheme === 'dark') {
+        document.documentElement.setAttribute('data-theme', savedTheme);
+        var schemeMeta = document.querySelector('meta[name="color-scheme"]');
+        if (schemeMeta) schemeMeta.content = savedTheme;
+      }
+    } catch (_) {}
+  </script>
+  <link rel="stylesheet" href="style.css?v=1.11.26">
 </head>
 <body>
-  <a class="skip-link" href="#top">跳至正文内容</a>
+  <a class="skip-link" href="#wiki-content">跳至文档正文</a>
 
-  <header class="nav">
-    <div class="nav-inner">
-      <a class="brand" href="#top">
-        <svg class="brand-mark" viewBox="0 0 40 40" aria-hidden="true">
-          <defs>
-            <linearGradient id="meridianMark" x1="0" y1="0" x2="1" y2="1">
-              <stop offset="0%" stop-color="#10b981"/>
-              <stop offset="100%" stop-color="#0d9488"/>
-            </linearGradient>
-          </defs>
-          <circle cx="20" cy="20" r="20" fill="url(#meridianMark)"/>
-          <path d="M9 28 L15 13 L19 21 L23 15 L31 28" fill="none" stroke="#fff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
-        </svg>
-        <span>Meridian</span>
-        <span class="brand-version">v1.11.24</span>
-      </a>
-      <nav class="nav-links" aria-label="页面导航">
-        <a href="#features">功能</a>
-        <a href="#generic-proxy">通用反代</a>
-        <a href="#agent">Agent</a>
-        <a href="#screenshots">界面</a>
-        <a href="#install">安装</a>
-        <a href="https://github.com/chanhui800/Meridian/releases" target="_blank" rel="noopener">版本记录</a>
+  <!-- Global subtle mouse-following aurora spotlight (matching panel UI) -->
+  <div class="cursor-spotlight" id="cursorSpotlight" aria-hidden="true">
+    <div class="cursor-spotlight-halo"></div>
+    <div class="cursor-spotlight-core"></div>
+  </div>
+
+  <!-- Fixed 72px Apple-Glass Topbar -->
+  <header class="wiki-topbar">
+    <div class="wiki-topbar-inner">
+      <div class="topbar-leading">
+        <button type="button" class="icon-btn mobile-menu-btn" id="mobileMenuBtn" aria-label="打开文档目录" aria-expanded="false" aria-controls="mobileDrawer">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+        </button>
+        <a class="brand" href="#overview">
+          <span class="brand-logo-wrap" aria-hidden="true">
+            <svg class="brand-mark" viewBox="0 0 40 40">
+              <defs>
+                <linearGradient id="meridianMark" x1="0" y1="0" x2="1" y2="1">
+                  <stop offset="0%" stop-color="#10b981"/>
+                  <stop offset="100%" stop-color="#0d9488"/>
+                </linearGradient>
+              </defs>
+              <circle cx="20" cy="20" r="20" fill="url(#meridianMark)"/>
+              <path d="M9 28 L15 13 L19 21 L23 15 L31 28" fill="none" stroke="#fff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </span>
+          <span class="brand-copy">
+            <span class="brand-name">Meridian</span>
+            <span class="brand-tag">Wiki</span>
+          </span>
+          <span class="brand-version">v1.11.26</span>
+        </a>
+      </div>
+
+      <!-- Centered Floating Capsule Nav (Panel signature) -->
+      <nav class="capsule-nav" aria-label="Wiki 顶部主导航">
+        <div class="capsule-track" id="capsuleTrack">
+          <span class="capsule-slider" id="capsuleSlider" aria-hidden="true"></span>
+          <a href="#overview">概览</a>
+          <a href="#install">安装</a>
+          <a href="#sites-guide">站点</a>
+          <a href="#generic-proxy">通用反代</a>
+          <a href="#agent">Agent</a>
+          <a href="#settings-guide">设置</a>
+          <a href="#env-reference">参考</a>
+        </div>
       </nav>
-      <div class="nav-actions">
-        <button type="button" class="theme-toggle" id="themeToggle" aria-label="切换主题" aria-pressed="false" title="切换主题">
-          <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+
+      <div class="topbar-actions">
+        <button type="button" class="search-trigger" id="searchTrigger" aria-label="搜索文档（快捷键 /）">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <span class="search-trigger-text">搜索文档</span>
+          <kbd>/</kbd>
+        </button>
+        <button type="button" class="icon-btn theme-toggle" id="themeToggle" aria-label="切换主题" aria-pressed="false" title="切换主题">
+          <svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true">
             <path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79Z"/>
           </svg>
-          <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true">
             <circle cx="12" cy="12" r="4"/>
             <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
           </svg>
         </button>
-        <a class="nav-cta" href="https://github.com/chanhui800/Meridian" target="_blank" rel="noopener">
+        <a class="github-pill" href="https://github.com/chanhui800/Meridian" target="_blank" rel="noopener">
           <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
-          GitHub
+          <span>GitHub</span>
         </a>
       </div>
     </div>
   </header>
 
-  <main id="top">
-    <section class="hero">
-      <div class="hero-inner">
-        <a class="hero-badge" href="https://github.com/chanhui800/Meridian/releases/tag/v1.11.24" target="_blank" rel="noopener"><span class="dot"></span>v1.11.24 已发布</a>
-        <h1>Emby / Jellyfin 多站点反向代理<br><span class="hero-title-accent">与边缘节点调度面板</span></h1>
-        <p class="hero-sub">固定回源与通用反代两种模式，原生支持 HTTP/2 入站与回源，把站点入口、播放改写、观看历史、实时趋势、TLS 证书与边缘节点收进同一套面板。</p>
+  <!-- Wiki 3-Column Shell -->
+  <div class="wiki-shell">
+    <!-- Left Sticky Sidebar Navigation -->
+    <aside class="wiki-sidebar" aria-label="Wiki 章节目录">
+      <div class="sidebar-card">
+        <div class="sidebar-search-wrap">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <input type="search" id="wikiSearchInput" class="sidebar-search-input" placeholder="筛选章节或关键词..." aria-label="筛选 Wiki 章节或关键词" autocomplete="off">
+          <button type="button" class="sidebar-search-clear" id="wikiSearchClear" aria-label="清空搜索" hidden>×</button>
+        </div>
+
+        <nav class="sidebar-nav" id="sidebarNav" aria-label="文档目录">
+          <div class="nav-group" data-group="入门指南">
+            <p class="nav-group-title">入门指南</p>
+            <ul role="list">
+              <li><a href="#overview" data-keywords="概览 简介 架构 功能 仪表盘 版本">概览与核心能力</a></li>
+              <li><a href="#install" data-keywords="安装 docker compose linux systemd 原生 一键脚本 初始化令牌">快速安装</a></li>
+              <li><a href="#dashboard-guide" data-keywords="仪表盘 趋势图 网速 请求 流量 实时采样 界面">仪表盘与实时趋势</a></li>
+            </ul>
+          </div>
+
+          <div class="nav-group" data-group="站点与反代">
+            <p class="nav-group-title">站点与反代</p>
+            <ul role="list">
+              <li><a href="#sites-guide" data-keywords="站点管理 固定回源 备用线路 入口模式 独立端口 路径前缀 域名前缀 直连 测速">固定回源与站点管理</a></li>
+              <li><a href="#generic-proxy" data-keywords="通用反代 动态回源 _proxy v1 公网限制 多来源 服务器地址">通用反代模式</a></li>
+              <li><a href="#http2-guide" data-keywords="http2 h2 alpn websocket nginx 协议日志 并发">HTTP/2 与协议日志</a></li>
+              <li><a href="#icon-packs" data-keywords="图标包 离歌 sakura 良友 json 自定义图标">站点图标包</a></li>
+            </ul>
+          </div>
+
+          <div class="nav-group" data-group="节点与调度">
+            <p class="nav-group-title">节点与调度</p>
+            <ul role="list">
+              <li><a href="#node-scheduling" data-keywords="节点调度 主控模式 dns cloudflare 421 健康检查 切换缓冲">节点调度与主控模式</a></li>
+              <li><a href="#agent" data-keywords="agent 安装 卸载 自动升级 reenroll ipv4 ipv6 v6only 地址发现">Agent 节点管理</a></li>
+            </ul>
+          </div>
+
+          <div class="nav-group" data-group="运维与观测">
+            <p class="nav-group-title">运维与观测</p>
+            <ul role="list">
+              <li><a href="#logs-guide" data-keywords="请求日志 故障诊断 延迟 协议 回源过程 ua">请求日志与故障诊断</a></li>
+              <li><a href="#watch-history-guide" data-keywords="观看历史 账号统计 封禁管理 tmdb 活跃时长 去重">观看历史与账号治理</a></li>
+              <li><a href="#settings-guide" data-keywords="全局设置 tls 证书 acme dns-01 telegram 日报 预警 地区访问">全局设置、TLS 与通知</a></li>
+            </ul>
+          </div>
+
+          <div class="nav-group" data-group="参考手册">
+            <p class="nav-group-title">参考手册</p>
+            <ul role="list">
+              <li><a href="#env-reference" data-keywords="环境变量 port db_path jwt_secret trusted_proxy_cidrs tls_state_dir">环境变量参考</a></li>
+              <li><a href="#upgrade-guide" data-keywords="备份 恢复 mrbak 在线更新 版本升级 回退 schema">备份恢复与版本升级</a></li>
+              <li><a href="#faq" data-keywords="常见问题 排查 421 路径无效 端口冲突">常见问题与排查</a></li>
+              <li><a href="#screenshots" data-keywords="界面 截图 示例图片 图库">界面示例图库</a></li>
+            </ul>
+          </div>
+        </nav>
+
+        <p class="sidebar-empty" id="sidebarEmpty" hidden>未找到匹配章节，可尝试其他关键词。</p>
+
+        <div class="sidebar-footer">
+          <a href="https://github.com/chanhui800/Meridian/releases" target="_blank" rel="noopener">全部 Release 记录 ↗</a>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Wiki Article Content -->
+    <main class="wiki-main" id="wiki-content">
+      <!-- Section 1: Overview -->
+      <section id="overview" class="wiki-section wiki-hero-panel" tabindex="-1">
+        <div class="hero-top-row">
+          <a class="hero-badge" href="https://github.com/chanhui800/Meridian/releases/tag/v1.11.26" target="_blank" rel="noopener">
+            <span class="status-dot" aria-hidden="true"></span>
+            v1.11.26 已发布
+          </a>
+          <span class="meta-pill">Go 单二进制 · 零依赖面板</span>
+          <span class="meta-pill is-cyan">Emby / Jellyfin</span>
+        </div>
+
+        <h1>Meridian 使用文档与架构 Wiki</h1>
+        <p class="wiki-lead">
+          Meridian 是面向 Emby / Jellyfin 的轻量级多站点反向代理与边缘节点调度面板，同时支持在请求路径中动态指定目标的通用 HTTP(S) 反代。本 Wiki 覆盖部署安装、站点配置、通用反代、HTTP/2、边缘 Agent 调度、观看历史治理、TLS 证书与运维排障，所有图形界面说明均附带面板示例图。
+        </p>
+
         <div class="hero-actions">
-          <a class="btn btn-primary" href="#install">快速开始</a>
-          <a class="btn btn-ghost" href="https://github.com/chanhui800/Meridian/releases/tag/v1.11.24" target="_blank" rel="noopener">下载正式版</a>
+          <a class="btn btn-primary" href="#install">一分钟快速安装</a>
+          <a class="btn btn-ghost" href="#sites-guide">查看界面操作指南</a>
+          <a class="btn btn-ghost" href="https://github.com/chanhui800/Meridian/releases/tag/v1.11.26" target="_blank" rel="noopener">下载正式版</a>
         </div>
-        <p class="release-overview">本次更新：观看历史新增账号封禁管理、增量活跃观看时长统计与三标签页工作区，面板检查更新支持强制刷新，并优化 Agent 配置哈希稳定性与 CI/Release 并行构建流程。</p>
-        <div class="hero-stats">
-          <div><strong>HTTP/2 + 双模式</strong><span>固定线路或客户端路径指定回源，全链路 H2 加速</span></div>
-          <div><strong>边缘节点调度</strong><span>一台 Controller 统一管理多台 Linux Agent</span></div>
-          <div><strong>零侵入透传</strong><span>不内置伪装 UA，默认原样透传并支持按站自定义</span></div>
+
+        <div class="callout callout-info">
+          <div class="callout-title">v1.11.26 最新变化</div>
+          <p>新增<strong>双平面物理网卡账单与整机流量归因</strong>（支持单向/双向/取大 4 种 VPS 计费口径与商家后台已用量一键校准），内置 <strong>422 家 VPS 服务商图标</strong>并支持节点/主控头像直点快捷换图与本地上传，同步优化仪表盘、全局设置与节点调度视觉及 Agent 热同步稳定性。</p>
         </div>
-      </div>
-      <div class="hero-shot">
-        <div class="browser-bar"><span></span><span></span><span></span><em>meridian · 仪表盘 · v1.11.24</em></div>
-        <img src="images/dashboard.png" alt="Meridian 新版 Apple-Glass 仪表盘界面" width="1440" height="1040" loading="eager">
-      </div>
-    </section>
 
-    <section id="features" class="section">
-      <div class="section-header">
-        <p class="section-eyebrow">CAPABILITIES</p>
-        <h2>为你的媒体服务而设计</h2>
-        <p class="section-sub">不需要拼装脚本和反向代理规则，Meridian 把日常运营、观测与多节点调度收进一个轻量面板。</p>
-      </div>
-      <div class="feature-grid">
-        <article>
-          <div class="feature-icon"><svg viewBox="0 0 24 24"><path d="M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1Zm1 4h5v8H5V9Zm7 0h7v3h-7V9Zm0 5h4v3h-4v-3Z" fill="currentColor"/></svg></div>
-          <h3>多站点与故障切换</h3>
-          <p>固定回源支持独立端口、路径前缀、域名前缀三种入口，主线路加最多七条备用线路，自动测速与故障切换。</p>
-        </article>
-        <article>
-          <div class="feature-icon"><svg viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 9 9 9 9 0 0 0-9-9Zm1 4h-2v5h-3v2h5V7Zm0 10h-2v-2h2v2Z" fill="currentColor"/></svg></div>
-          <h3>HTTP/2 与播放改写</h3>
-          <p>TLS 入口与回源原生协商 HTTP/2，完整改写 PlaybackInfo、HLS、DASH、重定向、字幕、图片与 WebSocket。</p>
-        </article>
-        <article>
-          <div class="feature-icon"><svg viewBox="0 0 24 24"><path d="M12 2 3 7v6c0 5 3.8 8.4 9 9 5.2-.6 9-4 9-9V7l-9-5Zm0 2.2 7 3.9V13c0 4.1-3 7-7 7.7-4-.7-7-3.6-7-7.7V8.1l7-3.9Z" fill="currentColor"/></svg></div>
-          <h3>UA 透明与来源识别</h3>
-          <p>不内置伪装 UA，默认原样透传；请求日志支持协议诊断、用户名识别与通用反代来源名称展示。</p>
-        </article>
-        <article>
-          <div class="feature-icon"><svg viewBox="0 0 24 24"><path d="M2 12h3l2.5-7 5 14L15 11h7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
-          <h3>双层实时趋势图</h3>
-          <p>2 秒实时采样与历史周期统一口径，仪表盘原地平滑更新，兼顾瞬时峰值与多日流量回顾。</p>
-        </article>
-        <article>
-          <div class="feature-icon"><svg viewBox="0 0 24 24"><path d="M12 21a9 9 0 1 1 9-9 9 9 0 0 1-9 9Zm0-17v8l5.2 3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
-          <h3>观看历史与防重</h3>
-          <p>同步当前播放会话与已保存记录，通用模式按来源区分，Agent 升级重启期间保持会话连续不重复。</p>
-        </article>
-        <article>
-          <div class="feature-icon"><svg viewBox="0 0 24 24"><path d="M12 2a10 10 0 0 1 10 10c0 5.5-4.5 10-10 10a10 10 0 0 1-6.6-2.5L3 22l1.2-3.6A10 10 0 0 1 2 12 10 10 0 0 1 12 2Zm0 2a8 8 0 0 0-8 8c0 1.8.6 3.4 1.6 4.7l-.8 2.3 1.7-.5a8 8 0 0 0 5.5 1.5 8 8 0 0 0 8-8 8 8 0 0 0-8-8Zm-3 5h6a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2Z" fill="currentColor"/></svg></div>
-          <h3>Telegram 日报与预警</h3>
-          <p>定时推送请求与流量日报，按额度档位触发流量预警，内置发送测试日报以便快速核验通道。</p>
-        </article>
-        <article>
-          <div class="feature-icon"><svg viewBox="0 0 24 24"><path d="M12 2a5 5 0 0 1 5 5v2a5 5 0 0 1-10 0V7a5 5 0 0 1 5-5Zm0 2a3 3 0 0 0-3 3v2h6V7a3 3 0 0 0-3-3Zm-5 9h10v2H7v-2Zm10 4v2H7v-2h10Z" fill="currentColor"/></svg></div>
-          <h3>TLS 证书与加密备份</h3>
-          <p>ACME DNS-01 自动签发与续签泛域名证书，支持加密备份恢复与地区访问策略控制。</p>
-        </article>
-        <article>
-          <div class="feature-icon"><svg viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 1 3 3 3 3 0 0 1 3 3 3 3 0 0 1 3 3v9a2 2 0 0 1-2 2h-6a2 2 0 0 1-2-2v-9a3 3 0 0 1 3-3V6a1 1 0 0 0-2 0v1H9a3 3 0 0 1-1 1H6a3 3 0 0 1 3-3Zm-3 6v11H5a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h4Z" fill="currentColor"/></svg></div>
-          <h3>多节点调度</h3>
-          <p>一台 Controller 管理多台 Linux Agent，DNS 切换带缓冲只影响新连接，V4 发布 A、V6 发布 AAAA。</p>
-        </article>
-      </div>
-    </section>
+        <div class="metric-grid" aria-label="核心特性概览">
+          <article class="metric-card" data-tone="emerald">
+            <div class="metric-card-head">
+              <span class="metric-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><line x1="7" y1="7" x2="7.01" y2="7"/><line x1="7" y1="17" x2="7.01" y2="17"/></svg></span>
+              <span class="metric-chip">双模式反代</span>
+            </div>
+            <h3>固定回源 + 通用反代</h3>
+            <p>支持独立端口、路径前缀与域名前缀入口；固定模式支持 1 主 7 备自动切换，通用模式由客户端路径指定公网回源。</p>
+          </article>
 
-    <section id="generic-proxy" class="section generic-section" aria-labelledby="generic-title">
-      <div class="section-header">
-        <p class="section-eyebrow">GENERIC PROXY</p>
-        <h2 id="generic-title">通用反代</h2>
-        <p class="section-sub">一个站点入口，连接不同媒体服务器。客户端的路径栏填写完整回源 URL，每个请求使用对应的 HTTP(S) 服务。</p>
-      </div>
+          <article class="metric-card" data-tone="indigo">
+            <div class="metric-card-head">
+              <span class="metric-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></span>
+              <span class="metric-chip">协议与改写</span>
+            </div>
+            <h3>原生 HTTP/2 与媒体改写</h3>
+            <p>TLS 入站与 HTTPS 回源默认协商 h2，完整改写 PlaybackInfo、HLS / DASH、重定向、字幕、图片与 WebSocket。</p>
+          </article>
 
-      <div class="comparison-card">
-        <table class="mode-comparison">
-          <caption>按使用方式选择回源模式</caption>
-          <thead>
-            <tr><th scope="col">能力</th><th scope="col">固定回源</th><th scope="col">通用反代</th></tr>
-          </thead>
-          <tbody>
-            <tr><th scope="row">回源地址</th><td>面板配置主线路与备用线路</td><td>客户端路径填写完整 HTTP(S) URL</td></tr>
-            <tr><th scope="row">访问入口</th><td>独立端口、路径前缀、域名前缀</td><td>独立端口、域名前缀</td></tr>
-            <tr><th scope="row">主视频流</th><td>反代或直连</td><td>反代</td></tr>
-            <tr><th scope="row">观看历史</th><td>站点播放记录</td><td>多来源播放记录与服务器地址</td></tr>
-            <tr><th scope="row">节点调度</th><td>域名前缀入口支持</td><td>域名前缀入口支持</td></tr>
-            <tr><th scope="row">备用线路</th><td>最多 7 条，自动故障切换</td><td>不提供</td></tr>
-            <tr><th scope="row">固定请求头、静态资源缓存、保号周期</th><td>支持</td><td>不提供</td></tr>
-          </tbody>
-        </table>
-      </div>
+          <article class="metric-card" data-tone="purple">
+            <div class="metric-card-head">
+              <span class="metric-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg></span>
+              <span class="metric-chip">边缘节点</span>
+            </div>
+            <h3>Controller + Linux Agent</h3>
+            <p>一台主控统一编排多台 Linux amd64/arm64 边缘节点，DNS 按健康检查平滑切换，仅影响新连接。</p>
+          </article>
 
-      <div class="generic-setup">
-        <div class="generic-instructions">
-          <h3>连接你的媒体服务</h3>
-          <ol>
-            <li>在“站点管理”中新增或编辑站点，开启“通用反代”。</li>
-            <li>选择域名前缀或独立端口入口，保存并启用站点。</li>
-            <li>在 Emby / Jellyfin 客户端中填写服务器地址与路径。</li>
-          </ol>
-          <p>通用反代只接受公网可路由的 HTTP(S) 目标；本机、内网、链路本地和保留地址会被拒绝。每次请求会检查 DNS 的全部地址并固定连接到验证通过的公网 IP，HTTP、WebSocket 和播放重定向使用同一限制。需要访问内网服务时，请使用固定回源模式。</p>
+          <article class="metric-card" data-tone="cyan">
+            <div class="metric-card-head">
+              <span class="metric-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg></span>
+              <span class="metric-chip">可观测与治理</span>
+            </div>
+            <h3>实时趋势、日志与封禁</h3>
+            <p>2 秒双层实时趋势图、逐跳协议请求日志、观看历史三工作区、TMDB 补全、Telegram 日报与加密备份。</p>
+          </article>
         </div>
-        <div class="client-example" aria-label="客户端连接示例">
-          <p class="example-label">客户端填写示例</p>
-          <dl class="client-fields">
-            <div><dt>服务器地址</dt><dd><code>https://gateway.example:9090</code></dd></div>
-            <div><dt>路径</dt><dd><code>http://origin.example:8096/emby</code></dd></div>
-          </dl>
-          <p class="example-label request-label">请求示例</p>
-          <code class="request-example">https://gateway.example:9090/http://origin.example:8096/emby/Items</code>
+      </section>
+
+      <!-- Section 2: Quick Install -->
+      <section id="install" class="wiki-section wiki-panel" tabindex="-1">
+        <div class="section-head">
+          <span class="section-eyebrow">QUICK START</span>
+          <h2>快速安装</h2>
+          <p class="section-desc">生产环境支持 Docker Compose 与 Linux 原生 systemd 两种部署方式，均自带数据持久化与面板在线更新能力。</p>
         </div>
-      </div>
 
-      <div class="route-examples">
-        <article>
-          <h3>HTTPS、端口与挂载路径</h3>
-          <p>路径保留回源的协议、主机、端口和实际挂载路径。使用 HTTPS 回源时可填写：</p>
-          <code>https://origin.example:8920/emby</code>
-          <p>服务没有挂载路径时省略 <code>/emby</code>。若需要访问本机或内网服务，请改用固定回源模式并在面板中配置地址。</p>
-        </article>
-        <article>
-          <h3>内置路由格式</h3>
-          <p>客户端路径栏也可以使用 <code>/_proxy/v1/{http|https}/{主机:端口}/{回源路径}</code>，与完整回源 URL 对应：</p>
-          <code>/_proxy/v1/http/origin.example:8096/emby</code>
-          <code>/_proxy/v1/https/origin.example:8920/emby</code>
-          <p>两种格式都支持播放地址、HLS / DASH、字幕、图片、重定向与 WebSocket 改写。</p>
-        </article>
-      </div>
+        <h3>方式一：Docker Compose（推荐）</h3>
+        <p>首次启动会在容器日志中输出一次<strong>管理员初始化令牌</strong>，打开 <code>http://服务器地址:9090</code> 即可完成初始化。数据库、TLS 状态与静态缓存均保存在 <code>./data</code>，重建容器不会丢失数据。</p>
 
-      <div class="source-history">
-        <div>
-          <h3>观看历史，区分每个来源</h3>
-          <p>在“高级策略”中开启观看历史后，同一入口的播放会话和媒体信息按来源服务器与 API 路径分别记录。正在观看、观看记录和详情页显示服务器地址，只包含协议、主机与端口。</p>
-        </div>
-        <dl class="source-address"><dt>服务器地址</dt><dd><code>https://origin.example:8920</code></dd><dd class="source-address-detail">地址栏不包含挂载路径</dd></dl>
-      </div>
-      <p class="generic-doc-link"><a href="https://github.com/chanhui800/Meridian/blob/main/docs/generic-proxy.md" target="_blank" rel="noopener">阅读通用反代完整用法</a></p>
-    </section>
-
-    <section id="agent" class="agent-section" aria-labelledby="agent-title">
-      <div class="section">
-        <div class="agent-heading section-header">
-          <p class="agent-eyebrow">EDGE AGENT</p>
-          <h2 id="agent-title">Agent，让节点承载你的站点</h2>
-          <p class="section-sub">把 Linux 节点接入面板，统一管理安装、配置、版本与流量。每个站点可跟随全局调度，也可指定承载节点。</p>
-        </div>
-        <ol class="agent-steps" role="list">
-          <li>
-            <span class="agent-step-index" aria-hidden="true">01</span>
-            <h3>从面板生成安装命令</h3>
-            <p>在“节点调度”中创建节点，复制面板生成的专用安装命令，在目标 Linux 服务器上运行。安装器下载对应架构的 Agent，并完成文件校验。</p>
-          </li>
-          <li>
-            <span class="agent-step-index" aria-hidden="true">02</span>
-            <h3>自动跟随主控版本</h3>
-            <p>已注册 Agent 通过 Controller 获取匹配版本的更新清单，自动下载、校验并升级。下载失败时保留当前程序，节点身份与配置继续保留。</p>
-          </li>
-          <li>
-            <span class="agent-step-index" aria-hidden="true">03</span>
-            <h3>按站点启用节点调度</h3>
-            <p>为域名前缀入口选择节点，面板展示在线状态、配置应用情况与流量。Agent 应用配置并通过健康检查后，再切换站点 DNS。</p>
-          </li>
-        </ol>
-
-        <div class="agent-network">
-          <div class="agent-listeners">
-            <h3>DNS 发布与端口监听保持一致</h3>
-            <table class="agent-family-table" aria-label="DNS 发布族与 Agent 监听方式">
-              <thead>
-                <tr><th scope="col">发布族</th><th scope="col">DNS 记录</th><th scope="col">端口监听</th></tr>
-              </thead>
-              <tbody>
-                <tr><th scope="row">V4</th><td>A</td><td>只监听 IPv4。</td></tr>
-                <tr><th scope="row">V6</th><td>AAAA</td><td>只监听 IPv6，启用 <code>V6ONLY</code>，为其他服务保留同端口的 IPv4 监听空间。</td></tr>
-                <tr><th scope="row">auto</th><td>按可用公网地址族发布</td><td>两族地址齐备时，分别监听 IPv4 与 IPv6。</td></tr>
-              </tbody>
-            </table>
-            <p class="agent-family-note">auto 只有一族可发布地址时，使用这一族；两族地址均未知时，等待地址发现后再监听。</p>
+        <div class="code-card">
+          <div class="code-card-head">
+            <span class="code-filename">docker-compose.yml</span>
+            <button type="button" class="copy-btn" id="copyBtn">复制</button>
           </div>
-          <div class="agent-discovery">
-            <h3>公网地址，按族发现</h3>
-            <p>回环、私网、链路本地和 CGNAT 地址不会用于 DNS。某个地址族缺少本机公网地址时，Agent 通过该地址族连接 Controller，由主控观测认证请求的来源 IP，补全公网出口地址。</p>
-            <p>手工填写的地址不会被自动发现覆盖。自动发现结果会在节点卡片标记“自动探测，请核对”，可在面板核对并保存。</p>
-            <p>NAT 节点需配置端口映射与防火墙，公网入口由 HTTPS / SNI 健康检查确认。</p>
-          </div>
-        </div>
-        <p class="agent-doc-link"><a href="https://github.com/chanhui800/Meridian/blob/main/docs/agent-installation.md" target="_blank" rel="noopener">阅读 Agent 安装与升级说明</a></p>
-
-        <div class="agent-handoff">
-          <h3>节点就绪，再切换站点 DNS</h3>
-          <div class="flow">
-            <div class="flow-node"><strong>客户端</strong><span>播放请求</span></div>
-            <div class="flow-arrow" aria-hidden="true">→</div>
-            <div class="flow-node"><strong>站点域名</strong><span>精确 DNS A/AAAA</span></div>
-            <div class="flow-arrow" aria-hidden="true">→</div>
-            <div class="flow-node accent"><strong>Edge Agent</strong><span>心跳 · 配置 · 流量</span></div>
-            <div class="flow-arrow" aria-hidden="true">→</div>
-            <div class="flow-node"><strong>上游</strong><span>Emby / Jellyfin</span></div>
-          </div>
-          <div class="handoff-details">
-            <p>首次接管前，Controller 继续承接站点请求。Agent 配置就绪、HTTPS / SNI 健康检查通过并完成 DNS 切换后，节点正式接管，Controller 对该站点的新请求返回 HTTP 421。</p>
-            <p>DNS 只影响新连接，已开始的视频和 WebSocket 连接继续运行。后续节点切换等待或失败时，主控入口保持关闭；关闭调度并完成 DNS 与节点清理后恢复。</p>
-            <p>通用反代使用支持该模式的 Agent；旧版节点会显示等待升级。</p>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <section id="screenshots" class="section">
-      <div class="section-header">
-        <p class="section-eyebrow">INTERFACE</p>
-        <h2>全新面板界面一览</h2>
-        <p class="section-sub">Apple-Glass 毛玻璃视觉语言，涵盖仪表盘、站点管理、节点调度、请求日志与观看历史。</p>
-      </div>
-      <div class="gallery">
-        <figure><button type="button" class="shot" data-full="images/dashboard.png" aria-label="放大查看仪表盘"><img src="images/dashboard.png" alt="Meridian 仪表盘" loading="lazy" width="1440" height="1040"></button><figcaption>仪表盘</figcaption></figure>
-        <figure><button type="button" class="shot" data-full="images/sites.png" aria-label="放大查看站点管理"><img src="images/sites.png" alt="Meridian 站点管理" loading="lazy" width="1440" height="900"></button><figcaption>站点管理</figcaption></figure>
-        <figure><button type="button" class="shot" data-full="images/site-form.png" aria-label="放大查看添加与编辑站点"><img src="images/site-form.png" alt="Meridian 编辑站点弹窗" loading="lazy" width="1440" height="1000"></button><figcaption>站点配置</figcaption></figure>
-        <figure><button type="button" class="shot" data-full="images/node-scheduling.png" aria-label="放大查看节点调度"><img src="images/node-scheduling.png" alt="Meridian 节点调度" loading="lazy" width="1440" height="900"></button><figcaption>节点调度</figcaption></figure>
-        <figure><button type="button" class="shot" data-full="images/request-logs.png" aria-label="放大查看请求日志"><img src="images/request-logs.png" alt="Meridian 请求日志" loading="lazy" width="1440" height="900"></button><figcaption>请求日志</figcaption></figure>
-        <figure><button type="button" class="shot" data-full="images/watch-history.png" aria-label="放大查看观看历史"><img src="images/watch-history.png" alt="Meridian 观看历史" loading="lazy" width="1440" height="900"></button><figcaption>观看历史</figcaption></figure>
-        <figure><button type="button" class="shot" data-full="images/global-settings.png" aria-label="放大查看全局设置"><img src="images/global-settings.png" alt="Meridian 全局设置" loading="lazy" width="1440" height="900"></button><figcaption>全局设置</figcaption></figure>
-        <figure><button type="button" class="shot" data-full="images/tls-certificate.png" aria-label="放大查看 TLS 与域名"><img src="images/tls-certificate.png" alt="Meridian TLS 与域名" loading="lazy" width="1440" height="900"></button><figcaption>TLS 与域名</figcaption></figure>
-        <figure><button type="button" class="shot" data-full="images/telegram-report.png" aria-label="放大查看 Telegram 通知"><img src="images/telegram-report.png" alt="Meridian Telegram 通知" loading="lazy" width="1440" height="900"></button><figcaption>Telegram 通知</figcaption></figure>
-      </div>
-    </section>
-
-    <section id="install" class="section">
-      <div class="section-header">
-        <p class="section-eyebrow">QUICK START</p>
-        <h2>一分钟开始</h2>
-        <p class="section-sub">Docker Compose 一键启动；首次启动会输出管理员初始化令牌。</p>
-      </div>
-      <div class="install-card">
-        <div class="install-head">
-          <span>docker-compose.yml</span>
-          <button type="button" class="copy-btn" id="copyBtn">复制</button>
-        </div>
-        <pre><code id="installCode" tabindex="-1" aria-label="Docker Compose 安装配置">services:
+          <pre><code id="installCode" tabindex="-1" aria-label="Docker Compose 安装配置">services:
   meridian:
     image: ghcr.io/chanhui800/meridian:latest
     container_name: meridian
@@ -311,39 +257,821 @@
       PORT: "9090"
       DB_PATH: /app/data/meridian.db
       MERIDIAN_SELF_CONTAINER: "meridian"</code></pre>
-        <p class="copy-feedback" id="copyFeedback" role="status" aria-live="polite" hidden></p>
-      </div>
-      <div class="install-actions">
-        <a class="btn btn-primary" href="https://github.com/chanhui800/Meridian#readme" target="_blank" rel="noopener">阅读完整文档</a>
-        <a class="btn btn-ghost" href="https://github.com/chanhui800/Meridian/releases/tag/v1.11.24" target="_blank" rel="noopener">Release 与校验文件</a>
-      </div>
-    </section>
-  </main>
+          <p class="copy-feedback" id="copyFeedback" role="status" aria-live="polite" hidden></p>
+        </div>
 
-  <footer class="footer">
-    <div class="footer-inner">
-      <div class="footer-brand">
-        <svg class="brand-mark" viewBox="0 0 40 40" aria-hidden="true">
-          <circle cx="20" cy="20" r="20" fill="url(#meridianMark)"/>
-          <path d="M9 28 L15 13 L19 21 L23 15 L31 28" fill="none" stroke="#fff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
-        </svg>
-        <span>Meridian</span>
-        <p>面向 Emby 和 Jellyfin，支持固定回源、通用反代、HTTP/2 与边缘节点调度。</p>
-      </div>
-      <div class="footer-links">
-        <a href="https://github.com/chanhui800/Meridian" target="_blank" rel="noopener">GitHub 仓库</a>
-        <a href="https://github.com/chanhui800/Meridian/releases" target="_blank" rel="noopener">发布版本</a>
-        <a href="https://github.com/chanhui800/Meridian/blob/main/LICENSE" target="_blank" rel="noopener">许可证</a>
-      </div>
-    </div>
-    <p class="footer-copy">© 2026 Meridian · MIT License</p>
-  </footer>
+        <div class="code-card is-compact">
+          <div class="code-card-head">
+            <span class="code-filename">启动并查看初始化令牌</span>
+            <button type="button" class="copy-btn" data-copy-target="dockerStartCode">复制</button>
+          </div>
+          <pre><code id="dockerStartCode">mkdir -p data
+docker compose up -d
+docker compose logs -f meridian</code></pre>
+        </div>
 
-  <div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="界面截图预览" hidden>
-    <button type="button" class="lightbox-close" id="lightboxClose" aria-label="关闭">×</button>
-    <img id="lightboxImg" alt="">
+        <div class="callout callout-tip">
+          <div class="callout-title">关于 <code>network_mode: host</code> 与 <code>docker.sock</code></div>
+          <p><code>network_mode: host</code> 让面板与独立端口站点直接使用宿主机网络（需确保监听端口未被占用）。挂载 <code>/var/run/docker.sock</code> 并配置 <code>MERIDIAN_SELF_CONTAINER</code> 后，可在「全局设置 → 更新」内一键原地升级容器；如不希望暴露 Docker daemon，可移除该挂载并手动拉镜像升级。</p>
+        </div>
+
+        <h3>方式二：Linux 原生安装（交互式脚本）</h3>
+        <p>原生安装默认使用 <code>/opt/meridian/meridian.db</code> 与 <code>systemd</code> 服务名 <code>meridian</code>，脚本会自动按 CPU 架构下载最新正式 Release 并校验 SHA-256。</p>
+
+        <div class="code-card is-compact">
+          <div class="code-card-head">
+            <span class="code-filename">交互式管理菜单（安装 / 更新 / 改密 / 卸载）</span>
+            <button type="button" class="copy-btn" data-copy-target="linuxInstallCode">复制</button>
+          </div>
+          <pre><code id="linuxInstallCode">curl -fsSL \
+  https://github.com/chanhui800/Meridian/releases/latest/download/install.sh \
+  | sudo bash</code></pre>
+        </div>
+
+        <div class="code-card is-compact">
+          <div class="code-card-head">
+            <span class="code-filename">非交互参数与常用服务命令</span>
+            <button type="button" class="copy-btn" data-copy-target="linuxCliCode">复制</button>
+          </div>
+          <pre><code id="linuxCliCode"># 自动化安装（无域名）
+curl -fsSL https://github.com/chanhui800/Meridian/releases/latest/download/install.sh | sudo bash -s -- install -y --no-domain
+
+# 查看服务状态与实时日志
+sudo systemctl status meridian --no-pager
+sudo journalctl -u meridian -f
+
+# 卸载（默认保留数据；加 --purge 删除数据目录）
+curl -fsSL https://github.com/chanhui800/Meridian/releases/latest/download/install.sh | sudo bash -s -- uninstall -y</code></pre>
+        </div>
+
+        <div class="inline-actions">
+          <a class="btn btn-ghost" href="https://github.com/chanhui800/Meridian/releases/tag/v1.11.26" target="_blank" rel="noopener">Release 与 SHA256SUMS 校验文件 ↗</a>
+        </div>
+      </section>
+
+      <!-- Section 3: Dashboard Guide -->
+      <section id="dashboard-guide" class="wiki-section wiki-panel" tabindex="-1">
+        <div class="section-head">
+          <span class="section-eyebrow">INTERFACE · OVERVIEW</span>
+          <h2>仪表盘与实时趋势</h2>
+          <p class="section-desc">登录后进入仪表盘，顶部悬浮胶囊导航串联 6 个核心工作区，首页汇聚站点健康、自然月请求与双层实时趋势图。</p>
+        </div>
+
+        <figure class="wiki-figure">
+          <div class="browser-frame">
+            <div class="browser-bar"><span></span><span></span><span></span><em>Meridian 面板示例 · 仪表盘</em></div>
+            <button type="button" class="shot" data-full="images/dashboard.png" data-caption="仪表盘总览：顶部指标卡与双层 Canvas 实时/历史趋势图（示例数据）" aria-label="放大查看仪表盘示例图">
+              <img src="images/dashboard.png" alt="Meridian 仪表盘示例界面" width="1440" height="1040" loading="eager">
+              <span class="shot-zoom-badge">点击放大</span>
+            </button>
+          </div>
+          <figcaption>图 1：仪表盘示例界面（演示数据）。上方展示运行站点、本周期已用流量、本月请求与当前实时速率；下方为支持多维度切换的流量与访问趋势图。</figcaption>
+        </figure>
+
+        <div class="guide-grid">
+          <article class="guide-card">
+            <h3>四项核心 KPI 口径</h3>
+            <ul>
+              <li><strong>运行站点</strong>：已启用并处于活跃监听状态的站点比例。</li>
+              <li><strong>已用流量</strong>：按全局设置的计费方向（单向/双向）与重置日汇总本周期用量。</li>
+              <li><strong>本月请求</strong>：按调度时区自然月统计 Controller 与 Agent 总请求，不随图表范围变化。</li>
+              <li><strong>当前下载 / 上传</strong>：2 秒轻量采样就地刷新，实时反映瞬时带宽。</li>
+            </ul>
+          </article>
+          <article class="guide-card">
+            <h3>双层实时趋势图</h3>
+            <ul>
+              <li>支持在<strong>网速 / 请求 / 计费流量</strong>三维度间切换，范围覆盖实时（5 分钟 FIFO）、1 小时、6 小时、24 小时、7 天、本月及分钟级自定义区间。</li>
+              <li>可按“全部站点”或单个站点筛选；Agent 短暂缺报恢复后会自动回填对应时间桶，保持真实峰值与字节总量一致。</li>
+              <li>底部的“站点状态”卡片支持展开查看入口、回源地址、UA 模式、缓存大小与快速跳转编辑。</li>
+            </ul>
+          </article>
+        </div>
+      </section>
+
+      <!-- Section 4: Sites Management & Fixed Origin -->
+      <section id="sites-guide" class="wiki-section wiki-panel" tabindex="-1">
+        <div class="section-head">
+          <span class="section-eyebrow">SITES &amp; FIXED ORIGIN</span>
+          <h2>固定回源与站点管理</h2>
+          <p class="section-desc">新增站点默认使用固定回源模式，支持主线路 + 最多 7 条备用线路自动故障切换、延迟直测与灵活的高级策略。</p>
+        </div>
+
+        <figure class="wiki-figure">
+          <div class="browser-frame">
+            <div class="browser-bar"><span></span><span></span><span></span><em>Meridian 面板示例 · 站点管理</em></div>
+            <button type="button" class="shot" data-full="images/sites.png" data-caption="站点管理卡片视图：本周期流量额度条、回源延迟直测与卡片展开详情（示例数据）" aria-label="放大查看站点管理示例图">
+              <img src="images/sites.png" alt="Meridian 站点管理示例界面" width="1440" height="900" loading="lazy">
+              <span class="shot-zoom-badge">点击放大</span>
+            </button>
+          </div>
+          <figcaption>图 2：站点管理页面示例。每张卡片直接呈现入口方式、UA 策略、本周期流量进度条与回源延迟；点击延迟胶囊即可重新测速，展开卡片可查看访问地址、累计流量与媒体库统计。</figcaption>
+        </figure>
+
+        <h3>三种访问入口对比</h3>
+        <div class="table-wrap">
+          <table class="wiki-table">
+            <thead>
+              <tr><th scope="col">入口模式</th><th scope="col">访问地址示例</th><th scope="col">适用场景与说明</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">独立端口</th>
+                <td><code>http://panel.example.com:9001</code></td>
+                <td>为站点绑定独立空闲监听端口；适合客户端不支持自定义路径或域名分流的场景。</td>
+              </tr>
+              <tr>
+                <th scope="row">路径前缀</th>
+                <td><code>https://panel.example.com:9090/movie</code></td>
+                <td>复用面板端口，按路径分发到不同媒体库；仅固定回源模式支持。</td>
+              </tr>
+              <tr>
+                <th scope="row">域名前缀（推荐）</th>
+                <td><code>https://movie.example.com:9090</code></td>
+                <td>通过 TLS SNI / Host 路由，无需额外端口，并支持接入边缘节点调度与自动 DNS。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>添加与编辑站点配置弹窗</h3>
+        <p>添加与编辑站点共用统一的分组表单：依次配置<strong>基本资料 → 回源方式与线路 → 访问入口 → 高级策略</strong>。输入线路地址离开输入框时会自动识别协议与端口（例如 <code>:80</code> 识别为 HTTP，<code>:443</code> 识别为 HTTPS，支持 Base URL 路径）。</p>
+
+        <figure class="wiki-figure">
+          <div class="browser-frame">
+            <div class="browser-bar"><span></span><span></span><span></span><em>Meridian 面板示例 · 编辑站点弹窗</em></div>
+            <button type="button" class="shot" data-full="images/site-form.png" data-caption="添加/编辑站点分组弹窗：回源方式开关、主线路与多条备用线路配置（示例数据）" aria-label="放大查看站点配置弹窗示例图">
+              <img src="images/site-form.png" alt="Meridian 编辑站点弹窗示例界面" width="1440" height="1000" loading="lazy">
+              <span class="shot-zoom-badge">点击放大</span>
+            </button>
+          </div>
+          <figcaption>图 3：站点配置弹窗示例。可切换固定回源 / 通用反代，配置 1 条主线路与最多 7 条备用线路，并一键执行线路测速。</figcaption>
+        </figure>
+
+        <div class="guide-grid">
+          <article class="guide-card">
+            <h3>主视频流与播放改写</h3>
+            <ul>
+              <li>普通 API、PlaybackInfo、HLS / DASH、字幕、图片与 WebSocket 默认经 Meridian 反代并自动改写。</li>
+              <li>主视频流可选<strong>反代</strong>或<strong>直连（307）</strong>：选择直连时仅在上游返回合法公网 30x（如网盘 / CDN 地址）时交给播放器直连，始终拒绝私网与回环目标。</li>
+              <li>客户端 UA <strong>默认原样透传</strong>，不内置任何伪装 UA；需要固定 UA 时可在高级策略中选择“自定义”。</li>
+            </ul>
+          </article>
+          <article class="guide-card">
+            <h3>缓存、限速、额度与保号</h3>
+            <ul>
+              <li><strong>静态资源缓存</strong>：仅缓存图片、CSS、JS、字体与 WASM；视频、音频、Range 与私有响应永不缓存。</li>
+              <li><strong>额度与限速</strong>：支持按 GB 设置周期流量上限及单连接下行限速（Mbps，不影响上传）。</li>
+              <li><strong>保号周期与固定请求头</strong>：支持 1–3650 天保号倒计时与到期前 7 天提醒；主回源固定请求头使用 <code>UPSTREAM_HEADER_KEY</code> 加密存储且绝不回显。</li>
+            </ul>
+          </article>
+        </div>
+      </section>
+
+      <!-- Section 5: Generic Proxy (Preserves website_copy.test.js contract!) -->
+      <section id="generic-proxy" class="wiki-section wiki-panel" tabindex="-1" aria-labelledby="generic-title">
+        <div class="section-head">
+          <span class="section-eyebrow">GENERIC PROXY</span>
+          <h2 id="generic-title">通用反代</h2>
+          <p class="section-desc">一个站点入口即可动态连接多台公网媒体服务器。客户端在路径栏填写完整回源 URL，每个请求按路径路由至对应的 HTTP(S) 服务。</p>
+        </div>
+
+        <div class="table-wrap">
+          <table class="wiki-table mode-comparison">
+            <caption>按使用方式选择回源模式</caption>
+            <thead>
+              <tr><th scope="col">能力</th><th scope="col">固定回源</th><th scope="col">通用反代</th></tr>
+            </thead>
+            <tbody>
+              <tr><th scope="row">回源地址</th><td>面板配置主线路与备用线路</td><td>客户端路径填写完整 HTTP(S) URL</td></tr>
+              <tr><th scope="row">访问入口</th><td>独立端口、路径前缀、域名前缀</td><td>独立端口、域名前缀</td></tr>
+              <tr><th scope="row">主视频流</th><td>反代或直连</td><td>反代</td></tr>
+              <tr><th scope="row">观看历史</th><td>站点播放记录</td><td>多来源播放记录与服务器地址</td></tr>
+              <tr><th scope="row">节点调度</th><td>域名前缀入口支持</td><td>域名前缀入口支持</td></tr>
+              <tr><th scope="row">备用线路</th><td>最多 7 条，自动故障切换</td><td>不提供</td></tr>
+              <tr><th scope="row">固定请求头、静态资源缓存、保号周期</th><td>支持</td><td>不提供</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="generic-setup">
+          <div class="generic-instructions">
+            <h3>配置步骤与安全边界</h3>
+            <ol>
+              <li>在“站点管理”中新增或编辑站点，开启“通用反代”。</li>
+              <li>选择域名前缀或独立端口入口，按需开启观看历史，保存并启用站点。</li>
+              <li>在 Emby / Jellyfin 客户端中填写站点入口作为服务器地址，并在路径栏填写完整回源 URL。</li>
+            </ol>
+            <div class="callout callout-warn">
+              <div class="callout-title">公网目标安全限制</div>
+              <p>通用反代只接受公网可路由的 HTTP(S) 目标；本机、内网、链路本地、CGNAT 和保留地址会被拒绝。每次请求会检查 DNS 的全部地址并固定连接到验证通过的公网 IP，HTTP、WebSocket 和播放重定向使用同一限制。需要访问内网服务时，请使用固定回源模式。</p>
+            </div>
+          </div>
+
+          <div class="client-example" aria-label="客户端连接示例">
+            <p class="example-label">客户端填写示例</p>
+            <dl class="client-fields">
+              <div><dt>服务器地址</dt><dd><code>https://gateway.example:9090</code></dd></div>
+              <div><dt>路径</dt><dd><code>http://origin.example:8096/emby</code></dd></div>
+            </dl>
+            <p class="example-label request-label">请求示例</p>
+            <code class="request-example">https://gateway.example:9090/http://origin.example:8096/emby/Items</code>
+          </div>
+        </div>
+
+        <div class="route-examples">
+          <article class="guide-card">
+            <h3>HTTPS、端口与挂载路径</h3>
+            <p>路径保留回源的协议、主机、端口和实际挂载路径。使用 HTTPS 回源时可填写：</p>
+            <div class="code-line"><code>https://origin.example:8920/emby</code></div>
+            <p>服务没有挂载路径时省略 <code>/emby</code>；IPv6 公网地址使用方括号包裹，例如 <code>http://[2606:4700:4700::1111]:8096/emby</code>。若需要访问本机或内网服务，请改用固定回源模式。</p>
+          </article>
+
+          <article class="guide-card">
+            <h3>内置路由格式</h3>
+            <p>客户端路径栏也可以使用 <code>/_proxy/v1/{http|https}/{主机:端口}/{回源路径}</code>，与完整回源 URL 对应：</p>
+            <div class="code-line"><code>/_proxy/v1/http/origin.example:8096/emby</code></div>
+            <div class="code-line"><code>/_proxy/v1/https/origin.example:8920/emby</code></div>
+            <p>两种格式均支持 PlaybackInfo、HLS / DASH、字幕、图片、跨源重定向与 WebSocket 改写；跨源重定向时不会将原站点的认证头与 Cookie 泄露给新目标。</p>
+          </article>
+        </div>
+
+        <div class="source-history">
+          <div>
+            <h3>多来源观看历史隔离</h3>
+            <p>在“高级策略”中开启观看历史后，同一通用入口访问不同媒体服务器或不同 API 挂载路径时，播放会话、媒体 ID 与元数据分别隔离归属。正在观看、观看记录和详情页展示的服务器地址仅保留协议、主机与端口。</p>
+          </div>
+          <dl class="source-address">
+            <dt>服务器地址</dt>
+            <dd><code>https://origin.example:8920</code></dd>
+            <dd class="source-address-detail">地址栏不包含挂载路径</dd>
+          </dl>
+        </div>
+      </section>
+
+      <!-- Section 6: HTTP/2 & Protocol Logs -->
+      <section id="http2-guide" class="wiki-section wiki-panel" tabindex="-1">
+        <div class="section-head">
+          <span class="section-eyebrow">PROTOCOL &amp; PERFORMANCE</span>
+          <h2>HTTP/2 与协议日志</h2>
+          <p class="section-desc">直接 HTTPS 入口与回源原生支持 HTTP/2（ALPN <code>h2</code>）与 HTTP/1.1 协商，WebSocket 保持 HTTP/1.1 升级隧道。</p>
+        </div>
+
+        <div class="guide-grid">
+          <article class="guide-card">
+            <h3>入站、回源与并发保护</h3>
+            <ul>
+              <li><strong>两段独立协商</strong>：客户端到 Meridian 与 Meridian 到上游分别协商；HTTPS 回源默认尝试 <code>h2</code>，不支持时自动平滑降级到 HTTP/1.1；明文 HTTP 不启用 h2c。</li>
+              <li><strong>连接与流限制</strong>：单条 HTTP/2 连接最多并发 <code>250</code> 个流（防止 Rapid Reset）；单站点上限 <code>8192</code> 并发请求，超限时返回 <code>503</code> 并在释放后自动恢复。</li>
+              <li><strong>长流友好超时</strong>：TLS 握手与请求头超时 10 秒，空闲超时 120 秒，正在传输的媒体流不设整段读写超时。</li>
+            </ul>
+          </article>
+          <article class="guide-card">
+            <h3>WebSocket 与前置 Nginx</h3>
+            <ul>
+              <li>WebSocket 与 Agent 控制面均使用 HTTP/1.1 Upgrade；不提供 RFC 8441 Extended CONNECT。</li>
+              <li>原生安装器托管的 Nginx 会按版本启用 HTTPS 入口 HTTP/2（Nginx ≥ 1.25.1 使用 <code>http2 on;</code>），而 Nginx 到 Meridian 的回环连接保持 HTTP/1.1，以完整保留 WebSocket 与 SSE 实时推送。</li>
+              <li>在「日志记录」点击单条请求即可查看真实观测到的<strong>入站协议</strong>、<strong>末次回源协议</strong>与逐跳连接复用。</li>
+            </ul>
+          </article>
+        </div>
+      </section>
+
+      <!-- Section 7: Site Icon Packs -->
+      <section id="icon-packs" class="wiki-section wiki-panel" tabindex="-1">
+        <div class="section-head">
+          <span class="section-eyebrow">CUSTOMIZATION</span>
+          <h2>站点图标包</h2>
+          <p class="section-desc">内置三套常用媒体库图标包开箱即用，支持一键刷新、HTTPS JSON 导入以及在站点卡片内按名称快速检索切换。</p>
+        </div>
+
+        <p>Meridian 默认内置<strong>离歌 Emby 专用</strong>、<strong>Sakura 圆形</strong>与<strong>良友媒体图标库</strong>三套 JSON 快照。打开「站点管理 → 管理图标包」可刷新已有来源或导入第三方公开 HTTPS JSON；点击站点卡片左侧圆形图标，可直接下拉切换图标包、搜索名称或切回“使用首字母”。</p>
+
+        <div class="code-card is-compact">
+          <div class="code-card-head">
+            <span class="code-filename">自定义图标包 JSON 格式（单包上限 4 MiB / 16384 个图标）</span>
+            <button type="button" class="copy-btn" data-copy-target="iconPackJson">复制</button>
+          </div>
+          <pre><code id="iconPackJson">{
+  "name": "我的图标包",
+  "description": "可选说明",
+  "icons": [
+    { "name": "Emby", "url": "https://cdn.example.com/emby.png" },
+    { "name": "Jellyfin", "url": "https://cdn.example.com/jellyfin.png" }
+  ]
+}</code></pre>
+        </div>
+
+        <div class="callout callout-tip">
+          <div class="callout-title">安全抓取边界</div>
+          <p>导入和刷新图标包由浏览器直接读取公开 HTTPS 链接，服务端仅校验格式与安全约束（图片 URL 必须为 HTTPS，名称不含控制字符），不会在服务端发起 SSRF 请求。</p>
+        </div>
+      </section>
+
+      <!-- Section 8: Node Scheduling -->
+      <section id="node-scheduling" class="wiki-section wiki-panel" tabindex="-1">
+        <div class="section-head">
+          <span class="section-eyebrow">FLEET SCHEDULING</span>
+          <h2>节点调度与主控模式</h2>
+          <p class="section-desc">通过一台 Controller 统一编排多台边缘 VPS 节点，按站点粒度启用全局自动择优或固定节点承载，配合 Cloudflare 精确 DNS 平滑切流。</p>
+        </div>
+
+        <figure class="wiki-figure">
+          <div class="browser-frame">
+            <div class="browser-bar"><span></span><span></span><span></span><em>Meridian 面板示例 · 节点调度</em></div>
+            <button type="button" class="shot" data-full="images/node-scheduling.png" data-caption="节点调度总览：当前全局出口、在线节点数、策略切换与边缘节点配额卡片（示例数据）" aria-label="放大查看节点调度示例图">
+              <img src="images/node-scheduling.png" alt="Meridian 节点调度示例界面" width="1440" height="900" loading="lazy">
+              <span class="shot-zoom-badge">点击放大</span>
+            </button>
+          </div>
+          <figcaption>图 4：节点调度总览示例。顶部呈现当前全局出口、在线节点与已启用调度的站点数量；下方支持在“边缘节点”与“站点路由”两视图间切换。</figcaption>
+        </figure>
+
+        <h3>三种站点调度模式</h3>
+        <div class="mode-cards">
+          <article class="guide-card">
+            <h4>1. 未启用调度（默认）</h4>
+            <p>站点继续由主控面板入口承载，不会创建或修改任何 Agent DNS 记录，与边缘节点完全解耦。</p>
+          </article>
+          <article class="guide-card">
+            <h4>2. 跟随全局调度</h4>
+            <p>由 Controller 自动过滤未启用、心跳超时、配置未应用或达到流量上限的节点，按优先级与周期用量择优切换。</p>
+          </article>
+          <article class="guide-card">
+            <h4>3. 固定到指定节点</h4>
+            <p>始终绑定管理员选择的节点；目标节点不可用时保持等待状态，绝不会在后台静默漂移至其他节点。</p>
+          </article>
+        </div>
+
+        <h3>调度前置条件与边缘证书</h3>
+        <ul class="wiki-list">
+          <li>Controller 必须使用有效 HTTPS 证书（不可用自签名），节点能主动出站 HTTPS 访问 Controller。</li>
+          <li>面板域名（如 <code>panel.admin.example.com</code>）与节点泛域名（如 <code>*.example.com</code>）必须属于同一注册域但不能相同；每台 Edge Agent 拥有独立证书与私钥，不共享 Controller 私钥。</li>
+          <li>在「TLS 与域名」配置 Cloudflare DNS API Token 后，新节点注册会自动进入边缘证书队列，也可手动执行下方命令立即签发：</li>
+        </ul>
+
+        <div class="code-card is-compact">
+          <div class="code-card-head">
+            <span class="code-filename">手动为已启用节点签发独立 Edge 证书</span>
+            <button type="button" class="copy-btn" data-copy-target="issueEdgeCertCode">复制</button>
+          </div>
+          <pre><code id="issueEdgeCertCode">docker exec meridian /app/meridian admin issue-edge-certificate</code></pre>
+        </div>
+      </section>
+
+      <!-- Section 9: Edge Agent (Preserves website_copy.test.js contract!) -->
+      <section id="agent" class="wiki-section wiki-panel" tabindex="-1" aria-labelledby="agent-title">
+        <div class="section-head">
+          <span class="section-eyebrow">EDGE AGENT</span>
+          <h2 id="agent-title">Agent 节点管理</h2>
+          <p class="section-desc">每台 Linux amd64 / arm64 边缘节点仅需运行轻量级静态二进制 <code>meridian-agent</code>，支持 systemd 与 Alpine OpenRC，一键接入并自动跟随主控升级。</p>
+        </div>
+
+        <ol class="agent-steps" role="list">
+          <li>
+            <span class="agent-step-index" aria-hidden="true">01</span>
+            <h3>从面板生成安装命令</h3>
+            <p>在“节点调度”中创建节点，复制面板生成的专用安装命令，在目标 Linux 服务器上以 root 运行。安装器下载对应架构的 Agent，并完成 SHA-256 校验与系统服务注册。</p>
+          </li>
+          <li>
+            <span class="agent-step-index" aria-hidden="true">02</span>
+            <h3>自动跟随主控版本</h3>
+            <p>已注册 Agent 通过 Controller 获取匹配版本的更新清单，自动下载、校验并升级。下载失败时保留当前程序，节点身份与配置继续保留，无需重复注册。</p>
+          </li>
+          <li>
+            <span class="agent-step-index" aria-hidden="true">03</span>
+            <h3>按站点启用节点调度</h3>
+            <p>为域名前缀入口选择节点，面板实时展示在线状态、网卡流量与配置应用情况。Agent 应用配置并通过 HTTPS / SNI 健康检查后，再切换站点 DNS。</p>
+          </li>
+        </ol>
+
+        <div class="code-card is-compact">
+          <div class="code-card-head">
+            <span class="code-filename">安装命令格式参考（请直接复制面板内一次性命令）</span>
+            <button type="button" class="copy-btn" data-copy-target="agentInstallRef">复制</button>
+          </div>
+          <pre><code id="agentInstallRef">curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
+  'https://panel.example.com:9090/api/agent/install.sh' | sudo bash -s -- \
+  --controller 'https://panel.example.com:9090' \
+  --token 'ONE_TIME_ENROLLMENT_TOKEN'</code></pre>
+        </div>
+
+        <div class="agent-network">
+          <div class="agent-listeners">
+            <h3>DNS 发布与端口监听保持一致</h3>
+            <div class="table-wrap">
+              <table class="wiki-table agent-family-table" aria-label="DNS 发布族与 Agent 监听方式">
+                <thead>
+                  <tr><th scope="col">发布族</th><th scope="col">DNS 记录</th><th scope="col">端口监听</th></tr>
+                </thead>
+                <tbody>
+                  <tr><th scope="row">V4</th><td>A</td><td>只监听 IPv4。</td></tr>
+                  <tr><th scope="row">V6</th><td>AAAA</td><td>只监听 IPv6，启用 <code>V6ONLY</code>，为其他服务保留同端口的 IPv4 监听空间。</td></tr>
+                  <tr><th scope="row">auto</th><td>按可用公网地址族发布</td><td>两族地址齐备时，分别监听 IPv4 与 IPv6。</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="table-note">auto 只有一族可发布地址时，使用这一族；两族地址均未知时，等待地址发现后再监听。</p>
+          </div>
+
+          <div class="agent-discovery">
+            <h3>公网地址，按族发现</h3>
+            <p>回环、私网、链路本地和 CGNAT 地址不会用于 DNS。某个地址族缺少本机公网地址时，Agent 通过该地址族连接 Controller，由主控观测认证请求的来源 IP，补全公网出口地址（自动排除 WARP / WireGuard 隧道网卡）。</p>
+            <p>手工填写的地址不会被自动发现覆盖。自动发现结果会在节点卡片标记“自动探测，请核对”，可在面板核对并保存。</p>
+            <p>NAT 节点需自行配置端口映射与防火墙，公网入口必须通过 HTTPS / SNI 健康检查后才会发布 DNS。</p>
+          </div>
+        </div>
+
+        <div class="agent-handoff">
+          <h3>节点就绪，再切换站点 DNS</h3>
+          <div class="flow" aria-label="节点调度请求链路">
+            <div class="flow-node"><strong>客户端</strong><span>播放请求</span></div>
+            <div class="flow-arrow" aria-hidden="true">→</div>
+            <div class="flow-node"><strong>站点域名</strong><span>精确 DNS A/AAAA</span></div>
+            <div class="flow-arrow" aria-hidden="true">→</div>
+            <div class="flow-node accent"><strong>Edge Agent</strong><span>心跳 · 配置 · 流量</span></div>
+            <div class="flow-arrow" aria-hidden="true">→</div>
+            <div class="flow-node"><strong>上游</strong><span>Emby / Jellyfin</span></div>
+          </div>
+          <div class="handoff-details">
+            <p>首次接管前，Controller 继续承接站点请求。Agent 配置就绪、HTTPS / SNI 健康检查通过并完成 DNS 切换后，节点正式接管，Controller 对该站点的新请求返回 HTTP 421。</p>
+            <p>DNS 切换只影响新连接（含 15 分钟切换缓冲），已开始的视频与 WebSocket 连接继续运行。删除在线节点时，面板会自动下发一次性卸载指令，清理 <code>meridian-agent</code> 服务与凭据，不影响机器上其他业务。</p>
+          </div>
+        </div>
+
+        <div class="code-card is-compact">
+          <div class="code-card-head">
+            <span class="code-filename">节点状态检查（systemd / OpenRC）</span>
+            <button type="button" class="copy-btn" data-copy-target="agentCheckCode">复制</button>
+          </div>
+          <pre><code id="agentCheckCode"># systemd（Debian / Ubuntu 等）
+sudo systemctl status meridian-agent --no-pager
+sudo journalctl -u meridian-agent -n 80 --no-pager
+
+# OpenRC（Alpine 等）
+sudo rc-service meridian-agent status
+sudo tail -n 80 /var/log/meridian-agent.log</code></pre>
+        </div>
+      </section>
+
+      <!-- Section 10: Request Logs & Diagnostics -->
+      <section id="logs-guide" class="wiki-section wiki-panel" tabindex="-1">
+        <div class="section-head">
+          <span class="section-eyebrow">OBSERVABILITY</span>
+          <h2>请求日志与故障诊断</h2>
+          <p class="section-desc">实时记录每一次 API、播放信息、字幕与视频流代理细节，支持多维筛选、自定义列显示与逐跳回源诊断。</p>
+        </div>
+
+        <figure class="wiki-figure">
+          <div class="browser-frame">
+            <div class="browser-bar"><span></span><span></span><span></span><em>Meridian 面板示例 · 请求日志</em></div>
+            <button type="button" class="shot" data-full="images/request-logs.png" data-caption="请求日志工作台：按站点/节点/用户/资源类别筛选，点击记录可查看协议与回源详情（示例数据）" aria-label="放大查看请求日志示例图">
+              <img src="images/request-logs.png" alt="Meridian 请求日志示例界面" width="1440" height="900" loading="lazy">
+              <span class="shot-zoom-badge">点击放大</span>
+            </button>
+          </div>
+          <figcaption>图 5：请求日志示例界面。每 5 秒自动更新同时保留当前阅读位置，可清晰核对节点、用户名、资源类别、状态码、客户端 UA 与上游透传 UA。</figcaption>
+        </figure>
+
+        <ul class="wiki-list">
+          <li><strong>回源详情排查</strong>：点击任意一条日志行即可展开详细面板，查看入站协议、末次回源协议、每跳连接复用、首字节耗时（TTFB）、缓存命中/跳过原因与通用反代来源名称。</li>
+          <li><strong>内置故障诊断</strong>：在「全局设置 → 诊断」可对任意站点或回源目标做 DNS、TLS 握手与连通性测试；测试自动拦截云元数据与链路本地地址，且不转发管理登录凭据。</li>
+        </ul>
+      </section>
+
+      <!-- Section 11: Watch History & Account Governance -->
+      <section id="watch-history-guide" class="wiki-section wiki-panel" tabindex="-1">
+        <div class="section-head">
+          <span class="section-eyebrow">PLAYBACK GOVERNANCE</span>
+          <h2>观看历史与账号治理</h2>
+          <p class="section-desc">播放记录、账号统计与封禁管理分为三个标签页。v1.11.25 起，播放记录保留开始时间，缺失的影片和剧集信息会在后台补全。</p>
+        </div>
+
+        <figure class="wiki-figure">
+          <div class="browser-frame">
+            <div class="browser-bar"><span></span><span></span><span></span><em>Meridian 面板示例 · 观看历史</em></div>
+            <button type="button" class="shot" data-full="images/watch-history.png" data-caption="观看历史页面：正在观看会话、播放进度条、站点/媒体类型筛选与 TMDB 补全（示例数据）" aria-label="放大查看观看历史示例图">
+              <img src="images/watch-history.png" alt="Meridian 观看历史示例界面" width="1440" height="900" loading="lazy">
+              <span class="shot-zoom-badge">点击放大</span>
+            </button>
+          </div>
+          <figcaption>图 6：观看历史示例界面。记录真实登录用户名、播放客户端与观看进度，支持按站点、媒体类型与时间范围快速筛选，并可开启 TMDB 自动补全海报与剧照。</figcaption>
+        </figure>
+
+        <div class="mode-cards">
+          <article class="guide-card">
+            <h4>播放记录</h4>
+            <p>实时区分“正在观看”与历史记录，明确区分客户端停止意图与源站确认停止；Agent 升级或热重载期间自动会话去重，不产生重复条目。</p>
+          </article>
+          <article class="guide-card">
+            <h4>账号统计</h4>
+            <p>支持按日 / 周 / 月 / 全量周期检索账号观看卡片，基于增量活跃观看时长（<code>watched_ms</code>）精确统计真实观影时间而非片长。</p>
+          </article>
+          <article class="guide-card">
+            <h4>封禁管理</h4>
+            <p>支持按「用户名 + 后端域名」一键封禁或解封，自动关联设备与 HMAC 摘要 Token，主控与全部在线边缘 Agent 实时同步拦截。</p>
+          </article>
+        </div>
+      </section>
+
+      <!-- Section 12: Global Settings, TLS & Telegram -->
+      <section id="settings-guide" class="wiki-section wiki-panel" tabindex="-1">
+        <div class="section-head">
+          <span class="section-eyebrow">SYSTEM CONFIGURATION</span>
+          <h2>全局设置、TLS 与通知</h2>
+          <p class="section-desc">将流量计费口径、访问控制、媒体资料（TMDB）、TLS 证书、Telegram 日报、诊断、备份与在线更新收归统一分类导航。</p>
+        </div>
+
+        <h3>基础设置与流量口径</h3>
+        <p>在「全局设置 → 基础设置」中配置单向/双向计费、周期重置日（默认每月 1 日，可选不重置）与调度时区（默认 UTC+8）；另可在「访问控制」配置地区访问策略与中转来源例外，在「媒体资料」配置 TMDB Token 与 1–3650 天历史保留期。</p>
+
+        <figure class="wiki-figure">
+          <div class="browser-frame">
+            <div class="browser-bar"><span></span><span></span><span></span><em>Meridian 面板示例 · 全局设置</em></div>
+            <button type="button" class="shot" data-full="images/global-settings.png" data-caption="全局设置工作区：分类胶囊栏、计费方向切换与流量周期设置（示例数据）" aria-label="放大查看全局设置示例图">
+              <img src="images/global-settings.png" alt="Meridian 全局设置示例界面" width="1440" height="900" loading="lazy">
+              <span class="shot-zoom-badge">点击放大</span>
+            </button>
+          </div>
+          <figcaption>图 7：全局设置示例界面。顶部分类胶囊覆盖基础设置、日志、访问控制、媒体资料、TLS 与域名、通知、诊断、备份与恢复、更新 9 大模块。</figcaption>
+        </figure>
+
+        <h3>TLS 与域名（ACME DNS-01 自动签发）</h3>
+        <p>分别填写<strong>面板访问域名</strong>与<strong>节点泛域名</strong>（同一注册域、不可相同），填入 ACME 邮箱与 Cloudflare DNS API Token 即可自动申请和续签证书；所有托管证书与状态统一保存在 <code>TLS_STATE_DIR</code>。</p>
+
+        <figure class="wiki-figure">
+          <div class="browser-frame">
+            <div class="browser-bar"><span></span><span></span><span></span><em>Meridian 面板示例 · TLS 与域名</em></div>
+            <button type="button" class="shot" data-full="images/tls-certificate.png" data-caption="TLS 与域名设置：面板域名、节点泛域名及 Cloudflare DNS-01 证书申请（示例数据）" aria-label="放大查看 TLS 与域名示例图">
+              <img src="images/tls-certificate.png" alt="Meridian TLS 与域名示例界面" width="1440" height="900" loading="lazy">
+              <span class="shot-zoom-badge">点击放大</span>
+            </button>
+          </div>
+          <figcaption>图 8：TLS 与域名配置示例。支持实时预览启用后的面板 HTTPS 地址，并由服务端加密保存 DNS API Token 用于自动续签。</figcaption>
+        </figure>
+
+        <h3>Telegram 日报与额度预警</h3>
+        <p>配置 Bot Token 与目标 Chat ID 后，可定时发送每日站点流量、请求量与保号倒计时汇总，并在站点或节点达到预设流量阈值时推送预警，内置“发送测试日报”按钮快速核验通道。</p>
+
+        <figure class="wiki-figure">
+          <div class="browser-frame">
+            <div class="browser-bar"><span></span><span></span><span></span><em>Meridian 面板示例 · Telegram 通知</em></div>
+            <button type="button" class="shot" data-full="images/telegram-report.png" data-caption="Telegram 通知设置：Bot Token、Chat ID、定时计划与流量预警阈值（示例数据）" aria-label="放大查看 Telegram 通知示例图">
+              <img src="images/telegram-report.png" alt="Meridian Telegram 通知示例界面" width="1440" height="900" loading="lazy">
+              <span class="shot-zoom-badge">点击放大</span>
+            </button>
+          </div>
+          <figcaption>图 9：Telegram 通知配置示例。发送计划遵循基础设置中的调度时区，支持按百分比自定义流量预警阈值。</figcaption>
+        </figure>
+      </section>
+
+      <!-- Section 13: Environment Variables Reference -->
+      <section id="env-reference" class="wiki-section wiki-panel" tabindex="-1">
+        <div class="section-head">
+          <span class="section-eyebrow">REFERENCE</span>
+          <h2>常用环境变量</h2>
+          <p class="section-desc">所有核心配置均可通过环境变量覆盖，适用于 Docker Compose 或 systemd <code>EnvironmentFile</code> 部署。</p>
+        </div>
+
+        <div class="table-wrap">
+          <table class="wiki-table">
+            <thead>
+              <tr><th scope="col">变量名</th><th scope="col">默认值</th><th scope="col">说明</th></tr>
+            </thead>
+            <tbody>
+              <tr><th scope="row"><code>PANEL_BIND_ADDR</code></th><td><code>0.0.0.0</code></td><td>面板监听地址。</td></tr>
+              <tr><th scope="row"><code>PORT</code></th><td><code>9090</code></td><td>面板监听端口。</td></tr>
+              <tr><th scope="row"><code>DB_PATH</code></th><td><code>meridian.db</code></td><td>SQLite 数据库文件路径（Docker 建议放 <code>/app/data/meridian.db</code>）。</td></tr>
+              <tr><th scope="row"><code>JWT_SECRET</code></th><td>自动生成</td><td>登录会话与敏感配置加密密钥；未固定时服务重启会要求重新登录。</td></tr>
+              <tr><th scope="row"><code>UPSTREAM_HEADER_KEY</code></th><td>自动生成</td><td>站点主回源固定请求头加密密钥。</td></tr>
+              <tr><th scope="row"><code>DYNAMIC_ROUTE_KEY</code></th><td>自动生成</td><td>通用反代与动态媒体能力路由签名密钥。</td></tr>
+              <tr><th scope="row"><code>TRUSTED_PROXY_CIDRS</code></th><td>回环 + 私网 + ULA</td><td>可信前置代理网段；位于这些网段的代理可通过单值 <code>X-Real-IP</code> / <code>X-Forwarded-Proto</code> 传递真实来源。</td></tr>
+              <tr><th scope="row"><code>PANEL_EXTERNAL_PROXY_ENABLED</code></th><td><code>false</code></td><td>已有外部 Nginx/Caddy 承载 Host 入口时需显式设为 <code>true</code>，并限制可信代理网段。</td></tr>
+              <tr><th scope="row"><code>ASSET_CACHE_DIR</code></th><td>数据库目录下 <code>asset-cache</code></td><td>图片与静态资源缓存目录。</td></tr>
+              <tr><th scope="row"><code>TLS_STATE_DIR</code></th><td>数据库目录下 <code>tls</code></td><td>Meridian 托管的 TLS 状态与证书目录（须为绝对路径，并与数据库分离）。</td></tr>
+              <tr><th scope="row"><code>PANEL_TLS_CERT_FILE</code> / <code>_KEY_FILE</code></th><td>托管面板证书</td><td>指定运维外部管理的面板证书，备份恢复不会覆盖或删除外部文件。</td></tr>
+              <tr><th scope="row"><code>EDGE_TLS_CERT_FILE</code> / <code>_KEY_FILE</code></th><td>托管边缘证书</td><td>指定外部边缘证书文件，节点证书状态仍由 <code>TLS_STATE_DIR</code> 管理。</td></tr>
+              <tr><th scope="row"><code>DNS_PROPAGATION_RESOLVERS</code></th><td>系统默认 resolver</td><td>逗号分隔的 IPv4 / IPv6 DNS 查询服务器，用于 ACME DNS-01 传播检查。</td></tr>
+              <tr><th scope="row"><code>DNS_PROPAGATION_TIMEOUT</code></th><td><code>120s</code></td><td>DNS-01 传播检查超时时间。</td></tr>
+              <tr><th scope="row"><code>MERIDIAN_SELF_CONTAINER</code></th><td>自动探测</td><td>Docker 在线更新时的容器名称（推荐显式设为 <code>meridian</code>）。</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Section 14: Backup, Restore & Upgrade -->
+      <section id="upgrade-guide" class="wiki-section wiki-panel" tabindex="-1">
+        <div class="section-head">
+          <span class="section-eyebrow">OPERATIONS</span>
+          <h2>备份恢复与版本升级</h2>
+          <p class="section-desc">内置分块加密备份格式 <code>.mrbak</code> 与面板内一键在线更新，确保跨版本迁移可核验、失败可回滚。</p>
+        </div>
+
+        <div class="guide-grid">
+          <article class="guide-card">
+            <h3>加密备份与恢复（<code>.mrbak</code>）</h3>
+            <ul>
+              <li>在「全局设置 → 备份与恢复」中设置密码即可导出 <code>MRDBKP02</code> 分块加密备份（兼容读取旧版 <code>MRDBKP01</code>）。</li>
+              <li>恢复前自动校验文件数、展开大小、数据库 Schema 版本、路径与证书密钥对；任何校验失败都不会破坏现有数据。</li>
+              <li>默认备份不包含 TLS 状态，仅在迁移域名或节点证书时显式勾选包含 TLS。</li>
+            </ul>
+          </article>
+          <article class="guide-card">
+            <h3>在线更新与回退注意</h3>
+            <ul>
+              <li>在「全局设置 → 更新」可查看最新正式版更新日志并点击“强制刷新”或“在线更新”（systemd 二进制原子替换 / Docker 原地重建容器）。</li>
+              <li>升级 Controller 后，全部在线 Edge Agent 会自动在后台校验 SHA-256 并平滑跟随升级，无需重新注册。</li>
+              <li>v1.11.26 使用 schema 70。跨 Schema 升级前请先导出备份；如需回退旧版程序，必须停止服务并恢复升级前对应版本的备份。</li>
+            </ul>
+          </article>
+        </div>
+      </section>
+
+      <!-- Section 15: FAQ & Troubleshooting -->
+      <section id="faq" class="wiki-section wiki-panel" tabindex="-1">
+        <div class="section-head">
+          <span class="section-eyebrow">TROUBLESHOOTING</span>
+          <h2>常见问题与排查</h2>
+          <p class="section-desc">高频部署与运行时问题速查。</p>
+        </div>
+
+        <div class="faq-list">
+          <details class="faq-item" open>
+            <summary>主控请求返回 HTTP 421 是什么原因？</summary>
+            <p>说明该站点已由边缘节点正式接管，主控为避免旧 DNS 缓存继续从主控回源而主动拒绝新请求。请刷新客户端 DNS 缓存让连接命中生效节点；若需改回主控承载，请在「节点调度」关闭该站点的调度并等待清理完成。</p>
+          </details>
+          <details class="faq-item">
+            <summary>通用反代提示“请求路径无效”或“拒绝本机/内网地址”？</summary>
+            <p>通用站点根路径没有固定回源地址，测试时必须在路径中包含完整回源 URL 或 <code>/_proxy/v1/...</code>。此外通用模式强制仅允许公网可路由目标，如果 DNS 同时解析出私网与公网 IP 或目标指向本机，整条目标会被拒绝；内网媒体库请改用固定回源模式。</p>
+          </details>
+          <details class="faq-item">
+            <summary>已挂载 <code>docker.sock</code> 或原生安装后，在线更新按钮不可用怎么办？</summary>
+            <p>Docker 旧容器需在 <code>docker-compose.yml</code> 补齐 <code>/var/run/docker.sock</code> 挂载与 <code>MERIDIAN_SELF_CONTAINER</code> 后执行 <code>docker compose up -d</code> 重建一次；Linux 原生旧部署需下载新版 <code>install.sh</code> 并以 root 运行一次 <code>bash install.sh update</code> 以补建特权更新辅助 systemd 单元。</p>
+          </details>
+          <details class="faq-item">
+            <summary>同一台 VPS 迁移到另一套 Controller 时安装脚本报错？</summary>
+            <p>安装器会探测本机已存在的 <code>state.json</code> 身份凭据，若检测到节点归属其他主控会拒绝静默覆盖。请在新主控面板中点击“重新生成脚本”并执行带 <code>--reenroll</code> 参数的命令强制重建绑定。</p>
+          </details>
+          <details class="faq-item">
+            <summary>使用前置 Nginx / Caddy 时无法启用域名前缀（Host）入口？</summary>
+            <p>请确认环境变量已设置 <code>PANEL_EXTERNAL_PROXY_ENABLED=true</code>，并将前置代理的实际源 IP 纳入 <code>TRUSTED_PROXY_CIDRS</code>，同时由前置代理覆写单值 <code>X-Real-IP</code> 与 <code>X-Forwarded-Proto</code> 请求头。</p>
+          </details>
+        </div>
+      </section>
+
+      <!-- Section 16: Full Screenshot Gallery -->
+      <section id="screenshots" class="wiki-section wiki-panel" tabindex="-1">
+        <div class="section-head">
+          <span class="section-eyebrow">VISUAL GALLERY</span>
+          <h2>面板界面示例图库</h2>
+          <p class="section-desc">汇总全套 Apple-Glass 面板核心界面示例（均为演示数据），点击任意图片可进入大图预览。</p>
+        </div>
+
+        <div class="gallery">
+          <figure>
+            <button type="button" class="shot" data-full="images/dashboard.png" data-caption="仪表盘总览与实时趋势图" aria-label="放大查看仪表盘">
+              <img src="images/dashboard.png" alt="Meridian 仪表盘" loading="lazy" width="1440" height="1040">
+            </button>
+            <figcaption>仪表盘</figcaption>
+          </figure>
+          <figure>
+            <button type="button" class="shot" data-full="images/sites.png" data-caption="站点管理卡片与流量额度" aria-label="放大查看站点管理">
+              <img src="images/sites.png" alt="Meridian 站点管理" loading="lazy" width="1440" height="900">
+            </button>
+            <figcaption>站点管理</figcaption>
+          </figure>
+          <figure>
+            <button type="button" class="shot" data-full="images/site-form.png" data-caption="添加与编辑站点分组弹窗" aria-label="放大查看添加与编辑站点">
+              <img src="images/site-form.png" alt="Meridian 编辑站点弹窗" loading="lazy" width="1440" height="1000">
+            </button>
+            <figcaption>站点配置</figcaption>
+          </figure>
+          <figure>
+            <button type="button" class="shot" data-full="images/node-scheduling.png" data-caption="节点调度与边缘配额" aria-label="放大查看节点调度">
+              <img src="images/node-scheduling.png" alt="Meridian 节点调度" loading="lazy" width="1440" height="900">
+            </button>
+            <figcaption>节点调度</figcaption>
+          </figure>
+          <figure>
+            <button type="button" class="shot" data-full="images/request-logs.png" data-caption="请求日志与协议详情" aria-label="放大查看请求日志">
+              <img src="images/request-logs.png" alt="Meridian 请求日志" loading="lazy" width="1440" height="900">
+            </button>
+            <figcaption>请求日志</figcaption>
+          </figure>
+          <figure>
+            <button type="button" class="shot" data-full="images/watch-history.png" data-caption="观看历史与进度记录" aria-label="放大查看观看历史">
+              <img src="images/watch-history.png" alt="Meridian 观看历史" loading="lazy" width="1440" height="900">
+            </button>
+            <figcaption>观看历史</figcaption>
+          </figure>
+          <figure>
+            <button type="button" class="shot" data-full="images/global-settings.png" data-caption="全局设置与流量口径" aria-label="放大查看全局设置">
+              <img src="images/global-settings.png" alt="Meridian 全局设置" loading="lazy" width="1440" height="900">
+            </button>
+            <figcaption>全局设置</figcaption>
+          </figure>
+          <figure>
+            <button type="button" class="shot" data-full="images/tls-certificate.png" data-caption="TLS 证书与域名配置" aria-label="放大查看 TLS 与域名">
+              <img src="images/tls-certificate.png" alt="Meridian TLS 与域名" loading="lazy" width="1440" height="900">
+            </button>
+            <figcaption>TLS 与域名</figcaption>
+          </figure>
+          <figure>
+            <button type="button" class="shot" data-full="images/telegram-report.png" data-caption="Telegram 日报与额度预警" aria-label="放大查看 Telegram 通知">
+              <img src="images/telegram-report.png" alt="Meridian Telegram 通知" loading="lazy" width="1440" height="900">
+            </button>
+            <figcaption>Telegram 通知</figcaption>
+          </figure>
+        </div>
+      </section>
+
+      <!-- Wiki Footer -->
+      <footer class="wiki-footer">
+        <div class="footer-brand">
+          <svg class="brand-mark" viewBox="0 0 40 40" aria-hidden="true">
+            <circle cx="20" cy="20" r="20" fill="url(#meridianMark)"/>
+            <path d="M9 28 L15 13 L19 21 L23 15 L31 28" fill="none" stroke="#fff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <div>
+            <strong>Meridian Wiki</strong>
+            <p>面向 Emby / Jellyfin 的多站点反向代理与边缘节点调度官方文档。</p>
+          </div>
+        </div>
+        <div class="footer-links">
+          <a href="https://github.com/chanhui800/Meridian" target="_blank" rel="noopener">GitHub 仓库</a>
+          <a href="https://github.com/chanhui800/Meridian/releases" target="_blank" rel="noopener">发布版本</a>
+          <a href="https://github.com/chanhui800/Meridian/blob/main/SECURITY.md" target="_blank" rel="noopener">安全报告</a>
+          <a href="https://github.com/chanhui800/Meridian/blob/main/LICENSE" target="_blank" rel="noopener">MIT 许可证</a>
+        </div>
+        <p class="footer-copy">© 2026 Meridian · Hosted on Cloudflare Pages</p>
+      </footer>
+    </main>
+
+    <!-- Right Sticky Utility Rail (Wide Desktop) -->
+    <aside class="wiki-toc-rail" aria-label="快捷入口与阅读进度">
+      <div class="rail-card">
+        <p class="rail-title">本页快捷跳转</p>
+        <nav class="rail-links" id="railLinks" aria-label="章节速览">
+          <a href="#overview">概览与核心能力</a>
+          <a href="#install">Docker / Linux 安装</a>
+          <a href="#dashboard-guide">仪表盘与趋势</a>
+          <a href="#sites-guide">固定回源与站点</a>
+          <a href="#generic-proxy">通用反代模式</a>
+          <a href="#http2-guide">HTTP/2 与协议</a>
+          <a href="#node-scheduling">节点调度</a>
+          <a href="#agent">Agent 节点管理</a>
+          <a href="#watch-history-guide">观看历史与封禁</a>
+          <a href="#settings-guide">全局设置与 TLS</a>
+          <a href="#env-reference">环境变量参考</a>
+          <a href="#faq">常见问题排查</a>
+        </nav>
+
+        <div class="rail-divider"></div>
+
+        <div class="rail-progress">
+          <div class="rail-progress-head">
+            <span>阅读进度</span>
+            <span id="readProgressText">0%</span>
+          </div>
+          <div class="rail-progress-bar"><span id="readProgressFill"></span></div>
+        </div>
+
+        <a class="rail-top-btn" href="#overview">↑ 回到顶部</a>
+      </div>
+
+      <div class="rail-card rail-release-card">
+        <span class="rail-badge">当前正式版</span>
+        <strong>v1.11.26</strong>
+        <p>双平面物理网卡账单与整机流量归因、内置 422 家服务商图标与快捷换图、Schema 升级保护与 Agent 热同步加固。</p>
+        <a href="https://github.com/chanhui800/Meridian/blob/main/docs/releases/v1.11.26.md" target="_blank" rel="noopener">完整更新日志 ↗</a>
+      </div>
+    </aside>
   </div>
 
-  <script src="app-v1.11.24.js"></script>
+  <!-- Mobile Navigation Drawer (Native Modal Dialog) -->
+  <dialog class="mobile-drawer" id="mobileDrawer" closedby="any" aria-label="Wiki 文档目录">
+    <div class="drawer-sheet">
+      <div class="drawer-head">
+        <span class="drawer-title">Meridian Wiki 目录</span>
+        <button type="button" class="icon-btn drawer-close" id="mobileDrawerClose" aria-label="关闭目录" autofocus>×</button>
+      </div>
+      <div class="drawer-body" id="mobileDrawerBody"></div>
+    </div>
+  </dialog>
+
+  <!-- Native Modal Lightbox Dialog (supports both closedby="any" and legacy fallback) -->
+  <dialog class="lightbox" id="lightbox" closedby="any" aria-label="界面示例图预览">
+    <div class="lightbox-frame">
+      <div class="lightbox-head">
+        <p class="lightbox-caption" id="lightboxCaption">界面示例预览</p>
+        <button type="button" class="lightbox-close" id="lightboxClose" aria-label="关闭预览" autofocus>×</button>
+      </div>
+      <div class="lightbox-stage">
+        <img id="lightboxImg" alt="">
+      </div>
+    </div>
+  </dialog>
+
+  <script src="app-v1.11.26.js"></script>
 </body>
 </html>

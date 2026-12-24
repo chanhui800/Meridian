@@ -1372,10 +1372,10 @@ func (d *DB) matchWatchBanRequest(siteID int64, sourceKey string, backendHosts [
 	}
 
 	type verifiedTokenCandidate struct {
-		tokenHash    string
-		tokenUID     string
+		tokenHash     string
+		tokenUID      string
 		tokenUserNorm string
-		verified     bool
+		verified      bool
 	}
 	tokenCandidates := make([]verifiedTokenCandidate, 0, len(allCreds.tokens))
 	appendTokenCandidate := func(tok string) {
@@ -1599,7 +1599,7 @@ func (d *DB) getWatchHistoryStatsAt(filter WatchHistoryStatsFilter, now time.Tim
 	activeCutoffMS := now.Add(-watchHistoryActiveWindow).UnixMilli()
 
 	conditions := []string{"1=1"}
-	args := make([]any, 0, 4)
+	args := []any{fromMS, fromMS}
 	if fromMS > 0 {
 		conditions = append(conditions, "ws.last_seen_at_ms>=?")
 		args = append(args, fromMS)
@@ -1614,7 +1614,9 @@ func (d *DB) getWatchHistoryStatsAt(filter WatchHistoryStatsFilter, now time.Tim
 	// #nosec G202 -- conditions contains only fixed SQL fragments; all values are bound parameters.
 	rows, err := d.db.Query(`SELECT ws.site_id, ws.session_hash, s.name, s.target_url, COALESCE(whs.source_address,''),
 		ws.media_item_id, ws.started_at_ms, ws.last_seen_at_ms, ws.stopped_at_ms, ws.client_stop_requested_at_ms, ws.client_stop_outcome, ws.completed, ws.position_ticks, ws.runtime_ticks, ws.watched_ms,
-		COALESCE(NULLIF(ws.user_name, ''), su.user_name, ''), ws.device_id
+		COALESCE(NULLIF(ws.user_name, ''), su.user_name, ''), ws.device_id,
+		CASE WHEN ? > ws.started_at_ms THEN (SELECT c.watched_before_ms FROM watch_session_cutoffs c
+			WHERE c.session_id=ws.id AND c.day_start_ms>=? ORDER BY c.day_start_ms LIMIT 1) END
 		FROM watch_sessions ws
 		JOIN media_items mi ON mi.id=ws.media_item_id
 		JOIN sites s ON s.id=ws.site_id
@@ -1649,9 +1651,10 @@ func (d *DB) getWatchHistoryStatsAt(filter WatchHistoryStatsFilter, now time.Tim
 		var siteID, mediaItemID, startedAtMS, lastSeenAtMS, stoppedAtMS, clientStopRequestedAtMS, positionTicks, runtimeTicks, watchedMS int64
 		var completed int
 		var sessionHash, siteName, targetURL, sourceAddr, clientStopOutcome, userName, deviceID string
+		var beforePeriod sql.NullInt64
 		if err := rows.Scan(&siteID, &sessionHash, &siteName, &targetURL, &sourceAddr,
 			&mediaItemID, &startedAtMS, &lastSeenAtMS, &stoppedAtMS, &clientStopRequestedAtMS, &clientStopOutcome, &completed, &positionTicks, &runtimeTicks, &watchedMS,
-			&userName, &deviceID); err != nil {
+			&userName, &deviceID, &beforePeriod); err != nil {
 			return WatchHistoryStatsResponse{}, err
 		}
 		entry := WatchHistoryEntry{
@@ -1704,7 +1707,16 @@ func (d *DB) getWatchHistoryStatsAt(filter WatchHistoryStatsFilter, now time.Tim
 		if lastSeenAtMS > agg.lastSeenAtMS {
 			agg.lastSeenAtMS = lastSeenAtMS
 		}
-		agg.watchedSeconds += watchSessionWatchedSeconds(watchedMS, startedAtMS, lastSeenAtMS, positionTicks, runtimeTicks, completed == 1)
+		seconds := watchSessionWatchedSeconds(watchedMS, startedAtMS, lastSeenAtMS, positionTicks, runtimeTicks, completed == 1)
+		if fromMS > 0 && startedAtMS < fromMS {
+			if beforePeriod.Valid {
+				seconds = max(int64(0), watchedMS-beforePeriod.Int64) / 1000
+			}
+			// Legacy sessions have no precise cutoffs. Their contribution can
+			// never exceed the wall-clock time inside the selected period.
+			seconds = min(seconds, max(int64(0), lastSeenAtMS-fromMS)/1000)
+		}
+		agg.watchedSeconds += seconds
 		if entry.StoppedAtMS == 0 && completed == 0 && entry.LastSeenAtMS >= activeCutoffMS && !watchHistoryEntryHasStopIntent(entry) {
 			agg.activeCount++
 		}

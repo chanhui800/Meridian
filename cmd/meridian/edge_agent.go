@@ -55,8 +55,9 @@ type edgeAgentState struct {
 }
 
 type edgeSiteIdentity struct {
-	centralID int64
-	host      string
+	centralID        int64
+	host             string
+	playbackRevision string
 }
 
 // Best-effort journal writes are coalesced; critical acceptance and ACKs
@@ -233,10 +234,11 @@ func (w *edgeStatusWriter) Unwrap() http.ResponseWriter {
 }
 
 type edgeProxyBundle struct {
-	database   *DB
-	manager    *ProxyManager
-	handler    http.Handler
-	localSites map[int64]edgeSiteIdentity
+	database        *DB
+	manager         *ProxyManager
+	handler         http.Handler
+	localSites      map[int64]edgeSiteIdentity
+	cacheNamespaces map[string]string
 	// centralSites is keyed by the stable Controller SiteID. localSites is
 	// intentionally keyed by the ephemeral in-memory SQLite ID and must never
 	// be used for lifecycle checks against Controller IDs.
@@ -321,6 +323,7 @@ func (b *edgeProxyBundle) drain(ctx context.Context) {
 type edgeAgentRuntime struct {
 	countryResolverMu             sync.Mutex
 	clientCountries               *clientCountryResolver
+	assetCache                    *assetCache
 	mu                            sync.RWMutex
 	lifecycleMu                   sync.Mutex
 	drainWG                       sync.WaitGroup
@@ -376,6 +379,12 @@ type edgeAgentRuntime struct {
 	// sequence can never refer to an older counter snapshot.
 	telemetrySampleMu sync.Mutex
 	liveRatePrevious  map[int64]edgeLiveRateSample
+	billingInterfaces []string
+	liveNICMu         sync.Mutex
+	liveNICEpoch      string
+	liveNICRX         int64
+	liveNICTX         int64
+	liveNICSampledMS  int64
 	telemetryMu       sync.Mutex
 	mediaCounts       map[int64]NodeMediaCount
 	retention         map[int64]NodeRetentionStatus
@@ -1129,6 +1138,59 @@ func (runtime *edgeAgentRuntime) sampleTelemetry(capture func()) (sequence, samp
 	return sequence, sampledAtMS
 }
 
+func (runtime *edgeAgentRuntime) setBillingInterfaces(ifaces []string) {
+	if runtime == nil {
+		return
+	}
+	normalized, err := normalizeBillingInterfacesList(ifaces)
+	if err != nil {
+		return
+	}
+	runtime.mu.Lock()
+	runtime.billingInterfaces = normalized
+	runtime.mu.Unlock()
+}
+
+func (runtime *edgeAgentRuntime) billingInterfacesSnapshot() []string {
+	if runtime == nil {
+		return nil
+	}
+	runtime.mu.RLock()
+	out := append([]string(nil), runtime.billingInterfaces...)
+	runtime.mu.RUnlock()
+	return out
+}
+
+func (runtime *edgeAgentRuntime) captureLiveNICTelemetry(sampledAtMS int64) (iface, epoch string, rx, tx int64, rxBPS, txBPS float64, valid bool) {
+	if runtime == nil {
+		return "", "", 0, 0, 0, 0, false
+	}
+	sample, err := collectHostNICSample(runtime.billingInterfacesSnapshot())
+	if err != nil {
+		return "", "", 0, 0, 0, 0, false
+	}
+	runtime.liveNICMu.Lock()
+	defer runtime.liveNICMu.Unlock()
+	if sample.InterfaceName == nicUnavailable {
+		runtime.liveNICEpoch, runtime.liveNICSampledMS = "", 0
+		return nicUnavailable, sample.CounterEpoch, 0, 0, 0, 0, false
+	}
+	if runtime.liveNICEpoch == sample.CounterEpoch && runtime.liveNICSampledMS > 0 && sampledAtMS > runtime.liveNICSampledMS &&
+		sample.RXBytes >= runtime.liveNICRX && sample.TXBytes >= runtime.liveNICTX {
+		elapsedSec := float64(sampledAtMS-runtime.liveNICSampledMS) / 1000.0
+		if elapsedSec > 0 && elapsedSec <= 30 {
+			rxBPS = float64(sample.RXBytes-runtime.liveNICRX) / elapsedSec
+			txBPS = float64(sample.TXBytes-runtime.liveNICTX) / elapsedSec
+			valid = true
+		}
+	}
+	runtime.liveNICEpoch = sample.CounterEpoch
+	runtime.liveNICRX = sample.RXBytes
+	runtime.liveNICTX = sample.TXBytes
+	runtime.liveNICSampledMS = sampledAtMS
+	return sample.InterfaceName, sample.CounterEpoch, sample.RXBytes, sample.TXBytes, rxBPS, txBPS, valid
+}
+
 func (runtime *edgeAgentRuntime) captureFullTelemetry(bootID string, sequence int64) (NodeReport, edgeSiteStatsPending, edgeTelemetryPending, error) {
 	if runtime == nil {
 		return NodeReport{}, edgeSiteStatsPending{}, edgeTelemetryPending{}, errors.New("nil Agent runtime")
@@ -1136,7 +1198,7 @@ func (runtime *edgeAgentRuntime) captureFullTelemetry(bootID string, sequence in
 	// Collect host NIC counters, network interfaces (which may wait on IMDS
 	// metadata probes), and asset cache sizes outside telemetrySampleMu so
 	// 2-second live rate sampling is never stalled behind blocking I/O.
-	report, err := edgeCollect(bootID, sequence)
+	report, err := edgeCollectWithInterfaces(bootID, sequence, runtime.billingInterfacesSnapshot())
 	if err != nil {
 		return NodeReport{}, edgeSiteStatsPending{}, edgeTelemetryPending{}, err
 	}
@@ -1573,6 +1635,29 @@ func edgeAssetCacheGeneration(site Site, route AgentSiteRoute) string {
 	return hex.EncodeToString(digest[:8])
 }
 
+// Use the runtime route contract without sibling sites, changing quota
+// baselines or presentation order. A different node, signing key or route must
+// start with an empty registry, even when it reuses the same local row ID.
+func edgePlaybackRevision(config AgentRuntimeConfig, route AgentSiteRoute) (string, error) {
+	route.Site.SortOrder = 0
+	return agentConfigHash(AgentRuntimeConfig{
+		NodeGUID: config.NodeGUID, DynamicKey: config.DynamicKey,
+		Routes: []AgentSiteRoute{route},
+	})
+}
+
+func (b *edgeProxyBundle) previousPlaybackState(localID int64, revision string) *dynamicSiteState {
+	if b == nil || b.manager == nil || localID <= 0 || revision == "" || b.localSites[localID].playbackRevision != revision {
+		return nil
+	}
+	b.manager.mu.RLock()
+	defer b.manager.mu.RUnlock()
+	if inst := b.manager.proxies[localID]; inst != nil && inst.isAccepting() {
+		return inst.dynamicState
+	}
+	return nil
+}
+
 func (s *edgeEventStore) rawKeyCopy() []byte {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1754,7 +1839,11 @@ func buildEdgeProxy(config AgentRuntimeConfig, runtime *edgeAgentRuntime) (*edge
 			created.runtimeWatchHistorySecret = append([]byte(nil), watchHistorySecret...)
 		}
 		siteIDs[site.PublicHost] = route.SiteID
-		localSites[created.ID] = edgeSiteIdentity{centralID: route.SiteID, host: site.PublicHost}
+		revision, err := edgePlaybackRevision(config, route)
+		if err != nil {
+			return fail(fmt.Errorf("site %d playback revision: %w", route.SiteID, err))
+		}
+		localSites[created.ID] = edgeSiteIdentity{centralID: route.SiteID, host: site.PublicHost, playbackRevision: revision}
 		bundle.localSites[created.ID] = localSites[created.ID]
 		if route.SiteID > 0 {
 			if database.edgeCentralSiteIDs == nil {
@@ -1844,29 +1933,46 @@ func buildEdgeProxy(config AgentRuntimeConfig, runtime *edgeAgentRuntime) (*edge
 	manager := NewProxyManager(database, nil)
 	manager.clientCountries = runtime.countryResolver()
 	bundle.manager = manager
+	if previousBundle != nil && previousBundle.manager != nil && previousBundle.manager.dynamicRuntime != nil {
+		manager.dynamicRuntime.dynamicRuntimeBudget = previousBundle.manager.dynamicRuntime.dynamicRuntimeBudget
+	}
 	if runtime.resolver != nil {
 		manager.dynamicRuntime.resolver = runtime.resolver
 	}
 	manager.pathTargetDialer = runtime.pathTargetDialer
 	manager.dynamicTransportFactory = runtime.transport
 	manager.SetHostOnlyIngressSafe(true)
-	cache := newAssetCache(filepath.Join(runtime.stateDir, "asset-cache"))
+	// The disk directory outlives a route bundle. Its publication lock and
+	// invalidation epoch must outlive it too, including slow upstream misses.
+	runtime.mu.Lock()
+	if runtime.assetCache == nil {
+		runtime.assetCache = newAssetCache(filepath.Join(runtime.stateDir, "asset-cache"))
+	}
+	cache := runtime.assetCache
+	runtime.mu.Unlock()
 	manager.SetAssetCache(cache)
+	bundle.cacheNamespaces = make(map[string]string, len(runtimeSites))
 	for _, site := range runtimeSites {
 		if site.AssetCacheNamespace == "" {
 			continue
 		}
-		if err := cache.gcSiteGenerations(assetCacheNamespacePrefix(site.AssetCacheNamespace), site.AssetCacheNamespace); err != nil {
-			return fail(fmt.Errorf("gc site %s asset cache generations: %w", site.AssetCacheNamespace, err))
-		}
+		bundle.cacheNamespaces[assetCacheNamespacePrefix(site.AssetCacheNamespace)] = site.AssetCacheNamespace
 	}
 	if err := manager.ConfigureDynamicDiscovery(dynamicKey, "", config.HTTPSPort, nil); err != nil {
 		return fail(err)
 	}
+	forceStop := make(map[int64]bool, len(config.ForceStopSiteIDs))
+	for _, id := range config.ForceStopSiteIDs {
+		forceStop[id] = true
+	}
 	for _, route := range config.Routes {
 		created := runtimeSites[strings.ToLower(strings.TrimSpace(route.Host))]
 		created.RuntimeUpstreamHeaders = route.Headers
-		if err := manager.StartSite(created); err != nil {
+		var previous *dynamicSiteState
+		if !forceStop[route.SiteID] {
+			previous = previousBundle.previousPlaybackState(previousLocalByCentral[route.SiteID], localSites[created.ID].playbackRevision)
+		}
+		if err := manager.startSiteWithPlayback(created, previous); err != nil {
 			return fail(err)
 		}
 	}
@@ -2228,18 +2334,19 @@ func (runtime *edgeAgentRuntime) apply(config AgentRuntimeConfig) (retErr error)
 		newServerStarted = true
 	}
 	if config.CacheClearGeneration > oldState.cacheClearGeneration {
-		if err := bundle.manager.ClearAssetCache(); err != nil {
-			// Stop accepting new candidate requests, restore the old handler, and
-			// only then drain the failed bundle. Shutdown may time out while an
-			// admitted request is still using the candidate, so closing it before
-			// the runtime points back at the old bundle can race that request.
-			if newServerStarted {
-				runtime.stopServer()
-			}
-			rollbackErr := runtime.rollbackApply(oldState, listenerChanged, false, err)
-			runtime.beginBundleDrain(bundle)
-			return rollbackErr
+		err = bundle.manager.ClearAssetCache()
+	}
+	if err == nil {
+		err = bundle.manager.assetCache.activateAgentNamespaces(bundle.cacheNamespaces)
+	}
+	if err != nil {
+		// Restore the old handler before draining an exposed candidate.
+		if newServerStarted {
+			runtime.stopServer()
 		}
+		rollbackErr := runtime.rollbackApply(oldState, listenerChanged, false, err)
+		runtime.beginBundleDrain(bundle)
+		return rollbackErr
 	}
 	runtime.mu.Lock()
 	runtime.appliedHash = config.ConfigHash
@@ -2691,26 +2798,27 @@ func edgeAPIRequestWithHeaders(ctx context.Context, client *http.Client, method,
 }
 
 type edgeReportAck struct {
-	Accepted                     bool     `json:"accepted"`
-	AgentState                   string   `json:"agent_state,omitempty"`
-	Error                        string   `json:"error,omitempty"`
-	AcceptedSiteIDs              []int64  `json:"accepted_site_ids"`
-	DiscardedSiteIDs             []int64  `json:"discarded_site_ids"`
-	AcceptedMediaSiteIDs         []int64  `json:"accepted_media_site_ids"`
-	DiscardedMediaSiteIDs        []int64  `json:"discarded_media_site_ids"`
-	AcceptedRetentionSiteIDs     []int64  `json:"accepted_retention_site_ids"`
-	DiscardedRetentionSiteIDs    []int64  `json:"discarded_retention_site_ids"`
-	AcceptedObservationSiteIDs   []int64  `json:"accepted_observation_site_ids"`
-	DiscardedObservationSiteIDs  []int64  `json:"discarded_observation_site_ids"`
-	AcceptedUserIdentitySiteIDs  []int64  `json:"accepted_user_identity_site_ids"`
-	DiscardedUserIdentitySiteIDs []int64  `json:"discarded_user_identity_site_ids"`
-	AcceptedEventIDs             []int64  `json:"accepted_event_ids"`
-	AcceptedEventUIDs            []string `json:"accepted_event_uids"`
-	DiscardedEventIDs            []int64  `json:"discarded_event_ids"`
-	DiscardedEventUIDs           []string `json:"discarded_event_uids"`
-	ConfigHash                   string   `json:"config_hash"`
-	ConfigChanged                bool     `json:"config_changed"`
-	PolicyChanged                bool     `json:"policy_changed,omitempty"`
+	Accepted                     bool      `json:"accepted"`
+	AgentState                   string    `json:"agent_state,omitempty"`
+	Error                        string    `json:"error,omitempty"`
+	AcceptedSiteIDs              []int64   `json:"accepted_site_ids"`
+	DiscardedSiteIDs             []int64   `json:"discarded_site_ids"`
+	AcceptedMediaSiteIDs         []int64   `json:"accepted_media_site_ids"`
+	DiscardedMediaSiteIDs        []int64   `json:"discarded_media_site_ids"`
+	AcceptedRetentionSiteIDs     []int64   `json:"accepted_retention_site_ids"`
+	DiscardedRetentionSiteIDs    []int64   `json:"discarded_retention_site_ids"`
+	AcceptedObservationSiteIDs   []int64   `json:"accepted_observation_site_ids"`
+	DiscardedObservationSiteIDs  []int64   `json:"discarded_observation_site_ids"`
+	AcceptedUserIdentitySiteIDs  []int64   `json:"accepted_user_identity_site_ids"`
+	DiscardedUserIdentitySiteIDs []int64   `json:"discarded_user_identity_site_ids"`
+	AcceptedEventIDs             []int64   `json:"accepted_event_ids"`
+	AcceptedEventUIDs            []string  `json:"accepted_event_uids"`
+	DiscardedEventIDs            []int64   `json:"discarded_event_ids"`
+	DiscardedEventUIDs           []string  `json:"discarded_event_uids"`
+	ConfigHash                   string    `json:"config_hash"`
+	ConfigChanged                bool      `json:"config_changed"`
+	PolicyChanged                bool      `json:"policy_changed,omitempty"`
+	BillingInterfaces            *[]string `json:"billing_interfaces,omitempty"`
 }
 
 const (
@@ -2927,19 +3035,30 @@ func edgeBootID() string {
 }
 
 func edgeCollect(sessionID string, sequence int64) (NodeReport, error) {
-	interfaceName := edgeDefaultInterface()
-	if interfaceName == "" {
-		return NodeReport{}, errors.New("no active network interface")
-	}
-	rx, err := edgeCounter(interfaceName, "rx_bytes")
+	return edgeCollectWithInterfaces(sessionID, sequence, nil)
+}
+
+func edgeCollectWithInterfaces(sessionID string, sequence int64, selected []string) (NodeReport, error) {
+	sample, err := collectHostNICSample(selected)
 	if err != nil {
 		return NodeReport{}, err
 	}
-	tx, err := edgeCounter(interfaceName, "tx_bytes")
-	if err != nil {
-		return NodeReport{}, err
+	primaryIface := edgeDefaultInterface()
+	if len(sample.Interfaces) > 0 && primaryIface == "" {
+		primaryIface = sample.Interfaces[0]
 	}
-	return NodeReport{BootID: sessionID, ReportSessionID: sessionID, CounterEpoch: edgeCounterEpoch(interfaceName), Sequence: sequence, InterfaceName: interfaceName, RXBytes: rx, TXBytes: tx, AgentVersion: appVersion, NetAddresses: edgeCollectNetAddresses(interfaceName), NetworkInterfaces: edgeCollectNetworkInterfaces()}, nil
+	return NodeReport{
+		BootID:            sessionID,
+		ReportSessionID:   sessionID,
+		CounterEpoch:      sample.CounterEpoch,
+		Sequence:          sequence,
+		InterfaceName:     sample.InterfaceName,
+		RXBytes:           sample.RXBytes,
+		TXBytes:           sample.TXBytes,
+		AgentVersion:      appVersion,
+		NetAddresses:      edgeCollectNetAddresses(primaryIface),
+		NetworkInterfaces: sample.AvailableInterfaces,
+	}, nil
 }
 
 var edgeAWSMetadataMu sync.Mutex
@@ -3222,16 +3341,7 @@ func trafficOctetsToBytes(value uint64) int64 {
 }
 
 func edgeNetworkInterfaceNameEligible(name string) bool {
-	lower := strings.ToLower(strings.TrimSpace(name))
-	if lower == "" || lower == "lo" {
-		return false
-	}
-	return !strings.HasPrefix(lower, "docker") && !strings.HasPrefix(lower, "br-") &&
-		!strings.HasPrefix(lower, "veth") && !strings.HasPrefix(lower, "virbr") &&
-		!strings.HasPrefix(lower, "tun") && !strings.HasPrefix(lower, "tap") &&
-		!strings.HasPrefix(lower, "wg") && !strings.HasPrefix(lower, "warp") &&
-		!strings.HasPrefix(lower, "cloudflarewarp") && !strings.HasPrefix(lower, "cloudflare-warp") &&
-		!strings.HasPrefix(lower, "tailscale") && !strings.HasPrefix(lower, "dummy")
+	return !nicInterfaceNameIsVirtual(name)
 }
 
 func edgeNetworkInterfaceEligible(iface net.Interface) bool {
@@ -3313,10 +3423,16 @@ func edgeLiveReportLoop(ctx context.Context, client *http.Client, controller, to
 			sequence++
 			telemetrySequence, sampledAtMS, stats := runtime.captureLiveTelemetry()
 			leaseID, currentEpoch := runtime.reportIdentity()
+			nicIface, nicEpoch, nicRX, nicTX, nicRXBPS, nicTXBPS, nicValid := runtime.captureLiveNICTelemetry(sampledAtMS)
+			if nicEpoch == "" {
+				nicEpoch = edgeCounterEpoch(edgeDefaultInterface())
+			}
 			report := NodeLiveReport{
 				ReportSessionID: sessionID, SessionEpoch: currentEpoch, AgentLeaseID: leaseID,
-				CounterEpoch: edgeCounterEpoch(edgeDefaultInterface()), Sequence: sequence,
+				CounterEpoch: nicEpoch, Sequence: sequence,
 				TelemetrySequence: telemetrySequence, SampledAtMS: sampledAtMS, SiteStats: stats,
+				InterfaceName: nicIface, RXBytes: nicRX, TXBytes: nicTX,
+				NICDownloadBPS: nicRXBPS, NICUploadBPS: nicTXBPS, NICRateValid: nicValid,
 			}
 			select {
 			case reports <- report:
@@ -3943,6 +4059,7 @@ func runEdgeAgent() (runErr error) {
 					updates.invalidate()
 				}
 				runtime.setLeaseID(config.AgentLeaseID)
+				runtime.setBillingInterfaces(config.BillingInterfaces)
 				// A new identity must be applied atomically. Updating the old
 				// bundle before apply would leak a failed candidate's quota into
 				// the still-serving configuration. Hash-stable refreshes are the
@@ -4121,6 +4238,9 @@ func runEdgeAgent() (runErr error) {
 					runtime.mu.Lock()
 					runtime.eventSpoolError = ""
 					runtime.mu.Unlock()
+				}
+				if ack.BillingInterfaces != nil {
+					runtime.setBillingInterfaces(*ack.BillingInterfaces)
 				}
 				ackNow := time.Now()
 				invalidateUpdates, triggerConfigFetch, immediate := edgeApplyReportAckRefresh(ack, ackNow, &lastPolicyRefreshAt, agentPolicyRefreshRetryInterval)

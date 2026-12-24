@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -96,6 +97,7 @@ func (pm *ProxyManager) captureDashboardRealtimeSample() {
 		// samples. Start a fresh visible window while keeping historical logs.
 		pm.dashboardRealtimePoints = nil
 		pm.dashboardRealtimePrev = make(map[int64]dashboardRealtimeCounter)
+		pm.dashboardRealtimeNICPrev = nil
 		pm.dashboardRealtimeEpoch = fmt.Sprintf("%x-%x", startTime.UnixNano(), dashboardRealtimeEpochSequence.Add(1))
 		pm.dashboardRealtimeRevision = 0
 		pm.trendCacheMu.Lock()
@@ -105,6 +107,7 @@ func (pm *ProxyManager) captureDashboardRealtimeSample() {
 	pm.dashboardRealtimeBillingMode = snapshot.BillingMode
 	point, next := dashboardRealtimePointFromSnapshot(snapshot, pm.dashboardRealtimePrev, sampledAtMS)
 	updates := backfillDashboardRealtimeAgentTraffic(pm.dashboardRealtimePoints, &point, snapshot.BillingMode, pm.dashboardRealtimePrev, next)
+	updates = pm.applyRealtimeNICOverlay(&point, snapshot, updates)
 	baseRevision := pm.dashboardRealtimeRevision
 	pm.dashboardRealtimeRevision++
 	pm.dashboardRealtimePrev = next
@@ -143,6 +146,18 @@ func cloneTrafficSnapshot(snapshot *TrafficSnapshot) *TrafficSnapshot {
 	if snapshot.RealtimeTelemetry != nil {
 		status := *snapshot.RealtimeTelemetry
 		cloned.RealtimeTelemetry = &status
+	}
+	if snapshot.ClusterNIC != nil {
+		nicCopy := *snapshot.ClusterNIC
+		if snapshot.ClusterNIC.Machines != nil {
+			nicCopy.Machines = append([]ClusterNICMachineSummary(nil), snapshot.ClusterNIC.Machines...)
+			for i := range nicCopy.Machines {
+				if nicCopy.Machines[i].BillingInterfaces != nil {
+					nicCopy.Machines[i].BillingInterfaces = append([]string(nil), nicCopy.Machines[i].BillingInterfaces...)
+				}
+			}
+		}
+		cloned.ClusterNIC = &nicCopy
 	}
 	return &cloned
 }
@@ -269,14 +284,14 @@ func dashboardRealtimePointFromSnapshot(snapshot *TrafficSnapshot, previous map[
 		rateAgeMS := sampledAtMS - rateReceivedAtMS
 		remoteFresh := rateReceivedAtMS > 0 && rateAgeMS >= -agentRateClockSkewToleranceMS && rateAgeMS <= agentRealtimeRateHoldWindow.Milliseconds()
 		if current.AgentRuntime && remoteFresh && current.AgentRateValid {
-			sitePoint.DownloadBPS = current.AgentDownloadBPS
-			sitePoint.UploadBPS = current.AgentUploadBPS
+			sitePoint.DownloadBPS = sanitizeNICRateBPS(current.AgentDownloadBPS)
+			sitePoint.UploadBPS = sanitizeNICRateBPS(current.AgentUploadBPS)
 		} else if exists && current.AgentRuntime && remoteFresh && current.AgentSampledAtMS <= prior.AgentSampledAtMS && deltaIn == 0 && deltaOut == 0 && prior.LastRateValid {
 			// A delayed/repeated remote sample is not proof that traffic stopped.
 			// Keep the last measured rate for this short controller tick; freshness
 			// still clears it when the Agent truly goes stale.
-			sitePoint.DownloadBPS = prior.LastDownloadBPS
-			sitePoint.UploadBPS = prior.LastUploadBPS
+			sitePoint.DownloadBPS = sanitizeNICRateBPS(prior.LastDownloadBPS)
+			sitePoint.UploadBPS = sanitizeNICRateBPS(prior.LastUploadBPS)
 		} else if current.AgentRuntime {
 			sitePoint.SpeedUnavailable = true
 			sitePoint.DownloadBPS = 0
@@ -538,8 +553,180 @@ func (pm *ProxyManager) dashboardRealtimePacketSnapshot() *TrafficSnapshot {
 		RealtimeRevision:     pm.dashboardSnapshot.RealtimeRevision,
 		RealtimeBaseRevision: pm.dashboardSnapshot.RealtimeBaseRevision,
 		RealtimeUpdates:      pm.dashboardSnapshot.RealtimeUpdates,
+		ClusterNIC:           pm.dashboardSnapshot.ClusterNIC,
 	}
 	return cloneTrafficSnapshot(packet)
+}
+
+// One cursor per machine and counter epoch. A held gauge is useful for speed
+// but never creates traffic; only a new cumulative reading can advance bytes.
+type dashboardNICCursor struct {
+	sample       nodeLiveNICState
+	advancedAtMS int64
+	mode         string
+}
+
+func newerNICSample(sample, previous nodeLiveNICState) bool {
+	if sample.TelemetrySequence > 0 && previous.TelemetrySequence > 0 {
+		return sample.TelemetrySequence > previous.TelemetrySequence
+	}
+	return sample.SampledAtMS > previous.SampledAtMS
+}
+
+// Called under dashboardRealtimeMu after the site ledger corrected its points.
+func (pm *ProxyManager) applyRealtimeNICOverlay(point *dashboardTrendPoint, snapshot *TrafficSnapshot, corrections []dashboardTrendPoint) []dashboardTrendPoint {
+	if point == nil || snapshot == nil || snapshot.ClusterNIC == nil {
+		return corrections
+	}
+	cluster := snapshot.ClusterNIC
+	point.NICDownloadBPS = cluster.CurrentDownloadBPS
+	point.NICUploadBPS = cluster.CurrentUploadBPS
+	point.NICAvailable = cluster.RateAvailable
+	point.NICMachineRates = make(map[string]dashboardNICRate, len(cluster.Machines))
+	prev := pm.dashboardRealtimeNICPrev
+	next := make(map[string]dashboardNICCursor, len(cluster.Machines))
+	changed := make(map[int64]bool, len(corrections))
+	for _, correction := range corrections {
+		changed[correction.TimestampMS] = true
+	}
+	for _, m := range cluster.Machines {
+		rate := dashboardNICRate{DownloadBPS: m.CurrentDownloadBPS, UploadBPS: m.CurrentUploadBPS, Available: m.RateValid, BillingMode: m.BillingMode}
+		cur := m.nicSample
+		if cur.SampledAtMS > 0 && cur.InterfaceName != "" && cur.InterfaceName != nicUnavailable {
+			cursor := dashboardNICCursor{sample: cur, advancedAtMS: point.TimestampMS, mode: m.BillingMode}
+			last, known := prev[m.Target]
+			old := last.sample
+			if known && old.InterfaceName == cur.InterfaceName && old.CounterEpoch == cur.CounterEpoch && old.SessionID == cur.SessionID {
+				if !newerNICSample(cur, old) {
+					cursor = last
+				} else {
+					rx := max(int64(0), cur.RXBytes-old.RXBytes)
+					tx := max(int64(0), cur.TXBytes-old.TXBytes)
+					// Divide short gaps over exactly the ticks observed since the previous advance.
+					var prior []*dashboardTrendPoint
+					if (rx > 0 || tx > 0) && last.mode == m.BillingMode && point.TimestampMS-last.advancedAtMS <= hostNICRateStaleWindow.Milliseconds() {
+						for i := len(pm.dashboardRealtimePoints) - 1; i >= 0; i-- {
+							p := &pm.dashboardRealtimePoints[i]
+							if p.TimestampMS <= last.advancedAtMS {
+								break
+							}
+							if _, ok := p.NICMachineRates[m.Target]; !ok {
+								break
+							}
+							prior = append(prior, p)
+						}
+					}
+					count := len(prior) + 1
+					for i, p := range prior {
+						oldRate := p.NICMachineRates[m.Target]
+						oldRate.RXBytes = distributedCounterPart(rx, count, count-2-i)
+						oldRate.TXBytes = distributedCounterPart(tx, count, count-2-i)
+						p.NICMachineRates[m.Target] = oldRate
+						changed[p.TimestampMS] = true
+					}
+					rate.RXBytes = distributedCounterPart(rx, count, count-1)
+					rate.TXBytes = distributedCounterPart(tx, count, count-1)
+				}
+			}
+			next[m.Target] = cursor
+		}
+		point.NICMachineRates[m.Target] = rate
+	}
+	pm.dashboardRealtimeNICPrev = next
+	for _, site := range snapshot.LiveSites {
+		contrib, ok := point.SiteContributions[site.ID]
+		if !ok {
+			continue
+		}
+		contrib.nicTarget = "host"
+		if site.AgentRuntime && site.AgentNodeID > 0 {
+			contrib.nicTarget = fmt.Sprintf("node:%d", site.AgentNodeID)
+		}
+		point.SiteContributions[site.ID] = contrib
+	}
+	priceRealtimeNIC(point)
+	if len(changed) == 0 {
+		return nil
+	}
+	updates := make([]dashboardTrendPoint, 0, len(changed))
+	for i := range pm.dashboardRealtimePoints {
+		p := &pm.dashboardRealtimePoints[i]
+		if changed[p.TimestampMS] {
+			priceRealtimeNIC(p)
+			updates = append(updates, cloneDashboardTrendPoint(*p))
+		}
+	}
+	return updates
+}
+
+func priceRealtimeNIC(point *dashboardTrendPoint) {
+	point.NICRXBytes, point.NICTXBytes, point.NICTrafficBytes = 0, 0, 0
+	for target, rate := range point.NICMachineRates {
+		rate.MeridianTrafficBytes, rate.MeridianBPS = 0, 0
+		rate.TrafficBytes = nicBillableBytes(rate.BillingMode, rate.RXBytes, rate.TXBytes)
+		point.NICRXBytes = saturatingAddInt64(point.NICRXBytes, rate.RXBytes)
+		point.NICTXBytes = saturatingAddInt64(point.NICTXBytes, rate.TXBytes)
+		point.NICTrafficBytes = saturatingAddInt64(point.NICTrafficBytes, rate.TrafficBytes)
+		point.NICMachineRates[target] = rate
+	}
+	var payloadRate float64
+	var total int64
+	for _, site := range point.SiteContributions {
+		rate, ok := point.NICMachineRates[site.nicTarget]
+		if !ok {
+			continue
+		}
+		if !site.SpeedUnavailable {
+			bps := max(0.0, site.DownloadBPS+site.UploadBPS)
+			rate.MeridianBPS += bps
+			payloadRate += bps
+		}
+		billable := proxyToNICBillingEquivalent(rate.BillingMode, site.BytesIn, site.BytesOut, site.CacheBytesOut)
+		rate.MeridianTrafficBytes = saturatingAddInt64(rate.MeridianTrafficBytes, billable)
+		total = saturatingAddInt64(total, billable)
+		point.NICMachineRates[site.nicTarget] = rate
+	}
+	point.NICMeridianBPS = &payloadRate
+	point.NICMeridianTrafficBytes = &total
+}
+
+func projectRealtimePointForNICTarget(point dashboardTrendPoint, nicTarget string) dashboardTrendPoint {
+	nicTarget = strings.TrimSpace(strings.ToLower(nicTarget))
+	if nicTarget == "" || nicTarget == "all" {
+		if point.NICMeridianBPS == nil {
+			v := point.DownloadBPS + point.UploadBPS
+			point.NICMeridianBPS = &v
+		}
+		if point.NICMeridianTrafficBytes == nil {
+			v := point.Traffic
+			point.NICMeridianTrafficBytes = &v
+		}
+		return point
+	}
+	if rate, ok := point.NICMachineRates[nicTarget]; ok {
+		point.NICDownloadBPS = rate.DownloadBPS
+		point.NICUploadBPS = rate.UploadBPS
+		point.NICRXBytes = rate.RXBytes
+		point.NICTXBytes = rate.TXBytes
+		point.NICTrafficBytes = rate.TrafficBytes
+		point.NICAvailable = rate.Available
+		v := rate.MeridianBPS
+		point.NICMeridianBPS = &v
+		mt := rate.MeridianTrafficBytes
+		point.NICMeridianTrafficBytes = &mt
+	} else {
+		point.NICDownloadBPS = 0
+		point.NICUploadBPS = 0
+		point.NICRXBytes = 0
+		point.NICTXBytes = 0
+		point.NICTrafficBytes = 0
+		point.NICAvailable = false
+		zero := 0.0
+		point.NICMeridianBPS = &zero
+		zeroBytes := int64(0)
+		point.NICMeridianTrafficBytes = &zeroBytes
+	}
+	return point
 }
 
 func cloneDashboardTrendPoints(points []dashboardTrendPoint) []dashboardTrendPoint {
@@ -554,6 +741,23 @@ func cloneDashboardTrendPoints(points []dashboardTrendPoint) []dashboardTrendPoi
 }
 
 func cloneDashboardTrendPoint(point dashboardTrendPoint) dashboardTrendPoint {
+	if point.NICMeridianBPS != nil {
+		v := *point.NICMeridianBPS
+		point.NICMeridianBPS = &v
+	}
+	if point.NICMeridianTrafficBytes != nil {
+		v := *point.NICMeridianTrafficBytes
+		point.NICMeridianTrafficBytes = &v
+	}
+	if len(point.NICMachineRates) > 0 {
+		rates := make(map[string]dashboardNICRate, len(point.NICMachineRates))
+		for k, v := range point.NICMachineRates {
+			rates[k] = v
+		}
+		point.NICMachineRates = rates
+	} else {
+		point.NICMachineRates = nil
+	}
 	if len(point.SiteContributions) == 0 {
 		point.SiteContributions = nil
 		return point

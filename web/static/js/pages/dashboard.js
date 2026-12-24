@@ -11,8 +11,10 @@ let dashboardVisibilityUnsub = null;
 let dashboardLastSecondaryRefreshMS = 0;
 let dashboardTrendThemeObserver = null;
 let dashboardTrendChartInstance = null;
-let dashboardTrendState = { siteId: 'all', range: 'realtime', customStart: '', customEnd: '' };
+let dashboardTrendState = { siteId: 'all', range: 'realtime', customStart: '', customEnd: '', scope: 'proxy', nicTarget: 'all' };
 let dashboardTrendData = null;
+let dashboardTrendDataKey = '';
+let dashboardClusterNIC = null;
 let dashboardSites = [];
 let dashboardSitesInitialized = false;
 let dashboardSpeedSamples = new Map();
@@ -70,10 +72,80 @@ function dashboardSelectConsoleMetric(metric, focus = false) {
       if (key === metric && focus) tab.focus();
     }
   });
-  const legendEl = document.getElementById('dashboard-trend-legend');
-  if (legendEl) legendEl.hidden = metric !== 'speed';
+  dashboardSyncScopeButtons();
+  dashboardSyncNICCardSelection();
   dashboardUpdateTrendSummaryBar();
   renderDashboardTrendChart();
+}
+
+function dashboardNICBillingLabel(mode) {
+  switch (String(mode || '').toLowerCase()) {
+    case 'bidirectional': return '双向';
+    case 'inbound': return '入站';
+    case 'max': return '取大';
+    default: return '出站';
+  }
+}
+
+function dashboardSyncScopeButtons() {
+  const isNIC = dashboardTrendState.scope === 'nic';
+  const globalRequests = isNIC && dashboardConsoleMetric === 'requests';
+  document.querySelectorAll('[data-trend-scope]').forEach(btn => {
+    const active = btn.dataset.trendScope === (isNIC ? 'nic' : 'proxy');
+    btn.classList.toggle('is-active', active);
+    btn.setAttribute('aria-checked', String(active));
+    btn.tabIndex = active ? 0 : -1;
+  });
+  const siteWrap = document.getElementById('dashboard-trend-site-wrap');
+  const nicWrap = document.getElementById('dashboard-trend-nic-wrap');
+  if (siteWrap) siteWrap.hidden = isNIC;
+  if (nicWrap) nicWrap.hidden = !isNIC || globalRequests;
+  const nicSelect = document.getElementById('dashboard-trend-nic-target');
+  if (nicSelect) nicSelect.disabled = globalRequests;
+  const reqTab = document.getElementById('console-tab-requests');
+  if (reqTab) reqTab.textContent = isNIC ? '全站请求' : '请求';
+  dashboardSyncLegendButtons();
+}
+
+function dashboardSyncLegendButtons() {
+  const legendEl = document.getElementById('dashboard-trend-legend');
+  if (!legendEl) return;
+  const isNIC = dashboardTrendState.scope === 'nic';
+  const showLegend = dashboardConsoleMetric === 'speed' || (isNIC && dashboardConsoleMetric === 'traffic');
+  legendEl.hidden = !showLegend;
+  if (!showLegend) return;
+  const items = isNIC
+    ? (dashboardConsoleMetric === 'speed'
+      ? [
+        { key: 'download', label: '入站 RX', cls: 'is-download' },
+        { key: 'upload', label: '出站 TX', cls: 'is-upload' },
+        { key: 'meridian', label: 'Meridian', cls: 'is-meridian' },
+      ]
+      : [
+        { key: 'traffic', label: '整机网卡', cls: 'is-download' },
+        { key: 'meridian', label: 'Meridian', cls: 'is-meridian' },
+      ])
+    : [
+      { key: 'download', label: '下载', cls: 'is-download' },
+      { key: 'upload', label: '上传', cls: 'is-upload' },
+    ];
+  legendEl.innerHTML = items.map(item => {
+    const hidden = dashboardTrendChartInstance && typeof dashboardTrendChartInstance.isSeriesHidden === 'function'
+      ? dashboardTrendChartInstance.isSeriesHidden(item.key, dashboardTrendState.scope, dashboardConsoleMetric)
+      : false;
+    return `<button type="button" class="console-legend-toggle${hidden ? ' is-muted' : ''}" data-legend-series="${item.key}" aria-pressed="${String(!hidden)}"><i class="dtc-legend-dot ${item.cls}"></i>${item.label}</button>`;
+  }).join('');
+  legendEl.querySelectorAll('[data-legend-series]').forEach(btn => {
+    btn.onclick = () => {
+      if (!dashboardTrendChartInstance) return;
+      const key = btn.dataset.legendSeries;
+      const visible = dashboardTrendChartInstance.toggleSeries(key);
+      const isHidden = dashboardTrendChartInstance.isSeriesHidden(key);
+      btn.setAttribute('aria-pressed', String(!isHidden));
+      btn.classList.toggle('is-muted', isHidden);
+      return visible;
+    };
+  });
 }
 
 function dashboardSyncRangeButtons() {
@@ -120,6 +192,46 @@ function dashboardSetCustomError(message) {
   errEl.hidden = !message;
 }
 
+function dashboardTrendQuery() {
+  const { scope, range, siteId, nicTarget, customStart, customEnd } = dashboardTrendState;
+  const isNIC = scope === 'nic';
+  // All realtime host filters operate on the same, unprojected cluster window.
+  return {
+    scope: isNIC ? 'nic' : 'proxy',
+    site: isNIC ? 'all' : String(siteId || 'all'),
+    nic: isNIC && range !== 'realtime' ? String(nicTarget || 'all') : undefined,
+    range,
+    start: range === 'custom' ? customStart : '',
+    end: range === 'custom' ? customEnd : '',
+  };
+}
+
+function dashboardSyncNICCardSelection() {
+  const section = document.getElementById('dashboard-nic-section');
+  if (!section) return;
+  const active = dashboardTrendState.scope === 'nic' && dashboardConsoleMetric !== 'requests';
+  section.querySelectorAll('.console-nic-card[data-nic-target]').forEach(card => {
+    const selected = active && card.dataset.nicTarget === dashboardTrendState.nicTarget;
+    card.classList.toggle('is-selected', selected);
+    card.setAttribute('aria-pressed', String(selected));
+  });
+}
+
+function dashboardSelectNICTarget(target) {
+  const changedScope = dashboardTrendState.scope !== 'nic';
+  dashboardTrendState.scope = 'nic';
+  dashboardTrendState.nicTarget = target;
+  const select = document.getElementById('dashboard-trend-nic-target');
+  if (select) select.value = target;
+  if (dashboardConsoleMetric === 'requests') dashboardSelectConsoleMetric('speed');
+  else {
+    dashboardSyncScopeButtons();
+    dashboardSyncNICCardSelection();
+  }
+  if (dashboardTrendState.range === 'realtime' && !changedScope) updateDashboardTrendRealtime();
+  else void loadDashboardTrends();
+}
+
 function setupDashboardTrendControls() {
   const siteSelect = document.getElementById('dashboard-trend-site');
   if (siteSelect) {
@@ -132,6 +244,30 @@ function setupDashboardTrendControls() {
       void loadDashboardTrends();
     };
   }
+  const nicSelect = document.getElementById('dashboard-trend-nic-target');
+  if (nicSelect) {
+    nicSelect.value = dashboardTrendState.nicTarget || 'all';
+    nicSelect.onchange = () => dashboardSelectNICTarget(nicSelect.value || 'all');
+  }
+  const scopeButtons = Array.from(document.querySelectorAll('[data-trend-scope]'));
+  scopeButtons.forEach((btn, idx) => {
+    btn.onclick = () => {
+      const nextScope = btn.dataset.trendScope === 'nic' ? 'nic' : 'proxy';
+      if (dashboardTrendState.scope === nextScope) return;
+      dashboardTrendState.scope = nextScope;
+      dashboardSyncScopeButtons();
+      dashboardSyncNICCardSelection();
+      void loadDashboardTrends();
+    };
+    btn.onkeydown = event => {
+      if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+        event.preventDefault();
+        const nextBtn = scopeButtons[(idx + 1) % scopeButtons.length];
+        nextBtn.focus();
+        nextBtn.click();
+      }
+    };
+  });
   const initialStartInput = document.getElementById('dashboard-trend-start');
   const initialEndInput = document.getElementById('dashboard-trend-end');
   if (initialStartInput && dashboardTrendState.customStart) initialStartInput.value = dashboardTrendState.customStart;
@@ -206,20 +342,8 @@ function setupDashboardTrendControls() {
     };
   }
 
-  document.querySelectorAll('[data-legend-series]').forEach(btn => {
-    btn.onclick = () => {
-      if (!dashboardTrendChartInstance) return;
-      const key = btn.dataset.legendSeries;
-      const visible = dashboardTrendChartInstance.toggleSeries(key);
-      // Only update button pressed state when toggle succeeded
-      const isHidden = dashboardTrendChartInstance.isSeriesHidden(key);
-      btn.setAttribute('aria-pressed', String(!isHidden));
-      btn.classList.toggle('is-muted', isHidden);
-      return visible;
-    };
-  });
-
   dashboardSyncRangeButtons();
+  dashboardSyncScopeButtons();
 }
 
 function setupDashboardConsoleControls() {
@@ -388,13 +512,19 @@ function renderDashboard() {
         </div>
       </section>
       <div class="console-load-error" id="console-bootstrap-error" role="alert" hidden><span>站点信息暂时无法读取，稍后重试。</span><button type="button" class="console-button" id="console-bootstrap-retry">重新读取</button></div>
+      <section class="console-panel console-nic-panel" id="dashboard-nic-section" aria-label="主机物理网卡账单与业务占比" hidden></section>
       <div class="console-dashboard-body">
         <section class="console-panel console-trend-panel" aria-label="数据趋势">
           <div class="console-panel-heading console-trend-head">
-            <div><h2>流量与访问</h2><p>实时采样与历史周期统一口径</p></div>
+            <div><h2>流量与访问</h2><p>实时与历史流量趋势</p></div>
             <div class="console-trend-filters">
               <span class="console-trend-warn" id="dashboard-trend-warn" hidden></span>
-              <label><span class="sr-only">站点</span><select id="dashboard-trend-site" class="form-select" aria-label="选择趋势站点"><option value="all">全部站点</option></select></label>
+              <div class="console-scope-group" role="radiogroup" aria-label="统计口径">
+                <button type="button" class="console-range-btn is-active" id="dashboard-scope-proxy" role="radio" aria-checked="true" tabindex="0" data-trend-scope="proxy">Meridian</button>
+                <button type="button" class="console-range-btn" id="dashboard-scope-nic" role="radio" aria-checked="false" tabindex="-1" data-trend-scope="nic">整机网卡</button>
+              </div>
+              <label id="dashboard-trend-site-wrap"><span class="sr-only">站点</span><select id="dashboard-trend-site" class="form-select" aria-label="选择趋势站点"><option value="all">全部站点</option></select></label>
+              <label id="dashboard-trend-nic-wrap" hidden><span class="sr-only">主机网卡目标</span><select id="dashboard-trend-nic-target" class="form-select" aria-label="选择网卡主机"><option value="all">全部主机网卡</option><option value="host">主控本机</option></select></label>
             </div>
           </div>
           <div class="console-trend-toolbar">
@@ -410,7 +540,7 @@ function renderDashboard() {
             <label>结束时间<input type="datetime-local" id="dashboard-trend-end" class="form-input" step="60" aria-label="趋势结束时间"></label><button type="button" class="console-button is-primary" id="dashboard-trend-apply">应用</button>
           </div>
           <div class="console-trend-error" id="dashboard-trend-custom-error" role="alert" hidden></div>
-          <div class="console-load-error" id="console-trend-load-error" role="alert" hidden><span>趋势暂时无法读取，已保留当前数据。</span><button type="button" class="console-button" id="console-trend-retry">重试</button></div>
+          <div class="console-load-error" id="console-trend-load-error" role="alert" hidden><span>趋势暂时无法读取，请重试。</span><button type="button" class="console-button" id="console-trend-retry">重试</button></div>
           <div class="console-trend-summary-bar" id="dashboard-trend-summary-bar">
             <div class="console-trend-kpis" id="dashboard-trend-kpis">
               <div class="console-trend-kpi"><span class="console-trend-kpi-label" id="dashboard-kpi-label-1">当前速率</span><strong class="console-trend-kpi-val" id="dashboard-kpi-val-1">—</strong></div>
@@ -580,6 +710,19 @@ function dashboardNormalizeRealtimePoint(point) {
   if (point.speed_unavailable) normalized.speed_unavailable = true;
   if (Number(point.unavailable_sites || 0) > 0) normalized.unavailable_sites = Number(point.unavailable_sites);
   if (Number(point.total_agent_sites || 0) > 0) normalized.total_agent_sites = Number(point.total_agent_sites);
+  if (point.nic_machine_rates || point.nic_available || point.nic_rx_bytes != null || point.nic_tx_bytes != null || point.nic_download_bps != null || point.nic_upload_bps != null || point.nic_traffic_bytes != null || point.nic_meridian_bps != null || point.nic_meridian_traffic_bytes != null) {
+    normalized.nic_available = Boolean(point.nic_available);
+    normalized.nic_download_bps = Math.max(0, Number(point.nic_download_bps) || 0);
+    normalized.nic_upload_bps = Math.max(0, Number(point.nic_upload_bps) || 0);
+    normalized.nic_rx_bytes = Math.max(0, Number(point.nic_rx_bytes) || 0);
+    normalized.nic_tx_bytes = Math.max(0, Number(point.nic_tx_bytes) || 0);
+    normalized.nic_traffic_bytes = Math.max(0, Number(point.nic_traffic_bytes) || 0);
+    if (point.nic_meridian_bps != null) normalized.nic_meridian_bps = Math.max(0, Number(point.nic_meridian_bps) || 0);
+    if (point.nic_meridian_traffic_bytes != null) normalized.nic_meridian_traffic_bytes = Math.max(0, Number(point.nic_meridian_traffic_bytes) || 0);
+  }
+  if (point.nic_machine_rates && typeof point.nic_machine_rates === 'object') {
+    normalized.nic_machine_rates = point.nic_machine_rates;
+  }
   if (point.site_contributions && typeof point.site_contributions === 'object') {
     const contributions = {};
     for (const [siteKey, contribution] of Object.entries(point.site_contributions)) {
@@ -658,6 +801,7 @@ function dashboardAcceptRealtimeEpoch(metadata) {
 
 function dashboardTriggerRealtimeRecovery() {
   if (Router.current !== 'dashboard' || dashboardTrendState.range !== 'realtime') return;
+  if (typeof meridianPollingPaused === 'function' && meridianPollingPaused()) return;
   const now = Date.now();
   if (dashboardRealtimeRecoveryAbortController || (dashboardRealtimeLastRecoveryMS > 0 && now - dashboardRealtimeLastRecoveryMS < 4000)) {
     return;
@@ -666,13 +810,15 @@ function dashboardTriggerRealtimeRecovery() {
   const controller = dashboardCreateAbortController();
   dashboardRealtimeRecoveryAbortController = controller;
   const requestedEpoch = dashboardRealtimeEpoch;
-  const requestedKey = String(dashboardTrendState.siteId || 'all');
-  API.dashboardTrends(requestedKey, 'realtime', '', '', controller.signal)
+  const query = dashboardTrendQuery();
+  const requestKey = JSON.stringify(query);
+  API.dashboardTrends(query.site, 'realtime', '', '', controller.signal)
     .then(data => {
       if (controller.signal.aborted || !data || Router.current !== 'dashboard') return;
-      if (dashboardTrendState.range !== 'realtime' || String(dashboardTrendState.siteId || 'all') !== requestedKey) return;
-      if (!dashboardMergeServerRealtimePoints(data, requestedEpoch, requestedKey)) return;
+      if (dashboardRealtimeRecoveryAbortController !== controller || JSON.stringify(dashboardTrendQuery()) !== requestKey) return;
+      if (!dashboardMergeServerRealtimePoints(data, requestedEpoch, query.site)) return;
       dashboardTrendData = data;
+      dashboardTrendDataKey = requestKey;
       dashboardUpdateTrendSummaryBar();
       renderDashboardTrendChart();
     })
@@ -814,10 +960,45 @@ function dashboardMergeServerRealtimePoints(data, requestedEpoch, requestedKey) 
   return true;
 }
 
+function dashboardProjectPointForNICTarget(pt, nicTarget) {
+  if (!pt || !nicTarget || nicTarget === 'all') return pt;
+  const rates = pt.nic_machine_rates;
+  if (!rates || typeof rates !== 'object') return pt;
+  const entry = rates[nicTarget];
+  if (!entry) {
+    return {
+      ...pt,
+      nic_download_bps: 0,
+      nic_upload_bps: 0,
+      nic_rx_bytes: 0,
+      nic_tx_bytes: 0,
+      nic_traffic_bytes: 0,
+      nic_meridian_bps: 0,
+      nic_meridian_traffic_bytes: 0,
+      nic_available: false,
+    };
+  }
+  return {
+    ...pt,
+    nic_download_bps: Math.max(0, Number(entry.download_bps) || 0),
+    nic_upload_bps: Math.max(0, Number(entry.upload_bps) || 0),
+    nic_rx_bytes: Math.max(0, Number(entry.rx_bytes) || 0),
+    nic_tx_bytes: Math.max(0, Number(entry.tx_bytes) || 0),
+    nic_traffic_bytes: Math.max(0, Number(entry.traffic_bytes) || 0),
+    nic_meridian_bps: Math.max(0, Number(entry.meridian_bps) || 0),
+    nic_meridian_traffic_bytes: Math.max(0, Number(entry.meridian_traffic_bytes) || 0),
+    nic_available: Boolean(entry.available),
+  };
+}
+
 function dashboardTrendChartPoints() {
-  const key = String(dashboardTrendState.siteId || 'all');
+  const isNIC = dashboardTrendState.scope === 'nic';
+  const key = dashboardTrendQuery().site;
   if (dashboardTrendState.range === 'realtime') {
     const samples = dashboardRealtimeTrendSamples.get(key) || [];
+    if (isNIC && dashboardTrendState.nicTarget && dashboardTrendState.nicTarget !== 'all') {
+      return samples.map(pt => dashboardProjectPointForNICTarget(pt, dashboardTrendState.nicTarget));
+    }
     return samples.slice();
   }
   return Array.isArray(dashboardTrendData?.points) ? dashboardTrendData.points : [];
@@ -829,7 +1010,7 @@ function dashboardRealtimeChartBounds(points) {
   return { start: end - dashboardRealtimeWindowDurationMS, end };
 }
 
-function dashboardComputeRealtimeSummary(points) {
+function dashboardComputeRealtimeSummary(points, nicTarget = 'all') {
   const summary = {
     total_traffic: 0,
     total_bytes_in: 0,
@@ -845,11 +1026,25 @@ function dashboardComputeRealtimeSummary(points) {
     peak_traffic: 0,
     unavailable_sites: 0,
     total_agent_sites: 0,
+    nic_total_traffic: 0,
+    nic_total_rx: 0,
+    nic_total_tx: 0,
+    nic_peak_download_bps: 0,
+    nic_peak_upload_bps: 0,
+    nic_avg_download_bps: 0,
+    nic_avg_upload_bps: 0,
+    nic_current_download_bps: 0,
+    nic_current_upload_bps: 0,
+    nic_available: false,
   };
   if (!points || !points.length) return summary;
   let validSpeed = 0;
   let sumDown = 0;
   let sumUp = 0;
+  let validNIC = 0;
+  let sumNICDown = 0;
+  let sumNICUp = 0;
+  const maxByMachine = new Map();
   for (const pt of points) {
     const traffic = Math.max(0, Number(pt.traffic_bytes) || 0);
     const req = Math.max(0, Number(pt.requests) || 0);
@@ -870,7 +1065,41 @@ function dashboardComputeRealtimeSummary(points) {
       if (down > summary.peak_download_bps) summary.peak_download_bps = down;
       if (up > summary.peak_upload_bps) summary.peak_upload_bps = up;
     }
+    // A max(RX,TX) tariff applies once per machine across the window. Keep
+    // aggregate-only points from older Controllers at their reported value.
+    const rates = pt.nic_machine_rates;
+    let hasMachineBilling = false;
+    if (rates) {
+      const entries = nicTarget === 'all' ? Object.entries(rates) : [[nicTarget, rates[nicTarget]]];
+      for (const [target, rate] of entries) {
+        if (!rate || (!rate.billing_mode && rate.traffic_bytes == null)) continue;
+        hasMachineBilling = true;
+        if (rate.billing_mode === 'max') {
+          const totals = maxByMachine.get(target) || { rx: 0, tx: 0 };
+          totals.rx += Math.max(0, Number(rate.rx_bytes) || 0);
+          totals.tx += Math.max(0, Number(rate.tx_bytes) || 0);
+          maxByMachine.set(target, totals);
+        } else {
+          summary.nic_total_traffic += Math.max(0, Number(rate.traffic_bytes) || 0);
+        }
+      }
+    }
+    if (!hasMachineBilling) {
+      summary.nic_total_traffic += Math.max(0, Number(pt.nic_traffic_bytes) || 0);
+    }
+    summary.nic_total_rx += Math.max(0, Number(pt.nic_rx_bytes) || 0);
+    summary.nic_total_tx += Math.max(0, Number(pt.nic_tx_bytes) || 0);
+    if (pt.nic_available) {
+      validNIC++;
+      const nd = Math.max(0, Number(pt.nic_download_bps) || 0);
+      const nu = Math.max(0, Number(pt.nic_upload_bps) || 0);
+      sumNICDown += nd;
+      sumNICUp += nu;
+      if (nd > summary.nic_peak_download_bps) summary.nic_peak_download_bps = nd;
+      if (nu > summary.nic_peak_upload_bps) summary.nic_peak_upload_bps = nu;
+    }
   }
+  for (const totals of maxByMachine.values()) summary.nic_total_traffic += Math.max(totals.rx, totals.tx);
   const last = points[points.length - 1];
   summary.current_download_bps = last.speed_unavailable ? 0 : Math.max(0, Number(last.download_bps) || 0);
   summary.current_upload_bps = last.speed_unavailable ? 0 : Math.max(0, Number(last.upload_bps) || 0);
@@ -879,6 +1108,13 @@ function dashboardComputeRealtimeSummary(points) {
   if (validSpeed > 0) {
     summary.avg_download_bps = sumDown / validSpeed;
     summary.avg_upload_bps = sumUp / validSpeed;
+  }
+  summary.nic_available = Boolean(last.nic_available);
+  summary.nic_current_download_bps = last.nic_available ? Math.max(0, Number(last.nic_download_bps) || 0) : 0;
+  summary.nic_current_upload_bps = last.nic_available ? Math.max(0, Number(last.nic_upload_bps) || 0) : 0;
+  if (validNIC > 0) {
+    summary.nic_avg_download_bps = sumNICDown / validNIC;
+    summary.nic_avg_upload_bps = sumNICUp / validNIC;
   }
   return summary;
 }
@@ -894,9 +1130,11 @@ function dashboardBucketGranularityLabel(seconds) {
 
 function dashboardUpdateTrendSummaryBar() {
   const isRealtime = dashboardTrendState.range === 'realtime';
+  const isNIC = dashboardTrendState.scope === 'nic';
+  const globalRequests = isNIC && dashboardConsoleMetric === 'requests';
   const points = dashboardTrendChartPoints();
   const summary = isRealtime
-    ? dashboardComputeRealtimeSummary(points)
+    ? dashboardComputeRealtimeSummary(points, isNIC ? dashboardTrendState.nicTarget : 'all')
     : (dashboardTrendData?.summary || dashboardComputeRealtimeSummary(points));
 
   const speedText = `↓ ${formatRate(summary.peak_download_bps)} · ↑ ${formatRate(summary.peak_upload_bps)}`;
@@ -907,13 +1145,18 @@ function dashboardUpdateTrendSummaryBar() {
   const reqEl = document.getElementById('dashboard-requests-summary');
   const trafficEl = document.getElementById('dashboard-traffic-summary');
   if (speedEl) speedEl.textContent = speedText;
-  if (reqEl) reqEl.textContent = reqText;
+  if (reqEl) reqEl.textContent = isNIC ? `全站请求 ${reqText}` : reqText;
   if (trafficEl) trafficEl.textContent = trafficText;
 
   const warnEl = document.getElementById('dashboard-trend-warn');
   if (warnEl) {
     const unavailable = Number(summary.unavailable_sites || 0);
-    if (isRealtime && unavailable > 0) {
+    const paused = isNIC && !globalRequests && dashboardClusterNIC?.machines?.some(m =>
+      m.interface_name === 'unavailable' && (dashboardTrendState.nicTarget === 'all' || m.target === dashboardTrendState.nicTarget));
+    if (paused) {
+      warnEl.textContent = dashboardTrendState.nicTarget === 'all' ? '部分网卡不可用，计费暂停' : '网卡不可用，计费暂停';
+      warnEl.hidden = false;
+    } else if (isRealtime && !isNIC && unavailable > 0) {
       warnEl.textContent = `${unavailable} 个节点实时采样暂不可用`;
       warnEl.hidden = false;
     } else {
@@ -925,8 +1168,53 @@ function dashboardUpdateTrendSummaryBar() {
     const lEl = document.getElementById(`dashboard-kpi-label-${slot}`);
     const vEl = document.getElementById(`dashboard-kpi-val-${slot}`);
     if (lEl) lEl.textContent = label;
-    if (vEl) vEl.textContent = value;
+    if (vEl) vEl.textContent = isRealtime || dashboardTrendData ? value : '—';
   };
+
+  if (isNIC) {
+    if (globalRequests) {
+      setKPI(1, isRealtime ? '5 分钟全站请求' : '区间全站请求', reqText);
+      setKPI(2, '全站请求峰值', `${formatNumber(summary.peak_requests)} 次`);
+      setKPI(3, '采样粒度', isRealtime ? '2 秒' : dashboardBucketGranularityLabel(dashboardTrendData?.bucket_seconds));
+      return;
+    }
+    let meridianAvgBPS = 0;
+    let meridianBPSSamples = 0;
+    let meridianTotalBytes = 0;
+    let hasScopedMeridianBytes = false;
+    for (const pt of points) {
+      if (pt && pt.nic_meridian_bps != null) {
+        meridianAvgBPS += Math.max(0, Number(pt.nic_meridian_bps) || 0);
+        meridianBPSSamples++;
+      }
+      if (pt && pt.nic_meridian_traffic_bytes != null) {
+        meridianTotalBytes += Math.max(0, Number(pt.nic_meridian_traffic_bytes) || 0);
+        hasScopedMeridianBytes = true;
+      }
+    }
+    const meridianAvgRate = meridianBPSSamples > 0
+      ? meridianAvgBPS / meridianBPSSamples
+      : (Number(summary.avg_download_bps) || 0) + (Number(summary.avg_upload_bps) || 0);
+    if (dashboardConsoleMetric === 'speed') {
+      if (isRealtime) {
+        setKPI(1, '当前网卡', summary.nic_available ? `↓ ${formatRate(summary.nic_current_download_bps)} · ↑ ${formatRate(summary.nic_current_upload_bps)}` : '等待采样');
+        setKPI(2, '5 分钟峰值', `↓ ${formatRate(summary.nic_peak_download_bps)} · ↑ ${formatRate(summary.nic_peak_upload_bps)}`);
+        setKPI(3, 'Meridian 均值', formatRate(meridianAvgRate));
+      } else {
+        setKPI(1, '分钟峰值', `↓ ${formatRate(summary.nic_peak_download_bps)} · ↑ ${formatRate(summary.nic_peak_upload_bps)}`);
+        setKPI(2, '区间均速', `↓ ${formatRate(summary.nic_avg_download_bps)} · ↑ ${formatRate(summary.nic_avg_upload_bps)}`);
+        setKPI(3, '采样粒度', dashboardBucketGranularityLabel(dashboardTrendData?.bucket_seconds));
+      }
+    } else {
+      const nicTotal = Math.max(0, Number(summary.nic_total_traffic) || 0);
+      const meridianTotal = hasScopedMeridianBytes ? meridianTotalBytes : Math.max(0, Number(summary.total_traffic) || 0);
+      const otherTotal = Math.max(0, nicTotal - meridianTotal);
+      setKPI(1, isRealtime ? '5 分钟整机流量' : '整机流量', formatBytes(nicTotal));
+      setKPI(2, '收发 RX / TX', `↓ ${formatBytes(summary.nic_total_rx)} · ↑ ${formatBytes(summary.nic_total_tx)}`);
+      setKPI(3, 'Meridian / 其他', `${formatBytes(meridianTotal)} / ${formatBytes(otherTotal)}`);
+    }
+    return;
+  }
 
   if (dashboardConsoleMetric === 'speed') {
     if (isRealtime) {
@@ -960,7 +1248,7 @@ function dashboardSiteNameById(siteId) {
 }
 
 function dashboardBuildSiteBreakdown(point, index, metric) {
-  if (dashboardTrendState.siteId !== 'all') return null;
+  if (dashboardTrendState.scope === 'nic' || dashboardTrendState.siteId !== 'all') return null;
   const rows = [];
 
   if (dashboardTrendState.range === 'realtime') {
@@ -1046,12 +1334,13 @@ function renderDashboardTrendChart() {
   }
   dashboardTrendChartInstance.update({
     metric: dashboardConsoleMetric,
+    scope: dashboardTrendState.scope,
     range: dashboardTrendState.range,
     bucketSeconds,
     startMS,
     endMS,
     points,
-    loading: Boolean(dashboardTrendAbortController && !points.length),
+    loading: Boolean(dashboardTrendAbortController && !dashboardTrendData && !points.length),
     emptyText: isRealtime ? '等待实时采样数据…' : '所选时间范围内暂无数据',
   });
 }
@@ -1060,12 +1349,9 @@ function dashboardUpdateTrendHelp(resetEnabled, telemetry) {
   const helpEl = document.getElementById('dashboard-trend-help');
   if (!helpEl) return;
   const tzText = document.getElementById('dashboard-trend-timezone')?.textContent || 'UTC+08:00';
-  const parts = [`数据时间 <span id="dashboard-trend-timezone">${esc(tzText)}</span>`];
-  if (dashboardTrendState.range === 'month' && resetEnabled) {
-    parts.push('“本月”按自然月 1 日 00:00 起统计');
-  }
+  const parts = [`时区 <span id="dashboard-trend-timezone">${esc(tzText)}</span>`];
   if (telemetry && Number(telemetry.agent_sites || 0) > 0 && Number(telemetry.stale_sites || 0) > 0) {
-    parts.push(`${Number(telemetry.stale_sites)}/${Number(telemetry.agent_sites)} 个 Agent 站点离线或延迟`);
+    parts.push(`${Number(telemetry.stale_sites)}/${Number(telemetry.agent_sites)} 个节点延迟`);
   }
   helpEl.innerHTML = parts.join(' · ');
 }
@@ -1082,6 +1368,10 @@ async function loadDashboardTrends() {
   const loadError = document.getElementById('console-trend-load-error');
   const loading = document.getElementById('console-trend-loading');
   if (loadError) loadError.hidden = true;
+  const query = dashboardTrendQuery();
+  const requestKey = JSON.stringify(query);
+  const changed = !dashboardTrendData || requestKey !== dashboardTrendDataKey;
+  if (changed) dashboardTrendData = null;
   if (dashboardTrendState.range === 'custom' && (!dashboardTrendState.customStart || !dashboardTrendState.customEnd)) {
     if (loading) loading.hidden = true;
     const startInput = document.getElementById('dashboard-trend-start');
@@ -1091,23 +1381,29 @@ async function loadDashboardTrends() {
       startInput.value = dashboardTrendState.customStart || def.start;
       endInput.value = dashboardTrendState.customEnd || def.end;
     }
+    dashboardUpdateTrendSummaryBar();
+    renderDashboardTrendChart();
     return;
   }
   dashboardTrendAbortController = dashboardCreateAbortController();
   const signal = dashboardTrendAbortController.signal;
   if (loading) loading.hidden = Boolean(dashboardTrendData);
   const requestedEpoch = dashboardRealtimeEpoch;
-  const requestedKey = String(dashboardTrendState.siteId || 'all');
-  const requestedRange = dashboardTrendState.range;
+  const isCurrent = () => !signal.aborted && dashboardTrendAbortController?.signal === signal
+    && Router.current === 'dashboard' && JSON.stringify(dashboardTrendQuery()) === requestKey;
+  if (changed) {
+    dashboardUpdateTrendSummaryBar();
+    renderDashboardTrendChart();
+  }
   try {
-    const data = await API.dashboardTrends(
-      dashboardTrendState.siteId,
-      requestedRange,
-      dashboardTrendState.customStart,
-      dashboardTrendState.customEnd,
-      signal,
-    );
-    if (signal.aborted || !data || Router.current !== 'dashboard' || dashboardTrendState.range !== requestedRange) return;
+    const data = await API.dashboardTrends(query.site, query.range, query.start, query.end, signal, query.nic);
+    if (!isCurrent() || !data) return;
+    if (data.cluster_nic) {
+      dashboardClusterNIC = data.cluster_nic;
+      renderDashboardNICTargets();
+      renderDashboardNICOverview();
+      if (!isCurrent()) return;
+    }
     if (typeof meridianSetTimezoneOffset === 'function') meridianSetTimezoneOffset(data.timezone_offset_minutes);
     const timezone = document.getElementById('dashboard-trend-timezone');
     if (timezone && typeof meridianTimezoneLabel === 'function') timezone.textContent = meridianTimezoneLabel(data.timezone_offset_minutes);
@@ -1121,8 +1417,12 @@ async function loadDashboardTrends() {
       if (!startInput.value) startInput.value = customDefault.start;
       if (!endInput.value) endInput.value = customDefault.end;
     }
-    if (!dashboardMergeServerRealtimePoints(data, requestedEpoch, requestedKey)) return;
+    // Never overwrite the unprojected cluster-wide 'all' realtime ring buffer
+    // with single-machine projected points; client-side projection handles nicTarget.
+    const skipRealtimeMerge = query.nic && query.nic !== 'all';
+    if (!skipRealtimeMerge && !dashboardMergeServerRealtimePoints(data, requestedEpoch, query.site)) return;
     dashboardTrendData = data;
+    dashboardTrendDataKey = requestKey;
     const selectionReset = reconcileDashboardTrendSiteSelection();
     if (selectionReset) {
       renderDashboardTrendSites();
@@ -1133,15 +1433,223 @@ async function loadDashboardTrends() {
     renderDashboardTrendChart();
   } catch (error) {
     if (error && error.name === 'AbortError') return;
-    if (signal.aborted || Router.current !== 'dashboard' || dashboardTrendState.range !== requestedRange) return;
+    if (!isCurrent()) return;
     console.warn('Dashboard trends load error', error);
     if (loadError) loadError.hidden = false;
   } finally {
     if (dashboardTrendAbortController?.signal === signal) {
       dashboardTrendAbortController = null;
       if (loading) loading.hidden = true;
+      if (!dashboardTrendData && Router.current === 'dashboard') renderDashboardTrendChart();
     }
   }
+}
+
+function renderDashboardNICTargets() {
+  const select = document.getElementById('dashboard-trend-nic-target');
+  if (!select) return;
+  const machines = Array.isArray(dashboardClusterNIC?.machines) ? dashboardClusterNIC.machines : [];
+  const options = ['<option value="all">全部主机网卡</option>'];
+  for (const m of machines) {
+    const iface = m.interface_name === 'unavailable' ? '计费暂停' : m.interface_name;
+    const label = iface ? `${m.name} (${iface})` : m.name;
+    options.push(`<option value="${esc(m.target)}">${esc(label)}</option>`);
+  }
+  const desired = dashboardTrendState.nicTarget || 'all';
+  const html = options.join('');
+  if (select.innerHTML !== html) select.innerHTML = html;
+  const hasDesired = desired === 'all' || machines.some(m => m.target === desired);
+  select.value = hasDesired ? desired : 'all';
+  if (!hasDesired) {
+    dashboardTrendState.nicTarget = 'all';
+    if (dashboardTrendState.scope === 'nic' && dashboardTrendState.range !== 'realtime') void loadDashboardTrends();
+  }
+}
+
+function dashboardNICStructureSignature(machines) {
+  return (machines || []).map(m => [
+    String(m.target || ''),
+    String(m.kind || ''),
+    String(m.name || ''),
+    String(m.icon_url || ''),
+    String(m.interface_name || ''),
+    m.interface_name === 'unavailable' ? '1' : '0',
+  ].join('\x1f')).join('\x1e');
+}
+
+function renderDashboardNICOverview() {
+  const section = document.getElementById('dashboard-nic-section');
+  if (!section) return;
+  const cluster = dashboardClusterNIC;
+  const machines = Array.isArray(cluster?.machines) ? cluster.machines : [];
+  if (!machines.length) {
+    section.hidden = true;
+    section.dataset.nicStructureSig = '';
+    return;
+  }
+  section.hidden = false;
+  const totalUsed = Math.max(0, Number(cluster.total_used_bytes || 0));
+  const meridianPct = Math.max(0, Math.min(100, Number(cluster.meridian_share_percent || 0)));
+  const rateText = cluster.rate_available
+    ? `↓ ${formatRate(cluster.current_download_bps || 0)} · ↑ ${formatRate(cluster.current_upload_bps || 0)}`
+    : '';
+  const activeTarget = dashboardTrendState.scope === 'nic' && dashboardConsoleMetric !== 'requests' ? String(dashboardTrendState.nicTarget || 'all') : '';
+  const structureSig = dashboardNICStructureSignature(machines);
+
+  const computeCardMetrics = (m) => {
+    const target = String(m.target || '');
+    const isSelected = activeTarget !== '' && activeTarget === target;
+    const quota = Math.max(0, Number(m.traffic_quota || 0));
+    const used = Math.max(0, Number(m.traffic_used || 0));
+    const ratio = quota > 0 ? Math.min(100, Math.max(0, used / quota * 100)) : 0;
+    const mPct = Math.max(0, Math.min(100, Number(m.meridian_share_percent || 0)));
+    const oPct = used > 0 ? Math.max(0, 100 - mPct) : 0;
+    const barMeridianW = (quota > 0 ? (mPct * ratio / 100) : mPct).toFixed(2);
+    const barOtherW = (quota > 0 ? (oPct * ratio / 100) : 0).toFixed(2);
+    const paused = m.interface_name === 'unavailable';
+    const statusClass = paused ? 'is-warn' : m.kind === 'host'
+      ? (m.network_scope === 'container' ? 'is-warn' : 'is-host')
+      : (m.online ? 'is-ok' : 'is-muted');
+    const statusLabel = paused ? '网卡不可用，计费暂停' : m.kind === 'host'
+      ? (m.network_scope === 'container' ? '容器网卡' : '宿主机')
+      : (m.online ? '在线' : '离线');
+    const rightMeta = !paused && m.rate_valid && (m.online || m.kind === 'host')
+      ? `↓ ${formatRate(m.current_download_bps || 0)} · ↑ ${formatRate(m.current_upload_bps || 0)}`
+      : '';
+    return { target, isSelected, quota, used, ratio, mPct, oPct, barMeridianW, barOtherW, paused, statusClass, statusLabel, rightMeta };
+  };
+
+  // In-place update path: preserves DOM nodes, keyboard focus, in-flight clicks,
+  // and modal return-focus triggers across 2-second SSE live ticks.
+  if (section.dataset.nicStructureSig === structureSig && section.querySelector('.console-nic-strip')) {
+    const totalEl = section.querySelector('[data-nic-total]');
+    if (totalEl) totalEl.innerHTML = `总计 <strong>${formatBytes(totalUsed)}</strong> · Meridian ${meridianPct.toFixed(1)}%`;
+    const livePill = section.querySelector('[data-nic-live-pill]');
+    if (livePill) {
+      livePill.textContent = rateText;
+      livePill.hidden = !rateText;
+    }
+    machines.forEach(m => {
+      const vm = computeCardMetrics(m);
+      const card = Array.from(section.querySelectorAll('.console-nic-card[data-nic-target]')).find(el => el.dataset.nicTarget === vm.target);
+      if (!card) return;
+      card.classList.toggle('is-depleted', !!m.depleted);
+      card.classList.toggle('is-warning', !m.depleted && vm.quota > 0 && vm.ratio >= 85);
+      card.classList.toggle('is-selected', vm.isSelected);
+      card.setAttribute('aria-pressed', String(vm.isSelected));
+      const dot = card.querySelector('.console-nic-dot');
+      if (dot) { dot.className = `console-nic-dot ${vm.statusClass}`; dot.title = vm.statusLabel; }
+      const modeEl = card.querySelector('.console-nic-mode-text');
+      if (modeEl) modeEl.textContent = vm.paused ? '计费暂停' : dashboardNICBillingLabel(m.billing_mode);
+      const usedEl = card.querySelector('[data-nic-used]');
+      if (usedEl) usedEl.textContent = formatBytes(vm.used);
+      const quotaEl = card.querySelector('[data-nic-quota]');
+      if (quotaEl) quotaEl.textContent = vm.quota > 0 ? `/ ${formatBytes(vm.quota)}` : '/ 不限';
+      const pctEl = card.querySelector('.console-nic-pct');
+      if (pctEl) pctEl.textContent = vm.quota > 0 ? `${vm.ratio.toFixed(1)}%` : vm.paused ? dashboardNICBillingLabel(m.billing_mode) : vm.statusLabel;
+      const track = card.querySelector('.console-nic-split-track');
+      if (track) track.setAttribute('aria-valuenow', String(Math.round(vm.quota > 0 ? vm.ratio : vm.mPct)));
+      const mBar = card.querySelector('.console-nic-split-track > i.is-meridian');
+      if (mBar) mBar.style.width = `${vm.barMeridianW}%`;
+      const oBar = card.querySelector('.console-nic-split-track > i.is-other');
+      if (oBar) { oBar.style.width = `${vm.barOtherW}%`; oBar.hidden = !(vm.quota > 0); }
+      const mText = card.querySelector('[data-nic-meridian-text]');
+      if (mText) mText.textContent = `Meridian ${formatBytes(m.meridian_traffic_bytes || 0)}`;
+      const oText = card.querySelector('[data-nic-other-text]');
+      if (oText) oText.textContent = `其他 ${formatBytes(m.other_traffic_bytes || 0)}`;
+      const rateEl = card.querySelector('.console-nic-rate');
+      if (rateEl) { rateEl.textContent = vm.rightMeta; rateEl.hidden = !vm.rightMeta; }
+    });
+    return;
+  }
+
+  const cardsHTML = machines.map(m => {
+    const vm = computeCardMetrics(m);
+    const cardStateClass = (m.depleted ? ' is-depleted' : (vm.quota > 0 && vm.ratio >= 85 ? ' is-warning' : '')) + (vm.isSelected ? ' is-selected' : '');
+    return `<article class="console-nic-card${cardStateClass}" data-nic-target="${esc(vm.target)}" role="button" tabindex="0" aria-pressed="${vm.isSelected}" aria-label="查看 ${esc(m.name)} 整机网卡趋势">
+      <div class="console-nic-card-head">
+        <div class="console-nic-identity">
+          <span class="console-nic-dot ${vm.statusClass}" title="${esc(vm.statusLabel)}" aria-hidden="true"></span>
+          ${m.kind === 'host'
+            ? `<button type="button" class="console-nic-icon-btn" data-action="edit-host-icon" title="点击更换主控图标" aria-label="更换主控本机图标">${m.icon_url ? `<img class="console-nic-node-icon" src="${esc(m.icon_url)}" alt="${esc(m.icon_name || '主控本机')}" loading="lazy" decoding="async" referrerpolicy="no-referrer">` : '<svg class="console-nic-host-placeholder" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="7" rx="2"/><rect x="4" y="14" width="16" height="7" rx="2"/><path d="M8 6.5h.01M8 17.5h.01M12 6.5h4M12 17.5h4"/></svg>'}</button>`
+            : (m.icon_url ? `<img class="console-nic-node-icon" src="${esc(m.icon_url)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer">` : '')}<strong>${esc(m.name)}</strong>
+          <span class="console-mono console-nic-iface">${vm.paused ? '网卡不可用' : esc(m.interface_name || '自动')}</span>
+        </div>
+        <span class="console-nic-mode-text">${vm.paused ? '计费暂停' : esc(dashboardNICBillingLabel(m.billing_mode))}</span>
+      </div>
+      <div class="console-nic-card-usage">
+        <div class="console-nic-usage-main">
+          <strong data-nic-used>${formatBytes(vm.used)}</strong>
+          <span data-nic-quota>${vm.quota > 0 ? `/ ${formatBytes(vm.quota)}` : '/ 不限'}</span>
+        </div>
+        <span class="console-nic-pct">${vm.quota > 0 ? `${vm.ratio.toFixed(1)}%` : vm.paused ? esc(dashboardNICBillingLabel(m.billing_mode)) : esc(vm.statusLabel)}</span>
+      </div>
+      <div class="console-nic-split-track" role="meter" aria-label="${esc(m.name)} 网卡用量：Meridian ${vm.mPct.toFixed(1)}%，其他业务 ${vm.oPct.toFixed(1)}%" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(vm.quota > 0 ? vm.ratio : vm.mPct)}">
+        <i class="is-meridian" style="width:${vm.barMeridianW}%"></i>
+        <i class="is-other" style="width:${vm.barOtherW}%"${vm.quota > 0 ? '' : ' hidden'}></i>
+      </div>
+      <div class="console-nic-card-foot">
+        <span class="console-nic-breakdown">
+          <span data-nic-meridian-text>Meridian ${formatBytes(m.meridian_traffic_bytes || 0)}</span>
+          <span data-nic-other-text>其他 ${formatBytes(m.other_traffic_bytes || 0)}</span>
+        </span>
+        <span class="console-mono console-nic-rate"${vm.rightMeta ? '' : ' hidden'}>${esc(vm.rightMeta)}</span>
+      </div>
+    </article>`;
+  }).join('');
+
+  section.dataset.nicStructureSig = structureSig;
+  section.innerHTML = `
+    <div class="console-panel-heading console-nic-head">
+      <div>
+        <h2>物理网卡账单</h2>
+        <p data-nic-total>总计 <strong>${formatBytes(totalUsed)}</strong> · Meridian ${meridianPct.toFixed(1)}%</p>
+      </div>
+      <div class="console-nic-head-right"><span class="console-nic-live-pill console-mono" data-nic-live-pill${rateText ? '' : ' hidden'}>${esc(rateText)}</span></div>
+    </div>
+    <div class="console-nic-strip" data-machine-count="${machines.length}">${cardsHTML}</div>`;
+  if (typeof bindNodeIconImageFallbacks === 'function') bindNodeIconImageFallbacks(section);
+
+  section.querySelectorAll('[data-action="edit-host-icon"]').forEach(btn => {
+    btn.addEventListener('click', event => {
+      event.stopPropagation();
+      if (typeof openProviderIconQuickModal !== 'function') return;
+      const hostMachine = (dashboardClusterNIC?.machines || []).find(item => item.kind === 'host');
+      openProviderIconQuickModal({
+        title: '更换主控本机图标',
+        iconName: hostMachine?.icon_name || '',
+        iconURL: hostMachine?.icon_url || '',
+        intentOwner: 'dashboard',
+        onSave: async (nextName, nextURL, intent) => {
+          const updated = await API.updateHostTrafficIcon(nextName, nextURL);
+          if (!updated || !isModalIntentCurrent(intent)) return false;
+          const current = dashboardClusterNIC?.machines?.find(item => item.kind === 'host');
+          if (current) {
+            current.icon_name = updated.icon_name || '';
+            current.icon_url = updated.icon_url || '';
+          }
+          renderDashboardNICOverview();
+          Toast.success(updated.icon_url ? '主控图标已更新' : '已恢复默认主控图标');
+          return true;
+        },
+      });
+    });
+  });
+
+  section.querySelectorAll('.console-nic-card[data-nic-target]').forEach(card => {
+    const activate = () => {
+      const target = card.dataset.nicTarget || 'all';
+      dashboardSelectNICTarget(card.classList.contains('is-selected') ? 'all' : target);
+    };
+    card.onclick = activate;
+    card.onkeydown = event => {
+      if (event.target !== card) return;
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        activate();
+      }
+    };
+  });
 }
 
 function renderDashboardTrendSites() {
@@ -1275,6 +1783,11 @@ function updateDashboardLive(stats) {
   if (uptimeEl) uptimeEl.textContent = formatUptime(stats.uptime_seconds || 0);
 
   dashboardUpdateMonthlyRequestSummary(stats);
+  if (stats?.cluster_nic) {
+    dashboardClusterNIC = stats.cluster_nic;
+    renderDashboardNICTargets();
+    renderDashboardNICOverview();
+  }
   if (stats?.realtime_trend) dashboardControllerRealtimeEnabled = true;
   updateDashboardSiteSpeeds(stats.live_sites || [], generatedAt, dashboardBillingMode);
   dashboardUpdateConsoleRates();
@@ -1571,6 +2084,7 @@ function stopDashSSE() {
   dashboardLastSnapshotMS = 0;
   dashboardLastObservedSiteCount = -1;
   dashboardTrendData = null;
+  dashboardTrendDataKey = '';
   dashboardSitesInitialized = false;
   if (dashboardTrendChartInstance) {
     dashboardTrendChartInstance.destroy();
@@ -1830,17 +2344,17 @@ function startDashboardRefreshTimers() {
   dashboardLastSecondaryRefreshMS = Date.now();
   dashboardSecondaryRefreshTimer = setInterval(() => {
     if (Router.current !== 'dashboard') return;
-    if (typeof meridianIsPageHidden === 'function' && meridianIsPageHidden()) return;
+    if (typeof meridianPollingPaused === 'function' && meridianPollingPaused()) return;
     dashboardLastSecondaryRefreshMS = Date.now();
     void refreshDashboardSecondary();
   }, 60000);
   dashboardTrendRefreshTimer = setInterval(() => {
     if (Router.current !== 'dashboard' || dashboardTrendState.range !== 'realtime') return;
-    if (typeof meridianIsPageHidden === 'function' && meridianIsPageHidden()) return;
+    if (typeof meridianPollingPaused === 'function' && meridianPollingPaused()) return;
     void loadDashboardTrends();
   }, 15000);
-  dashboardVisibilityUnsub = typeof meridianOnPageVisible === 'function'
-    ? meridianOnPageVisible(() => {
+  dashboardVisibilityUnsub = typeof meridianOnPollingResume === 'function'
+    ? meridianOnPollingResume(() => {
       if (Router.current !== 'dashboard') return;
       if (dashboardTrendState.range === 'realtime') void loadDashboardTrends();
       if (Date.now() - dashboardLastSecondaryRefreshMS >= 30000) {

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,54 +28,58 @@ type DB struct {
 	// databases leave this nil and use the normal asynchronous writer below.
 	edgeWatchHistorySink func(watchHistoryEvent) bool
 
-	dynamicObservationQueue     chan dynamicObservationCommand
-	dynamicObservationDone      chan struct{}
-	watchHistoryInboxWake       chan struct{}
-	dynamicObservationGate      sync.RWMutex
-	dynamicObservationCloseOnce sync.Once
-	dynamicObservationClosed    atomic.Bool
-	droppedDynamicObservations  atomic.Uint64
-	droppedRequestLogs          atomic.Uint64
-	droppedWatchHistory         atomic.Uint64
-	agentSecurityRejected       atomic.Uint64
-	agentSecurityRequestEvent   atomic.Uint64
-	agentSecuritySiteStat       atomic.Uint64
-	agentSecurityMediaCount     atomic.Uint64
-	agentSecurityRetention      atomic.Uint64
-	agentSecurityObservation    atomic.Uint64
-	agentSecurityLastRejectedMS atomic.Int64
-	agentSecurityMu             sync.Mutex
-	agentSecurityLastLog        map[string]time.Time
-	lastTrafficPruneMS          atomic.Int64
-	trafficTotalsMu             sync.Mutex
-	trafficTotals               *trafficTotalsCacheEntry
-	trafficRequestTotal         *trafficRequestTotalsCacheEntry
-	trafficTotalsEpoch          string
-	trafficTotalsSchema         int64
-	installUUID                 string
-	systemSettings              atomic.Pointer[SystemSettings]
-	systemSettingsSaveMu        sync.Mutex
-	controllerNodeAdmission     atomic.Pointer[controllerNodeAdmissionSnapshot]
-	controllerNodeAdmissionMu   sync.Mutex
-	nodeTLSMutationMu           sync.Mutex
+	dynamicObservationQueue      chan dynamicObservationCommand
+	dynamicObservationDone       chan struct{}
+	watchHistoryInboxWake        chan struct{}
+	dynamicObservationGate       sync.RWMutex
+	dynamicObservationCloseOnce  sync.Once
+	dynamicObservationClosed     atomic.Bool
+	droppedDynamicObservations   atomic.Uint64
+	droppedRequestLogs           atomic.Uint64
+	droppedWatchHistory          atomic.Uint64
+	agentSecurityRejected        atomic.Uint64
+	agentSecurityRequestEvent    atomic.Uint64
+	agentSecuritySiteStat        atomic.Uint64
+	agentSecurityMediaCount      atomic.Uint64
+	agentSecurityRetention       atomic.Uint64
+	agentSecurityObservation     atomic.Uint64
+	agentSecurityLastRejectedMS  atomic.Int64
+	agentSecurityMu              sync.Mutex
+	agentSecurityLastLog         map[string]time.Time
+	lastTrafficPruneMS           atomic.Int64
+	trafficTotalsMu              sync.Mutex
+	trafficTotals                *trafficTotalsCacheEntry
+	trafficRequestTotal          *trafficRequestTotalsCacheEntry
+	trafficTotalsEpoch           string
+	trafficTotalsSchema          int64
+	installUUID                  string
+	systemSettings               atomic.Pointer[SystemSettings]
+	systemSettingsSaveMu         sync.Mutex
+	controllerNodeAdmission      atomic.Pointer[controllerNodeAdmissionSnapshot]
+	controllerNodeAdmissionMu    sync.Mutex
+	nodeTLSMutationMu            sync.Mutex
 	watchHistoryMetadataMu       sync.Mutex
 	watchHistoryMetadata         map[watchHistoryMetadataKey]watchHistoryMetadataEntry
 	watchHistoryMetadataCooldown map[watchHistoryMetadataKey]time.Time
-	userIdentities              *userIdentityCache
-	sourceNames                 *pathTargetSourceNameCache
-	watchBans                   atomic.Pointer[watchBanSnapshot]
-	watchBanRevision            atomic.Int64
-	watchBanMu                  sync.Mutex
-	watchHistoryStops           *watchHistoryStopState
-	watchHistoryWriteMu         sync.RWMutex
-	onWatchHistoryWritten       atomic.Pointer[func()]
-	onRequestLogClientIP        func(string)
-	lastRequestLogPruneMS       atomic.Int64
-	requestLogRowsSincePrune    atomic.Int64
-	agentLiveMu                 sync.RWMutex
-	agentLive                   map[nodeLiveTrafficKey]nodeLiveTrafficState
-	nodeTrafficCommitGen        atomic.Uint64
-	edgeCentralSiteIDs          map[int64]int64
+	userIdentities               *userIdentityCache
+	sourceNames                  *pathTargetSourceNameCache
+	watchBans                    atomic.Pointer[watchBanSnapshot]
+	watchBanRevision             atomic.Int64
+	watchBanMu                   sync.Mutex
+	watchHistoryStops            *watchHistoryStopState
+	watchHistoryWriteMu          sync.RWMutex
+	onWatchHistoryWritten        atomic.Pointer[func()]
+	onRequestLogClientIP         func(string)
+	lastRequestLogPruneMS        atomic.Int64
+	requestLogRowsSincePrune     atomic.Int64
+	agentLiveMu                  sync.RWMutex
+	agentLive                    map[nodeLiveTrafficKey]nodeLiveTrafficState
+	agentLiveNICMu               sync.RWMutex
+	agentLiveNIC                 map[int64]nodeLiveNICState
+	hostNICSampler               hostNICSamplerState
+	nodeIconMu                   sync.Mutex
+	nodeTrafficCommitGen         atomic.Uint64
+	edgeCentralSiteIDs           map[int64]int64
 }
 
 func (d *DB) nodeTrafficCommitGeneration() uint64 {
@@ -104,14 +109,40 @@ func (d *DB) notifyWatchHistoryWritten() {
 	}
 }
 
+// SQLite's busy timeout applies to each connection. A second opener can
+// otherwise exhaust it during a large migration, or race the first opener's
+// post-migration identity/settings initialization. Never share the DB handle:
+// each caller still owns its own writer and Close lifecycle.
+var databaseOpens sync.Map // absolute path -> chan struct{} closed when initialization finishes
+
+func lockDatabaseOpen(path string) func() {
+	if path == ":memory:" {
+		return func() {}
+	}
+	key, err := filepath.Abs(path)
+	if err != nil {
+		key = path
+	}
+	done := make(chan struct{})
+	for {
+		inFlight, loaded := databaseOpens.LoadOrStore(key, done)
+		if !loaded {
+			return func() { databaseOpens.Delete(key); close(done) }
+		}
+		<-inFlight.(chan struct{})
+	}
+}
+
 func openDB(path string) (*DB, error) {
+	unlock := lockDatabaseOpen(path)
+	defer unlock()
 	setSecureFileCreationMask()
-	sqlDB, err := sql.Open("sqlite", path+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)")
+	sqlDB, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)")
 	if err != nil {
 		return nil, err
 	}
 	sqlDB.SetMaxOpenConns(1)
-	d := &DB{db: sqlDB, dbPath: path, agentSecurityLastLog: make(map[string]time.Time), agentLive: make(map[nodeLiveTrafficKey]nodeLiveTrafficState), userIdentities: newUserIdentityCache(), sourceNames: newPathTargetSourceNameCache()}
+	d := &DB{db: sqlDB, dbPath: path, agentSecurityLastLog: make(map[string]time.Time), agentLive: make(map[nodeLiveTrafficKey]nodeLiveTrafficState), agentLiveNIC: make(map[int64]nodeLiveNICState), userIdentities: newUserIdentityCache(), sourceNames: newPathTargetSourceNameCache()}
 	if err := d.migrate(); err != nil {
 		sqlDB.Close()
 		return nil, err
