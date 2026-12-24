@@ -1021,7 +1021,7 @@ func (a *App) handleDashboardTrends(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
 	nicTarget := strings.TrimSpace(r.URL.Query().Get("nic_target"))
 	trend, err := a.pm.dashboardTrends(siteID, rangeName, customWindow...)
-	if err == nil && siteID == nil && (nicTarget != "" || trend.Mode == "realtime") {
+	if err == nil && (nicTarget != "" || (siteID == nil && trend.Mode == "realtime")) {
 		trend, err = a.pm.overlayDashboardTrendsNIC(trend, nicTarget, time.Now())
 	}
 	if err != nil {

@@ -11,13 +11,13 @@
       },
       "reason": "Authenticated administrator diagnostics intentionally support local and private origins. Diagnostic HTTP and TLS connections now reject cloud metadata and other special destinations, validate every DNS answer before dialing checked numeric addresses, disable environment proxies, and retain credential, redirect and response isolation. The arbitrary URL endpoint also has independent concurrency and rate limits; this review accepts only that constrained administrator capability.",
       "reviewedBy": "Codex source review and isolated regression tests, authorized by repository owner",
-      "reviewedAt": "2026-12-14T00:00:00Z",
+      "reviewedAt": "2026-12-24T00:00:00Z",
       "expiresAt": "2027-02-23T00:00:00Z",
       "evidence": "docs/code-scanning-review.md",
       "files": [
         {
           "path": "cmd/meridian/main.go",
-          "sha256": "48dfbf772b578f0a954e6dc0eaa993a113d45e4480633980ee0d96ba1b180d33"
+          "sha256": "486a4679161289b1d30ff59aabf3bfdb906884d85f503312c31591fa28375a6a"
         },
         {
           "path": "cmd/meridian/app_http.go",
@@ -66,25 +66,25 @@
       },
       "reason": "The flagged copy serves authorized media capabilities rather than panel HTML. It always rebuilds headers with a restrictive CSP sandbox, default-src none, nosniff and DENY; upstream CSP and cookies cannot relax the boundary. Resource paths reject active MIME types. Regression tests confirm opaque media bytes and restrictive headers remain intact, so escaping the media body would break supported content without fixing an established XSS.",
       "reviewedBy": "Codex source review and isolated regression tests, authorized by repository owner",
-      "reviewedAt": "2026-12-14T00:00:00Z",
+      "reviewedAt": "2026-12-24T00:00:00Z",
       "expiresAt": "2027-02-23T00:00:00Z",
       "evidence": "docs/code-scanning-review.md",
       "files": [
         {
           "path": "cmd/meridian/dynamic_capability_service.go",
-          "sha256": "0304527e152fef23461551e12fa0161de3cc78ecc3b6b597e3f28f3312dc8dd0"
+          "sha256": "edc3fbea3d22e802d5309ca00b79909d050e8467e5760dd1bd93c6c434c513a3"
         },
         {
           "path": "cmd/meridian/dynamic_rewrite_core.go",
-          "sha256": "d2687b8dac9738caa6a1b2d27221030c93452d669545de5cbc0ae929ae61d78b"
+          "sha256": "c11c379000cb897ba3f16b537f4056b062a6488f844b7d6a35b4c4103e79eb2e"
         },
         {
           "path": "cmd/meridian/dynamic_runtime_state.go",
-          "sha256": "a5e4d67aa4f8f8cd2036235d3f6cca7dd2b286dac84cfad73591ad0af51b6eea"
+          "sha256": "f90ca212e740a469942c7b7a91419f3dd39fff875e6cd4f590e67a2ee23f349e"
         },
         {
           "path": "cmd/meridian/dynamic_capability_issuer.go",
-          "sha256": "7f1d24e96ccd61f30d150f1c982e787a939a2a08705b6fc49058376139a24b27"
+          "sha256": "505e11271c61e671fccdc4eb8536e6b8858a6f3fdc27d4a9f9c08d1a077ae6c3"
         },
         {
           "path": "cmd/meridian/dynamic_security_boundary_test.go",
@@ -108,7 +108,7 @@
         },
         {
           "path": "cmd/meridian/dynamic_authority.go",
-          "sha256": "0539b25150d280080c06f9ed0fab26cf2e3f1fb00ac951f5b907ad2b0b44fec1"
+          "sha256": "5fead9ed8e06b1ca69105d4bba326d1a2e656788f84ef03b40b2c651cb9db7e1"
         },
         {
           "path": "cmd/meridian/dynamic_network.go",
@@ -153,13 +153,13 @@
       },
       "reason": "The verification exception is restricted to the separate local healthcheck client, fixed 127.0.0.1 and ::1 targets, a range-validated panel-port marker and a constant unauthenticated path. Redirects are disabled, no credentials are sent, and upstream business clients retain certificate verification. Public-domain panel certificates do not normally name loopback, so this narrowly scoped liveness probe is an intentional exception.",
       "reviewedBy": "Codex source review and isolated regression tests, authorized by repository owner",
-      "reviewedAt": "2026-12-14T00:00:00Z",
+      "reviewedAt": "2026-12-24T00:00:00Z",
       "expiresAt": "2027-02-23T00:00:00Z",
       "evidence": "docs/code-scanning-review.md",
       "files": [
         {
           "path": "cmd/meridian/command_line.go",
-          "sha256": "7d0ba6f54cd6c60c776adb2e38f12c73e704fac4e55acfe0d4b518fa62324030"
+          "sha256": "183d430013770a60e7b948884cae84f873c0b6edf498efb7dd19a3a414b0f6e8"
         },
         {
           "path": "cmd/meridian/app_core.go",
