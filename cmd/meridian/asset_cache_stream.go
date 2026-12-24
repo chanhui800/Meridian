@@ -39,7 +39,7 @@ type assetCacheFillBody struct {
 
 func (c *assetCache) fillCurrentLocked(req *assetCacheRequest) bool {
 	active := c.activeNamespaces[assetCacheNamespacePrefix(req.namespace)]
-	return !c.clearing && req.epoch == c.epoch && (active == "" || active == req.namespace)
+	return !c.clearing && req.epoch == c.epoch && (c.activeNamespaces == nil || active == req.namespace)
 }
 
 func (c *assetCache) newFillBody(site Site, req *assetCacheRequest, resp *http.Response, tracker *requestDiagnosticsTracker) (*assetCacheFillBody, string, error) {

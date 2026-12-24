@@ -374,6 +374,16 @@ func (a *App) handleSystemUpdateApply(w http.ResponseWriter, r *http.Request) {
 			a.systemUpdateInProgress.Store(false)
 		}
 	}()
+	if a.dbPath != "" {
+		a.backupMu.Lock()
+		trial, trialErr := schemaTrialVersion(a.dbPath)
+		_, pendingErr := os.Stat(a.dbPath + backupPendingSuffix)
+		a.backupMu.Unlock()
+		if trialErr != nil || trial != 0 || !errors.Is(pendingErr, os.ErrNotExist) {
+			a.jsonErr(w, http.StatusConflict, "正在验证上一次升级或恢复，请稍后再试")
+			return
+		}
+	}
 	deployment := detectSystemUpdateDeployment()
 	if deployment == systemUpdateDeploymentDocker && dockerSelfUpdateSupported() {
 		handedOff = a.handleSystemUpdateApplyDocker(w, r)

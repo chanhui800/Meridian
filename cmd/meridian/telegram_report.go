@@ -160,6 +160,7 @@ type telegramReportStats struct {
 	TrafficWarnPercent  int
 	TopRequests         []telegramReportSiteStat
 	TopTraffic          []telegramReportSiteStat
+	Host                *HostTrafficState
 	Nodes               []telegramReportNodeStat
 	TrafficWarnings     []telegramReportTrafficWarning
 	RetentionSites      []telegramReportRetentionStat
@@ -650,7 +651,14 @@ func (d *DB) telegramReportNodeStats(localNow, todayStart, tomorrow time.Time, b
 			return nil, err
 		}
 		node.SiteCount = int(sites)
-		node.TodayTraffic = trafficBillableBytesWithCache(trafficBillingModeLabel(nodeBillingMode), bytesIn, bytesOut, cacheBytesOut)
+		// Today's figure comes from the site's proxy ledger. Outbound has
+		// always meant responses delivered to clients, excluding requests
+		// forwarded to the origin. The cycle figure uses real NIC counters.
+		if nodeBillingMode == nicBillingModeOutbound {
+			node.TodayTraffic = trafficBillableBytesWithCache(nodeBillingMode, bytesIn, bytesOut, cacheBytesOut)
+		} else {
+			node.TodayTraffic = proxyToNICBillingEquivalent(nodeBillingMode, bytesIn, bytesOut, cacheBytesOut)
+		}
 		node.CycleTraffic = saturatingAddInt64(telegramReportNodeChargedBytes(nodeBillingMode, periodIn, periodOut), manualOffset)
 		if node.CycleTraffic < 0 {
 			node.CycleTraffic = 0
@@ -688,6 +696,9 @@ func (d *DB) appendTelegramReportDeployment(stats *telegramReportStats, settings
 		return err
 	}
 	stats.Nodes = nodes
+	if hostState, hostErr := d.GetHostTrafficState(localNow); hostErr == nil {
+		stats.Host = &hostState
+	}
 
 	if err := d.db.QueryRow(`SELECT COUNT(*) FROM sites s WHERE s.enabled=1 AND NOT EXISTS (
 			SELECT 1 FROM site_node_schedules sch WHERE sch.site_id=s.id AND sch.enabled=1 AND sch.applied_node_id IS NOT NULL
@@ -697,6 +708,11 @@ func (d *DB) appendTelegramReportDeployment(stats *telegramReportStats, settings
 
 	warnings := make([]telegramReportTrafficWarning, 0)
 	if stats.TrafficWarnPercent > telegramReportTrafficWarnDisableValue {
+		if stats.Host != nil && stats.Host.TrafficQuota > 0 {
+			if warning, ok := telegramReportProximityWarning("host", "主控本机", stats.Host.TrafficUsed, stats.Host.TrafficQuota, stats.TrafficWarnPercent); ok {
+				warnings = append(warnings, warning)
+			}
+		}
 		for _, node := range nodes {
 			if !node.HasQuota {
 				continue
@@ -745,10 +761,20 @@ func (d *DB) appendTelegramReportDeployment(stats *telegramReportStats, settings
 			}
 		}
 	}
+	warningKindRank := func(kind string) int {
+		switch kind {
+		case "host":
+			return 0
+		case "node":
+			return 1
+		default:
+			return 2
+		}
+	}
 	sort.SliceStable(warnings, func(i, j int) bool {
 		left, right := warnings[i], warnings[j]
 		if left.Kind != right.Kind {
-			return left.Kind == "node"
+			return warningKindRank(left.Kind) < warningKindRank(right.Kind)
 		}
 		leftRatio := float64(left.Used) / float64(left.Limit)
 		rightRatio := float64(right.Used) / float64(right.Limit)
@@ -886,10 +912,10 @@ func aggregateTelegramReportClients(rows []struct {
 // by doubling them. A node's period counters have already been through that
 // conversion, so doubling them again is the double-charge this function avoids.
 func telegramReportNodeChargedBytes(billingMode string, rx, tx int64) int64 {
-	if billingMode == trafficBillingModeOutbound {
-		return tx
+	if strings.TrimSpace(billingMode) == "" {
+		billingMode = nicBillingModeBidirectional
 	}
-	return saturatingAddInt64(rx, tx)
+	return nicBillableBytes(billingMode, rx, tx)
 }
 
 // telegramReportPeakWindow finds the busiest wall-clock hour of the day and how
@@ -963,6 +989,19 @@ func buildTelegramReportMessage(stats telegramReportStats) string {
 	b.WriteString("\n")
 
 	b.WriteString("📍 服务器部署信息\n")
+	if stats.Host != nil && (stats.Host.TrafficQuota > 0 || stats.Host.TrafficUsed > 0) {
+		hostRemaining := "未设置额度"
+		if stats.Host.TrafficQuota > 0 {
+			hostRemaining = formatTelegramBytes(stats.Host.TrafficRemaining)
+		}
+		hostCycleLabel := "当月网卡"
+		if stats.Host.ResetDay == 0 {
+			hostCycleLabel = "累计网卡"
+		}
+		fmt.Fprintf(&b, "• 主控本机（%d 个站点）：%s %s（Meridian %s / 其他 %s）丨 剩余 %s\n",
+			stats.ControllerSiteCount, hostCycleLabel, formatTelegramBytes(stats.Host.TrafficUsed),
+			formatTelegramBytes(stats.Host.MeridianTrafficBytes), formatTelegramBytes(stats.Host.OtherTrafficBytes), hostRemaining)
+	}
 	if len(stats.Nodes) == 0 {
 		b.WriteString("• 暂无落地节点\n")
 	}
@@ -1038,6 +1077,8 @@ func buildTelegramReportMessage(stats telegramReportStats) string {
 			label := "节点"
 			if warning.Kind == "site" {
 				label = "站点"
+			} else if warning.Kind == "host" {
+				label = "主控"
 			}
 			ratio := float64(0)
 			if warning.Limit > 0 {

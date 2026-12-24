@@ -68,10 +68,10 @@ type watchHistoryEvent struct {
 	SourceKey string `json:"source_key,omitempty"`
 	// SourceAddress contains only the canonical HTTP(S) authority and API mount.
 	// Its digest must match SourceKey before an Agent event can persist it.
-	SourceAddress   string `json:"source_address,omitempty"`
-	SessionHash     string
-	UpstreamItemID  string
-	EventType       string
+	SourceAddress       string `json:"source_address,omitempty"`
+	SessionHash         string
+	UpstreamItemID      string
+	EventType           string
 	ObservedAtMS        int64
 	PositionTicks       int64
 	RunTimeTicks        int64
@@ -81,24 +81,24 @@ type watchHistoryEvent struct {
 	coalescedWatchedMS  int64
 	MetadataOnly        bool `json:"metadata_only,omitempty"`
 	PlayMethod          string
-	MediaType       string
-	Title           string
-	OriginalTitle   string
-	ProductionYear  int
-	SeriesName      string
-	SeasonNumber    int
-	EpisodeNumber   int
-	TMDBType        string
-	TMDBID          int64
-	IMDBID          string
-	TVDBID          string
-	UserName        string
-	UserID          string
-	ClientName      string
-	DeviceID        string
-	DeviceName      string
-	PlaySessionID   string
-	TokenCiphertext string
+	MediaType           string
+	Title               string
+	OriginalTitle       string
+	ProductionYear      int
+	SeriesName          string
+	SeasonNumber        int
+	EpisodeNumber       int
+	TMDBType            string
+	TMDBID              int64
+	IMDBID              string
+	TVDBID              string
+	UserName            string
+	UserID              string
+	ClientName          string
+	DeviceID            string
+	DeviceName          string
+	PlaySessionID       string
+	TokenCiphertext     string
 	// ClientIdentityHash is a keyed, process-local proof of the credential
 	// observed on a successful playback request. It never reaches the UI.
 	ClientIdentityHash      string `json:"client_identity_hash,omitempty"`
@@ -1181,7 +1181,7 @@ func enrichWatchHistoryEvent(database *DB, event watchHistoryEvent) watchHistory
 	if event.MediaType == "episode" && seriesID != "" {
 		if seriesItem, ok := database.watchHistoryMetadataFor(event.SiteID, seriesID, event.SourceKey); ok {
 			seriesMeta := watchHistoryEvent{
-				SeriesName: seriesItem.Name,
+				SeriesName:    seriesItem.Name,
 				SeasonNumber:  -1,
 				EpisodeNumber: -1,
 			}
@@ -1722,6 +1722,32 @@ func (d *DB) DroppedWatchHistory() uint64 {
 
 const watchHistoryMaxActiveStepMS = int64(120 * 1000)
 
+// Most playback never crosses midnight. Only checkpoint sessions that do,
+// keeping the previous active total rather than approximating it from position.
+// A long gap needs just the next observed day's checkpoint: no activity was
+// recorded on any of the skipped days.
+type watchDayCutoff struct{ startMS, beforeMS int64 }
+
+func watchCutoff(from, to, activeDelta, accumulated int64, loc *time.Location) (watchDayCutoff, bool) {
+	if from <= 0 || to <= from {
+		return watchDayCutoff{}, false
+	}
+	midnight := watchHistoryStatsPeriodStart("day", time.UnixMilli(to), loc)
+	if midnight <= from {
+		return watchDayCutoff{}, false
+	}
+	before := max(int64(0), accumulated)
+	if activeDelta > 0 {
+		before += min(activeDelta, midnight-from)
+	}
+	return watchDayCutoff{midnight, before}, true
+}
+
+func storeWatchCutoff(tx *sql.Tx, id int64, cut watchDayCutoff) error {
+	_, err := tx.Exec(`INSERT OR IGNORE INTO watch_session_cutoffs(session_id,day_start_ms,watched_before_ms) VALUES(?,?,?)`, id, cut.startMS, cut.beforeMS)
+	return err
+}
+
 func mergeWatchHistoryMetadataOnly(base, meta watchHistoryEvent) watchHistoryEvent {
 	if meta.MediaType != "" {
 		base.MediaType = meta.MediaType
@@ -2068,6 +2094,8 @@ func (d *DB) writeWatchHistoryBatch(batch []watchHistoryEvent) (int, error) {
 			})
 		}
 		batchWatchedDelta := int64(0)
+		var cutoffs []watchDayCutoff
+		loc := timezoneLocation(d.currentSystemSettings().ScheduleTimezone)
 		allPaused := len(steps) > 0
 		advanced := false
 		if len(steps) > 0 {
@@ -2088,9 +2116,13 @@ func (d *DB) writeWatchHistoryBatch(batch []watchHistoryEvent) (int, error) {
 				if step.ObservedAtMS > runningLastSeen {
 					advanced = true
 					delta := step.ObservedAtMS - runningLastSeen
-					if !step.IsPaused && delta <= watchHistoryMaxActiveStepMS {
-						batchWatchedDelta += delta
+					if step.IsPaused || delta > watchHistoryMaxActiveStepMS {
+						delta = 0
 					}
+					if cut, ok := watchCutoff(runningLastSeen, step.ObservedAtMS, delta, max(int64(0), existingWatchedMS)+batchWatchedDelta, loc); ok {
+						cutoffs = append(cutoffs, cut)
+					}
+					batchWatchedDelta += delta
 					runningLastSeen = step.ObservedAtMS
 				}
 			}
@@ -2139,7 +2171,9 @@ func (d *DB) writeWatchHistoryBatch(batch []watchHistoryEvent) (int, error) {
 			}
 		}
 		insertWatchedMS := initialWatchedMS
-		if !existingRow && insertWatchedMS == 0 && allPaused && !event.MetadataOnly {
+		// Zero is reserved for pre-incremental legacy rows. A new session
+		// starts with zero observed duration even if it resumed near the end.
+		if !existingRow && insertWatchedMS == 0 {
 			insertWatchedMS = -1
 		}
 		updateWatchedMS := existingWatchedMS
@@ -2181,6 +2215,18 @@ func (d *DB) writeWatchHistoryBatch(batch []watchHistoryEvent) (int, error) {
 			updateWatchedMS)
 		if err != nil {
 			return 0, err
+		}
+		if len(cutoffs) > 0 {
+			var sessionID int64
+			if err := tx.QueryRow(`SELECT id FROM watch_sessions WHERE site_id=? AND session_hash=?`, event.SiteID, event.SessionHash).Scan(&sessionID); err != nil {
+				return 0, err
+			}
+			for _, cut := range cutoffs {
+				cut.beforeMS += initialWatchedMS - batchWatchedDelta
+				if err := storeWatchCutoff(tx, sessionID, cut); err != nil {
+					return 0, err
+				}
+			}
 		}
 		if d.watchHistoryStops != nil && d.watchHistoryStops.playbackChangesClient(event) {
 			// A successful request from a different observed client/source must

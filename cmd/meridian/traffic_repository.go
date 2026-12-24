@@ -30,11 +30,11 @@ type TrafficLog struct {
 // baseline plus in-memory pending bytes. TrafficUsed is always
 // the configured billing projection of persisted and pending raw directions.
 type SiteTraffic struct {
-	ID                 int64  `json:"id"`
-	Name               string `json:"name"`
-	Running            bool   `json:"running"`
-	TrafficQuota       int64  `json:"traffic_quota"`
-	PersistedTraffic   int64  `json:"persisted_traffic"`
+	ID                      int64  `json:"id"`
+	Name                    string `json:"name"`
+	Running                 bool   `json:"running"`
+	TrafficQuota            int64  `json:"traffic_quota"`
+	PersistedTraffic        int64  `json:"persisted_traffic"`
 	BytesIn                 int64  `json:"bytes_in"`
 	BytesOut                int64  `json:"bytes_out"`
 	CacheBytesOut           int64  `json:"cache_bytes_out,omitempty"`
@@ -42,9 +42,9 @@ type SiteTraffic struct {
 	CumulativeBytesOut      int64  `json:"cumulative_bytes_out"`
 	CumulativeCacheBytesOut int64  `json:"cumulative_cache_bytes_out,omitempty"`
 	TrafficUsed             int64  `json:"traffic_used"`
-	MonthlyTraffic     int64  `json:"monthly_traffic"`
-	Requests           int64  `json:"requests"`
-	SampledAtMS        int64  `json:"sampled_at_ms,omitempty"`
+	MonthlyTraffic          int64  `json:"monthly_traffic"`
+	Requests                int64  `json:"requests"`
+	SampledAtMS             int64  `json:"sampled_at_ms,omitempty"`
 	// AgentSampledAtMS is the timestamp captured on the remote Agent. It is
 	// separate from SampledAtMS, which is the Controller receive timestamp.
 	AgentSampledAtMS      int64   `json:"agent_sampled_at_ms,omitempty"`
@@ -92,6 +92,7 @@ type TrafficSnapshot struct {
 	RealtimeBaseRevision uint64                   `json:"realtime_base_revision,omitempty"`
 	RealtimeUpdates      []dashboardTrendPoint    `json:"realtime_updates,omitempty"`
 	RealtimeTelemetry    *RealtimeTelemetryStatus `json:"realtime_telemetry,omitempty"`
+	ClusterNIC           *ClusterNICSummary       `json:"cluster_nic,omitempty"`
 }
 
 // NodeSiteLiveTraffic is the last persisted runtime sample from an applied
@@ -194,6 +195,9 @@ func (d *DB) addTrafficWithRequestsAndCacheAt(siteID, bytesIn, bytesOut, cacheBy
 		`INSERT INTO traffic_logs (site_id, bytes_in, bytes_out, cache_bytes_out, requests, recorded_at, recorded_at_ms)
 		 VALUES (?,?,?,?,?,?,?)
 		 ON CONFLICT(site_id, recorded_at) DO UPDATE SET
+			local_bytes_in = CASE WHEN traffic_logs.local_bytes_in > 9223372036854775807 - excluded.bytes_in THEN 9223372036854775807 ELSE traffic_logs.local_bytes_in + excluded.bytes_in END,
+			local_bytes_out = CASE WHEN traffic_logs.local_bytes_out > 9223372036854775807 - excluded.bytes_out THEN 9223372036854775807 ELSE traffic_logs.local_bytes_out + excluded.bytes_out END,
+			local_cache_out = CASE WHEN traffic_logs.local_cache_out > 9223372036854775807 - excluded.cache_bytes_out THEN 9223372036854775807 ELSE traffic_logs.local_cache_out + excluded.cache_bytes_out END,
 			bytes_in = CASE WHEN traffic_logs.bytes_in > 9223372036854775807 - excluded.bytes_in THEN 9223372036854775807 ELSE traffic_logs.bytes_in + excluded.bytes_in END,
 			bytes_out = CASE WHEN traffic_logs.bytes_out > 9223372036854775807 - excluded.bytes_out THEN 9223372036854775807 ELSE traffic_logs.bytes_out + excluded.bytes_out END,
 			cache_bytes_out = CASE WHEN traffic_logs.cache_bytes_out > 9223372036854775807 - excluded.cache_bytes_out THEN 9223372036854775807 ELSE traffic_logs.cache_bytes_out + excluded.cache_bytes_out END,
@@ -208,6 +212,14 @@ func (d *DB) addTrafficWithRequestsAndCacheAt(siteID, bytesIn, bytesOut, cacheBy
 	// pre-close request-count checkpoint remaining independent from a later
 	// byte-persistence failure after ingress has irreversibly closed.
 	if bytesIn != 0 || bytesOut != 0 || cacheBytesOut != 0 {
+		if !d.edgeEphemeral {
+			if err := resetHostTrafficCycleTx(tx, now, d.currentSystemSettings().ScheduleTimezone); err != nil {
+				return err
+			}
+			if err := addMachineProxyTrafficTx(tx, 0, bytesIn, bytesOut, cacheBytesOut, now.UnixMilli()); err != nil {
+				return err
+			}
+		}
 		totalBytes := saturatingAddInt64(bytesIn, bytesOut)
 		if _, err := tx.Exec(
 			`UPDATE sites SET
@@ -310,7 +322,7 @@ func (d *DB) SumTrafficSince(start time.Time, billingMode string) (int64, error)
 			FROM node_site_traffic_logs
 			WHERE recorded_at_ms >= ?
 		)
-		SELECT ` + saturatingSQLSum("bytes_in") + `, ` + saturatingSQLSum("bytes_out") + `, ` + saturatingSQLSum("cache_bytes_out") + `
+		SELECT `+saturatingSQLSum("bytes_in")+`, `+saturatingSQLSum("bytes_out")+`, `+saturatingSQLSum("cache_bytes_out")+`
 		FROM source
 	`, startMS, startText, startMS).Scan(&bytesIn, &bytesOut, &cacheBytesOut)
 	return trafficBillableBytesWithCache(billingMode, bytesIn, bytesOut, cacheBytesOut), err
@@ -349,7 +361,7 @@ func queryTrafficSinceBySite(ctx context.Context, queryer trafficTotalsQueryer, 
 			FROM node_site_traffic_logs
 			WHERE recorded_at_ms >= ?
 		)
-		SELECT site_id, ` + saturatingSQLSum("bytes_in") + `, ` + saturatingSQLSum("bytes_out") + `, ` + saturatingSQLSum("cache_bytes_out") + `
+		SELECT site_id, `+saturatingSQLSum("bytes_in")+`, `+saturatingSQLSum("bytes_out")+`, `+saturatingSQLSum("cache_bytes_out")+`
 		FROM source
 		GROUP BY site_id
 	`, startMS, startText, startMS)
@@ -441,7 +453,7 @@ func sumTrafficSinceForSiteQuery(queryer trafficQueryer, siteID int64, start tim
 			FROM node_site_traffic_logs
 			WHERE site_id=? AND recorded_at_ms >= ?
 		)
-		SELECT ` + saturatingSQLSum("bytes_in") + `, ` + saturatingSQLSum("bytes_out") + `, ` + saturatingSQLSum("cache_bytes_out") + `
+		SELECT `+saturatingSQLSum("bytes_in")+`, `+saturatingSQLSum("bytes_out")+`, `+saturatingSQLSum("cache_bytes_out")+`
 		FROM source
 		`, siteID, startMS, startText, siteID, startMS).Scan(&bytesIn, &bytesOut, &cacheBytesOut)
 	return trafficBillableBytesWithCache(billingMode, bytesIn, bytesOut, cacheBytesOut), err

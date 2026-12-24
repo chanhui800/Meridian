@@ -57,40 +57,72 @@ func (pm *ProxyManager) cacheDashboardTrend(key string, response *dashboardTrend
 	pm.trendCache[key] = dashboardTrendCacheEntry{ExpiresAt: expiresAt, Response: response}
 }
 
+type dashboardNICRate struct {
+	BillingMode          string  `json:"billing_mode"`
+	DownloadBPS          float64 `json:"download_bps"`
+	UploadBPS            float64 `json:"upload_bps"`
+	MeridianBPS          float64 `json:"meridian_bps"`
+	RXBytes              int64   `json:"rx_bytes,omitempty"`
+	TXBytes              int64   `json:"tx_bytes,omitempty"`
+	TrafficBytes         int64   `json:"traffic_bytes,omitempty"`
+	MeridianTrafficBytes int64   `json:"meridian_traffic_bytes,omitempty"`
+	Available            bool    `json:"available,omitempty"`
+}
+
 type dashboardTrendPoint struct {
-	TimestampMS       int64                         `json:"timestamp_ms"`
-	BucketEndMS       int64                         `json:"bucket_end_ms,omitempty"`
-	Traffic           int64                         `json:"traffic_bytes"`
-	BytesIn           int64                         `json:"bytes_in"`
-	BytesOut          int64                         `json:"bytes_out"`
-	CacheBytesOut     int64                         `json:"-"`
-	Requests          int64                         `json:"requests"`
-	DownloadBPS       float64                       `json:"download_bps"`
-	UploadBPS         float64                       `json:"upload_bps"`
-	SpeedUnavailable  bool                          `json:"speed_unavailable,omitempty"`
-	UnavailableSites  int                           `json:"unavailable_sites,omitempty"`
-	TotalAgentSites   int                           `json:"total_agent_sites,omitempty"`
-	SiteContributions map[int64]dashboardTrendPoint `json:"site_contributions,omitempty"`
+	nicTarget               string                        // Store the original site assignment for subsequent short-gap corrections.
+	TimestampMS             int64                         `json:"timestamp_ms"`
+	BucketEndMS             int64                         `json:"bucket_end_ms,omitempty"`
+	Traffic                 int64                         `json:"traffic_bytes"`
+	BytesIn                 int64                         `json:"bytes_in"`
+	BytesOut                int64                         `json:"bytes_out"`
+	CacheBytesOut           int64                         `json:"-"`
+	Requests                int64                         `json:"requests"`
+	DownloadBPS             float64                       `json:"download_bps"`
+	UploadBPS               float64                       `json:"upload_bps"`
+	SpeedUnavailable        bool                          `json:"speed_unavailable,omitempty"`
+	UnavailableSites        int                           `json:"unavailable_sites,omitempty"`
+	TotalAgentSites         int                           `json:"total_agent_sites,omitempty"`
+	NICDownloadBPS          float64                       `json:"nic_download_bps,omitempty"`
+	NICUploadBPS            float64                       `json:"nic_upload_bps,omitempty"`
+	NICRXBytes              int64                         `json:"nic_rx_bytes,omitempty"`
+	NICTXBytes              int64                         `json:"nic_tx_bytes,omitempty"`
+	NICTrafficBytes         int64                         `json:"nic_traffic_bytes,omitempty"`
+	NICMeridianBPS          *float64                      `json:"nic_meridian_bps,omitempty"`
+	NICMeridianTrafficBytes *int64                        `json:"nic_meridian_traffic_bytes,omitempty"`
+	NICAvailable            bool                          `json:"nic_available,omitempty"`
+	NICMachineRates         map[string]dashboardNICRate   `json:"nic_machine_rates,omitempty"`
+	SiteContributions       map[int64]dashboardTrendPoint `json:"site_contributions,omitempty"`
 }
 
 // dashboardTrendSummary provides server-authoritative aggregate KPIs for the
 // active range so the dashboard summary bar stays consistent with the plotted
 // points and top KPI cards across all tabs.
 type dashboardTrendSummary struct {
-	TotalTraffic       int64   `json:"total_traffic"`
-	TotalBytesIn       int64   `json:"total_bytes_in"`
-	TotalBytesOut      int64   `json:"total_bytes_out"`
-	TotalRequests      int64   `json:"total_requests"`
-	PeakDownloadBPS    float64 `json:"peak_download_bps"`
-	PeakUploadBPS      float64 `json:"peak_upload_bps"`
-	AvgDownloadBPS     float64 `json:"avg_download_bps"`
-	AvgUploadBPS       float64 `json:"avg_upload_bps"`
-	CurrentDownloadBPS float64 `json:"current_download_bps"`
-	CurrentUploadBPS   float64 `json:"current_upload_bps"`
-	PeakRequests       int64   `json:"peak_requests"`
-	PeakTraffic        int64   `json:"peak_traffic"`
-	UnavailableSites   int     `json:"unavailable_sites,omitempty"`
-	TotalAgentSites    int     `json:"total_agent_sites,omitempty"`
+	TotalTraffic          int64   `json:"total_traffic"`
+	TotalBytesIn          int64   `json:"total_bytes_in"`
+	TotalBytesOut         int64   `json:"total_bytes_out"`
+	TotalRequests         int64   `json:"total_requests"`
+	PeakDownloadBPS       float64 `json:"peak_download_bps"`
+	PeakUploadBPS         float64 `json:"peak_upload_bps"`
+	AvgDownloadBPS        float64 `json:"avg_download_bps"`
+	AvgUploadBPS          float64 `json:"avg_upload_bps"`
+	CurrentDownloadBPS    float64 `json:"current_download_bps"`
+	CurrentUploadBPS      float64 `json:"current_upload_bps"`
+	PeakRequests          int64   `json:"peak_requests"`
+	PeakTraffic           int64   `json:"peak_traffic"`
+	UnavailableSites      int     `json:"unavailable_sites,omitempty"`
+	TotalAgentSites       int     `json:"total_agent_sites,omitempty"`
+	NICTotalTraffic       int64   `json:"nic_total_traffic,omitempty"`
+	NICTotalRX            int64   `json:"nic_total_rx,omitempty"`
+	NICTotalTX            int64   `json:"nic_total_tx,omitempty"`
+	NICPeakDownloadBPS    float64 `json:"nic_peak_download_bps,omitempty"`
+	NICPeakUploadBPS      float64 `json:"nic_peak_upload_bps,omitempty"`
+	NICAvgDownloadBPS     float64 `json:"nic_avg_download_bps,omitempty"`
+	NICAvgUploadBPS       float64 `json:"nic_avg_upload_bps,omitempty"`
+	NICCurrentDownloadBPS float64 `json:"nic_current_download_bps,omitempty"`
+	NICCurrentUploadBPS   float64 `json:"nic_current_upload_bps,omitempty"`
+	NICAvailable          bool    `json:"nic_available,omitempty"`
 }
 
 // dashboardTrendBaseline is the last cumulative Agent counter that is
@@ -126,6 +158,8 @@ type dashboardTrendsResponse struct {
 	RealtimePoints   []dashboardTrendPoint            `json:"realtime_points"`
 	RealtimeEpoch    string                           `json:"realtime_epoch,omitempty"`
 	RealtimeRevision uint64                           `json:"realtime_revision,omitempty"`
+	NICTarget        string                           `json:"nic_target,omitempty"`
+	ClusterNIC       *ClusterNICSummary               `json:"cluster_nic,omitempty"`
 }
 
 type dashboardTrendValidationError struct {
@@ -706,6 +740,237 @@ func (pm *ProxyManager) dashboardTrendWithRealtimeWindow(response *dashboardTren
 	return &current, nil
 }
 
+func normalizeNICTargetParam(raw string) (string, error) {
+	raw = strings.TrimSpace(strings.ToLower(raw))
+	if raw == "" || raw == "all" {
+		return "all", nil
+	}
+	if raw == "host" {
+		return "host", nil
+	}
+	if strings.HasPrefix(raw, "node:") {
+		id, err := strconv.ParseInt(strings.TrimPrefix(raw, "node:"), 10, 64)
+		if err != nil || id <= 0 {
+			return "", dashboardTrendValidationError{message: "invalid nic target"}
+		}
+		return fmt.Sprintf("node:%d", id), nil
+	}
+	return "", dashboardTrendValidationError{message: "invalid nic target"}
+}
+
+// A max-direction plan is evaluated once per machine over the whole window,
+// not by adding the larger direction of each individual sample.
+func realtimeNICWindowBillable(points []dashboardTrendPoint, target string) int64 {
+	type totals struct{ rx, tx int64 }
+	byTarget := make(map[string]totals)
+	var billed int64
+	for _, p := range points {
+		if len(p.NICMachineRates) == 0 {
+			billed = saturatingAddInt64(billed, p.NICTrafficBytes)
+			continue
+		}
+		for key, r := range p.NICMachineRates {
+			if target != "all" && key != target {
+				continue
+			}
+			if r.BillingMode != nicBillingModeMax {
+				billed = saturatingAddInt64(billed, r.TrafficBytes)
+				continue
+			}
+			t := byTarget[key]
+			t.rx = saturatingAddInt64(t.rx, r.RXBytes)
+			t.tx = saturatingAddInt64(t.tx, r.TXBytes)
+			byTarget[key] = t
+		}
+	}
+	for _, t := range byTarget {
+		billed = saturatingAddInt64(billed, max(t.rx, t.tx))
+	}
+	return billed
+}
+
+func (pm *ProxyManager) overlayDashboardTrendsNIC(base *dashboardTrendsResponse, nicTarget string, now time.Time) (*dashboardTrendsResponse, error) {
+	if base == nil || pm == nil || pm.database == nil {
+		return base, nil
+	}
+	normalizedTarget, err := normalizeNICTargetParam(nicTarget)
+	if err != nil {
+		return nil, err
+	}
+	out := *base
+	out.NICTarget = normalizedTarget
+	out.Points = cloneDashboardTrendPoints(base.Points)
+	out.RealtimePoints = cloneDashboardTrendPoints(base.RealtimePoints)
+
+	clusterNIC, clusterErr := pm.database.ClusterNICSummary(now)
+	if clusterErr == nil {
+		out.ClusterNIC = &clusterNIC
+	}
+
+	machineModes := make(map[int64]string)
+	if clusterErr == nil {
+		for _, m := range clusterNIC.Machines {
+			if strings.TrimSpace(m.BillingMode) != "" {
+				machineModes[m.NodeID] = m.BillingMode
+			}
+		}
+	}
+
+	for i := range out.RealtimePoints {
+		out.RealtimePoints[i] = projectRealtimePointForNICTarget(out.RealtimePoints[i], normalizedTarget)
+	}
+
+	var machineTotals map[int64]nicTrafficBucket
+	var nicCoveredSecTotal float64
+	var nicMinutePeakDown, nicMinutePeakUp float64
+	if out.Mode != "realtime" && len(out.Points) > 0 && out.BucketSeconds > 0 {
+		buckets, totals, queryErr := pm.database.QueryNICTrafficBucketsByMode(normalizedTarget, out.StartMS, out.EndMS, out.BucketSeconds, machineModes)
+		if queryErr == nil {
+			machineTotals = totals
+			meridianBuckets, meridianErr := pm.database.QueryNICMeridianProxyBuckets(normalizedTarget, out.StartMS, out.EndMS, out.BucketSeconds, machineModes)
+			nowMS := now.UnixMilli()
+			bucketMS := out.BucketSeconds * 1000
+			for i := range out.Points {
+				pt := &out.Points[i]
+				elapsedSec := float64(out.BucketSeconds)
+				if pt.BucketEndMS > pt.TimestampMS {
+					if span := float64(pt.BucketEndMS-pt.TimestampMS) / 1000.0; span > 0 && span < elapsedSec {
+						elapsedSec = span
+					}
+				}
+				if pt.TimestampMS <= nowMS && nowMS < pt.TimestampMS+bucketMS {
+					partialSec := float64(nowMS-pt.TimestampMS) / 1000.0
+					if partialSec < 60 {
+						partialSec = 60
+					}
+					if partialSec < elapsedSec {
+						elapsedSec = partialSec
+					}
+				}
+				if b, ok := buckets[pt.TimestampMS]; ok {
+					nicDenom := elapsedSec
+					if b.CoveredSeconds >= 60 && b.CoveredSeconds < nicDenom {
+						nicDenom = b.CoveredSeconds
+					}
+					pt.NICRXBytes = b.RXBytes
+					pt.NICTXBytes = b.TXBytes
+					pt.NICTrafficBytes = b.BillableBytes
+					if nicDenom > 0 {
+						pt.NICDownloadBPS = float64(b.RXBytes) / nicDenom
+						pt.NICUploadBPS = float64(b.TXBytes) / nicDenom
+						nicCoveredSecTotal += nicDenom
+					}
+					if b.PeakRXBPS > nicMinutePeakDown {
+						nicMinutePeakDown = b.PeakRXBPS
+					}
+					if b.PeakTXBPS > nicMinutePeakUp {
+						nicMinutePeakUp = b.PeakTXBPS
+					}
+					pt.NICAvailable = true
+				}
+				if meridianErr == nil {
+					mb := meridianBuckets[pt.TimestampMS]
+					mBytes := mb.BillableBytes
+					mBPS := float64(0)
+					if elapsedSec > 0 {
+						mBPS = float64(mb.PayloadBytes) / elapsedSec
+					}
+					pt.NICMeridianTrafficBytes = &mBytes
+					pt.NICMeridianBPS = &mBPS
+				}
+			}
+		}
+	}
+
+	// Recompute NIC KPIs onto Summary without altering any proxy summary field.
+	var nicTotalTraffic, nicTotalRX, nicTotalTX int64
+	var nicPeakDown, nicPeakUp, nicSumDown, nicSumUp float64
+	var nicValidCount int
+	summaryPoints := out.Points
+	if out.Mode == "realtime" {
+		summaryPoints = out.RealtimePoints
+	}
+	for _, pt := range summaryPoints {
+		nicTotalTraffic = saturatingAddInt64(nicTotalTraffic, pt.NICTrafficBytes)
+		nicTotalRX = saturatingAddInt64(nicTotalRX, pt.NICRXBytes)
+		nicTotalTX = saturatingAddInt64(nicTotalTX, pt.NICTXBytes)
+		if pt.NICAvailable {
+			nicValidCount++
+			nicSumDown += pt.NICDownloadBPS
+			nicSumUp += pt.NICUploadBPS
+			if pt.NICDownloadBPS > nicPeakDown {
+				nicPeakDown = pt.NICDownloadBPS
+			}
+			if pt.NICUploadBPS > nicPeakUp {
+				nicPeakUp = pt.NICUploadBPS
+			}
+		}
+	}
+	if out.Mode != "realtime" {
+		// In multi-minute / multi-hour ranges, report the true 1-minute peak
+		// speed rather than a 1-hour smeared average.
+		if nicMinutePeakDown > nicPeakDown {
+			nicPeakDown = nicMinutePeakDown
+		}
+		if nicMinutePeakUp > nicPeakUp {
+			nicPeakUp = nicMinutePeakUp
+		}
+	}
+	if out.Mode != "realtime" && len(machineTotals) > 0 {
+		// Sum per-machine period billable totals so mixed billing modes across
+		// machines and max(RX, TX) period ceilings stay mathematically exact.
+		var exactTotal int64
+		for _, tot := range machineTotals {
+			exactTotal = saturatingAddInt64(exactTotal, tot.BillableBytes)
+		}
+		nicTotalTraffic = exactTotal
+	}
+	if out.Mode == "realtime" {
+		nicTotalTraffic = realtimeNICWindowBillable(out.RealtimePoints, normalizedTarget)
+	}
+	out.Summary.NICTotalTraffic = nicTotalTraffic
+	out.Summary.NICTotalRX = nicTotalRX
+	out.Summary.NICTotalTX = nicTotalTX
+	out.Summary.NICPeakDownloadBPS = nicPeakDown
+	out.Summary.NICPeakUploadBPS = nicPeakUp
+	out.Summary.NICAvailable = nicValidCount > 0 || (out.ClusterNIC != nil && out.ClusterNIC.RateAvailable)
+	if out.Mode == "realtime" {
+		if nicValidCount > 0 {
+			out.Summary.NICAvgDownloadBPS = nicSumDown / float64(nicValidCount)
+			out.Summary.NICAvgUploadBPS = nicSumUp / float64(nicValidCount)
+		}
+		if len(out.RealtimePoints) > 0 {
+			last := out.RealtimePoints[len(out.RealtimePoints)-1]
+			out.Summary.NICCurrentDownloadBPS = last.NICDownloadBPS
+			out.Summary.NICCurrentUploadBPS = last.NICUploadBPS
+		}
+	} else {
+		effectiveSec := nicCoveredSecTotal
+		if effectiveSec < 60 {
+			effectiveSec = float64(out.EndMS-out.StartMS) / 1000.0
+			if nowMS := now.UnixMilli(); out.StartMS <= nowMS && nowMS < out.EndMS {
+				elapsed := float64(nowMS-out.StartMS) / 1000.0
+				if elapsed < 60 {
+					elapsed = 60
+				}
+				if elapsed < effectiveSec {
+					effectiveSec = elapsed
+				}
+			}
+		}
+		if effectiveSec > 0 {
+			out.Summary.NICAvgDownloadBPS = float64(nicTotalRX) / effectiveSec
+			out.Summary.NICAvgUploadBPS = float64(nicTotalTX) / effectiveSec
+		}
+		if len(out.RealtimePoints) > 0 {
+			last := out.RealtimePoints[len(out.RealtimePoints)-1]
+			out.Summary.NICCurrentDownloadBPS = last.NICDownloadBPS
+			out.Summary.NICCurrentUploadBPS = last.NICUploadBPS
+		}
+	}
+	return &out, nil
+}
+
 func parseDashboardTrendCustomTime(value string, location *time.Location) (time.Time, error) {
 	value = strings.TrimSpace(value)
 	if value == "" {
@@ -754,7 +1019,11 @@ func (a *App) handleDashboardTrends(w http.ResponseWriter, r *http.Request) {
 		customWindow = []time.Time{start, end}
 	}
 	started := time.Now()
+	nicTarget := strings.TrimSpace(r.URL.Query().Get("nic_target"))
 	trend, err := a.pm.dashboardTrends(siteID, rangeName, customWindow...)
+	if err == nil && (nicTarget != "" || (siteID == nil && trend.Mode == "realtime")) {
+		trend, err = a.pm.overlayDashboardTrendsNIC(trend, nicTarget, time.Now())
+	}
 	if err != nil {
 		var validationErr dashboardTrendValidationError
 		if errors.As(err, &validationErr) {

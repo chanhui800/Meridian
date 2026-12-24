@@ -227,6 +227,9 @@ func recordNodeTrafficPeriodTx(tx *sql.Tx, nodeID int64, epoch string, stat *Nod
 			return false, err
 		}
 		if deltaIn > 0 || deltaOut > 0 {
+			if err := addMachineProxyTrafficTx(tx, nodeID, deltaIn, deltaOut, deltaCacheOut, nowMS); err != nil {
+				return false, err
+			}
 			deltaTotal := saturatingAddInt64(deltaIn, deltaOut)
 			if _, err := tx.Exec(`UPDATE sites SET
 				traffic_used=CASE WHEN traffic_used > 9223372036854775807 - ? THEN 9223372036854775807 ELSE traffic_used + ? END,

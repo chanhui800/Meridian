@@ -56,6 +56,13 @@ func validateNodeLiveReport(report NodeLiveReport, now time.Time) error {
 	if report.Sequence <= 0 || report.TelemetrySequence < 0 || report.SampledAtMS <= 0 || len(report.SiteStats) > maxNodeLiveSitesPerReport {
 		return errors.New("invalid live report metadata")
 	}
+	if len(strings.TrimSpace(report.InterfaceName)) > 160 || report.RXBytes < 0 || report.TXBytes < 0 {
+		return errors.New("invalid live nic metadata")
+	}
+	if report.NICRateValid && (math.IsNaN(report.NICDownloadBPS) || math.IsInf(report.NICDownloadBPS, 0) || report.NICDownloadBPS < 0 || report.NICDownloadBPS > maxAgentNICRateBPS ||
+		math.IsNaN(report.NICUploadBPS) || math.IsInf(report.NICUploadBPS, 0) || report.NICUploadBPS < 0 || report.NICUploadBPS > maxAgentNICRateBPS) {
+		return errors.New("invalid live nic rate")
+	}
 	// The timestamp is only a diagnostic hint. The server receive time is used
 	// as the freshness boundary, but reject wildly future samples so a peer
 	// cannot pin an apparently fresh value indefinitely.
@@ -63,7 +70,7 @@ func validateNodeLiveReport(report NodeLiveReport, now time.Time) error {
 		return errors.New("invalid live report timestamp")
 	}
 	for _, stat := range report.SiteStats {
-		invalidRate := stat.RateValid && (math.IsNaN(stat.DownloadBPS) || math.IsInf(stat.DownloadBPS, 0) || stat.DownloadBPS < 0 || math.IsNaN(stat.UploadBPS) || math.IsInf(stat.UploadBPS, 0) || stat.UploadBPS < 0)
+		invalidRate := stat.RateValid && (math.IsNaN(stat.DownloadBPS) || math.IsInf(stat.DownloadBPS, 0) || stat.DownloadBPS < 0 || stat.DownloadBPS > maxAgentNICRateBPS || math.IsNaN(stat.UploadBPS) || math.IsInf(stat.UploadBPS, 0) || stat.UploadBPS < 0 || stat.UploadBPS > maxAgentNICRateBPS)
 		if stat.SiteID <= 0 || strings.TrimSpace(stat.Host) == "" || len(stat.Host) > 255 || stat.CumulativeBytesIn < 0 || stat.CumulativeBytesOut < 0 || stat.CumulativeCacheBytesOut < 0 || stat.Requests < 0 || invalidRate {
 			return errors.New("invalid live site traffic")
 		}
@@ -300,6 +307,9 @@ func (d *DB) recordNodeLiveReport(nodeID int64, report NodeLiveReport, now time.
 		accepted = appendUniqueInt64(accepted, stat.SiteID)
 	}
 	d.agentLiveMu.Unlock()
+	if report.InterfaceName != "" || report.NICRateValid {
+		d.RecordLiveNICTelemetryOrdered(nodeID, report.ReportSessionID, report.TelemetrySequence, report.InterfaceName, report.RXBytes, report.TXBytes, report.NICDownloadBPS, report.NICUploadBPS, report.NICRateValid, report.SampledAtMS, now, report.CounterEpoch)
+	}
 	return accepted, discarded, nil
 }
 

@@ -149,14 +149,19 @@ const API = {
   dashboard(signal) { return this.request('GET', '/api/dashboard', undefined, { signal }); },
   dashboardBootstrap(signal) { return this.request('GET', '/api/dashboard/bootstrap', undefined, { signal }); },
   dashboardInsights() { return this.request('GET', '/api/dashboard-insights'); },
-  dashboardTrends(siteId, range, customStart, customEnd, signal) {
+  dashboardTrends(siteId, range, customStart, customEnd, signal, nicTarget) {
     const params = new URLSearchParams({ site_id: siteId || 'all', range: range || 'realtime' });
+    if (nicTarget && range && range !== 'realtime') {
+      params.set('nic_target', nicTarget);
+    }
     if ((range || '').toLowerCase() === 'custom') {
       if (customStart) params.set('start', customStart);
       if (customEnd) params.set('end', customEnd);
     }
     return this.request('GET', '/api/dashboard-trends?' + params.toString(), undefined, { signal });
   },
+  getHostTraffic() { return this.request('GET', '/api/host-traffic'); },
+  saveHostTraffic(data) { return this.request('PUT', '/api/host-traffic', data); },
   getSystemSettings() { return this.request('GET', '/api/system-settings'); },
   saveSystemSettings(data) { return this.request('POST', '/api/system-settings', data); },
   getClientAccessStatus() { return this.request('GET', '/api/system-settings/client-access-status'); },
@@ -350,6 +355,19 @@ const API = {
   getNodes() { return this.request('GET', '/api/nodes', undefined, arguments[0]); },
   createNode(data) { return this.request('POST', '/api/nodes', data); },
   updateNode(id, data) { return this.request('PUT', '/api/nodes/' + encodeURIComponent(id), data); },
+  updateNodeIcon(id, iconName, iconURL) { return this.request('PUT', '/api/nodes/' + encodeURIComponent(id) + '/icon', { icon_name: iconName || '', icon_url: iconURL || '' }); },
+  updateHostTrafficIcon(iconName, iconURL) { return this.request('PUT', '/api/host-traffic/icon', { icon_name: iconName || '', icon_url: iconURL || '' }); },
+  searchProviderLogos(q = '') { return this.request('GET', '/api/provider-logos' + (q ? '?q=' + encodeURIComponent(q) : '')); },
+  async uploadNodeIcon(file) {
+    const body = new FormData(); body.append('file', file);
+    const res = await fetch('/api/node-icons/upload', { method: 'POST', credentials: 'same-origin', body });
+    if (res.status === 401) { await this.logout(); window.location.reload(); return; }
+    const text = await res.text();
+    let data = {};
+    try { data = text ? JSON.parse(text) : {}; } catch (_) {}
+    if (!res.ok) throw new Error(data.error || ('上传失败 (HTTP ' + res.status + ')'));
+    return data;
+  },
   deleteNode(id) { return this.request('DELETE', '/api/nodes/' + encodeURIComponent(id)); },
   forceDeleteNode(id) { return this.request('POST', '/api/nodes/' + encodeURIComponent(id) + '/force-delete'); },
   refreshNodeEnrollment(id, controllerURL) {
@@ -403,6 +421,51 @@ function meridianOnPageVisible(callback) {
     if (typeof document.removeEventListener === 'function') {
       document.removeEventListener('visibilitychange', handler);
     }
+  };
+}
+
+function meridianPollingPaused() {
+  if (meridianIsPageHidden()) return true;
+  if (typeof document === 'undefined') return false;
+  const classes = document.body?.classList;
+  if (['modal-open', 'watch-history-modal-open', 'watch-history-image-open', 'watch-history-dialog-open']
+    .some(name => classes?.contains?.(name))) return true;
+  return Boolean(document.activeElement?.matches?.(
+    'textarea, select, [contenteditable="true"], input:not([type="hidden"],[type="radio"],[type="checkbox"],[type="button"],[type="submit"])',
+  ));
+}
+
+// Coalesce focus transfers within a form. Only the last blocker going away
+// should trigger a catch-up read, even if the tab became visible meanwhile.
+function meridianOnPollingResume(callback, { editing, resumeDetail } = {}) {
+  if (typeof document === 'undefined' || !document.addEventListener) return () => {};
+  const blocked = () => meridianPollingPaused() || Boolean(editing?.());
+  let paused = blocked();
+  let stopped = false;
+  let pending = false;
+  const check = () => {
+    if (stopped) return;
+    const previouslyPaused = paused;
+    paused = blocked();
+    if (previouslyPaused && !paused) callback();
+  };
+  const afterInteraction = () => {
+    if (pending || stopped) return;
+    pending = true;
+    Promise.resolve().then(() => { pending = false; check(); });
+  };
+  const visibilitychange = () => {
+    check();
+    if (paused && !stopped && !meridianIsPageHidden()) resumeDetail?.();
+  };
+  const events = { visibilitychange, focusin: check, focusout: afterInteraction, change: afterInteraction, click: afterInteraction };
+  for (const [type, handler] of Object.entries(events)) document.addEventListener(type, handler);
+  const observer = typeof MutationObserver === 'function' && document.body ? new MutationObserver(check) : null;
+  observer?.observe(document.body, { attributes: true, attributeFilter: ['class'] });
+  return () => {
+    stopped = true;
+    observer?.disconnect();
+    for (const [type, handler] of Object.entries(events)) document.removeEventListener?.(type, handler);
   };
 }
 

@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"fmt"
+	"io"
 	"net/url"
 	"strconv"
 	"strings"
@@ -421,6 +423,21 @@ func rewriteHLSResponse(payload []byte, session *dynamicRewriteSession) ([]byte,
 	lines := strings.Split(text, separator)
 	if len(lines) == 0 || lines[0] != "#EXTM3U" {
 		return nil, fmt.Errorf("HLS manifest is missing EXTM3U")
+	}
+	// A static media playlist can be fetched only once for a multi-hour film.
+	// Scope the reusable segment routes to that exact document and its base
+	// (including the playback query), not to the whole site or a shared intro.
+	if !session.pathTargetMode && session.base != nil {
+		for _, line := range lines {
+			if line == "#EXT-X-ENDLIST" || line == "#EXT-X-PLAYLIST-TYPE:VOD" {
+				digest := sha256.New()
+				_, _ = io.WriteString(digest, session.base.String())
+				_, _ = digest.Write([]byte{0})
+				_, _ = digest.Write(payload)
+				session.vodScope = "\x00vod\x00" + string(digest.Sum(nil))
+				break
+			}
+		}
 	}
 	uriTags := map[string]map[string]bool{
 		"#EXT-X-KEY":                {"URI": true},

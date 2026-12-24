@@ -29,6 +29,17 @@ type dynamicCapabilityIssuer struct {
 	pathPrefix            string
 }
 
+// Keep observation routing on the local SQLite ID, but bind playback to the
+// Controller ID. Rebuilding a bundle can reorder the ephemeral SQLite rows.
+func (i *dynamicCapabilityIssuer) playbackSiteID() int64 {
+	if i.database != nil && i.database.edgeEphemeral {
+		if id := i.database.edgeCentralSiteIDs[i.siteID]; id > 0 {
+			return id
+		}
+	}
+	return i.siteID
+}
+
 func (i *dynamicCapabilityIssuer) clientRoute(route string) string {
 	if i == nil {
 		return route
@@ -129,10 +140,10 @@ func trustedCapabilityCacheKeyWithRequiredHeaders(source, kind string, depth int
 }
 
 func (i *dynamicCapabilityIssuer) mintValidatedResourceTracked(ctx context.Context, previous, validationTarget *url.URL, source, claimTarget string, template, templateFixed []string, kind string, depth int) (string, bool, *dynamicProxyError) {
-	return i.mintValidatedResourceWithRequiredHeadersTracked(ctx, previous, validationTarget, source, claimTarget, template, templateFixed, nil, kind, depth)
+	return i.mintValidatedResourceWithRequiredHeadersTracked(ctx, previous, validationTarget, source, claimTarget, template, templateFixed, nil, kind, depth, "")
 }
 
-func (i *dynamicCapabilityIssuer) mintValidatedResourceWithRequiredHeadersTracked(ctx context.Context, previous, validationTarget *url.URL, source, claimTarget string, template, templateFixed []string, requiredHeaders []dynamicCapabilityHeaderClaim, kind string, depth int) (string, bool, *dynamicProxyError) {
+func (i *dynamicCapabilityIssuer) mintValidatedResourceWithRequiredHeadersTracked(ctx context.Context, previous, validationTarget *url.URL, source, claimTarget string, template, templateFixed []string, requiredHeaders []dynamicCapabilityHeaderClaim, kind string, depth int, vodScope string) (string, bool, *dynamicProxyError) {
 	if i == nil || !i.policy.available || !i.policy.sourceEnabled(source) || i.state == nil || len(i.key) != sha256.Size {
 		return "", false, newDynamicProxyError(dynamicObservationReasonRuntimeUnavailable)
 	}
@@ -167,7 +178,7 @@ func (i *dynamicCapabilityIssuer) mintValidatedResourceWithRequiredHeadersTracke
 	if previous != nil && (strings.EqualFold(previous.Scheme, "http") || strings.EqualFold(previous.Scheme, "https")) {
 		previousScheme = strings.ToLower(previous.Scheme)
 	}
-	cacheKey := dynamicCapabilityCacheKeyWithRequiredHeaders(source, kind, depth, previousScheme, claimTarget, template, templateFixed, requiredHeaders)
+	cacheKey := dynamicCapabilityCacheKeyWithRequiredHeaders(source, kind, depth, previousScheme, claimTarget, template, templateFixed, requiredHeaders) + vodScope
 	if token, exists := i.state.reuseCapability(cacheKey, time.Now()); exists {
 		reservation.rollback()
 		i.observe(source, dynamicObservationDecisionAllowed, dynamicObservationReasonCandidateAllowed, authority)
@@ -175,7 +186,7 @@ func (i *dynamicCapabilityIssuer) mintValidatedResourceWithRequiredHeadersTracke
 	}
 	claims := dynamicCapabilityClaims{
 		Version:         dynamicCapabilityVersion,
-		SiteID:          i.siteID,
+		SiteID:          i.playbackSiteID(),
 		PolicyRevision:  i.policyRevision,
 		Source:          source,
 		Target:          claimTarget,
@@ -210,10 +221,10 @@ func (i *dynamicCapabilityIssuer) mintValidatedResourceWithRequiredHeadersTracke
 }
 
 func (i *dynamicCapabilityIssuer) mintTrustedValidatedTracked(validationTarget *url.URL, claimTarget string, template, templateFixed []string, source, kind string, depth int) (string, bool, *dynamicProxyError) {
-	return i.mintTrustedValidatedWithRequiredHeadersTracked(validationTarget, claimTarget, template, templateFixed, nil, source, kind, depth)
+	return i.mintTrustedValidatedWithRequiredHeadersTracked(validationTarget, claimTarget, template, templateFixed, nil, source, kind, depth, "")
 }
 
-func (i *dynamicCapabilityIssuer) mintTrustedValidatedWithRequiredHeadersTracked(validationTarget *url.URL, claimTarget string, template, templateFixed []string, requiredHeaders []dynamicCapabilityHeaderClaim, source, kind string, depth int) (string, bool, *dynamicProxyError) {
+func (i *dynamicCapabilityIssuer) mintTrustedValidatedWithRequiredHeadersTracked(validationTarget *url.URL, claimTarget string, template, templateFixed []string, requiredHeaders []dynamicCapabilityHeaderClaim, source, kind string, depth int, vodScope string) (string, bool, *dynamicProxyError) {
 	if i == nil || !i.policy.available || !i.policy.sourceEnabled(source) || i.state == nil || len(i.key) != sha256.Size || i.configuredTransport == nil || !validDynamicCapabilityResource(source, kind, depth) {
 		return "", false, newDynamicProxyError(dynamicObservationReasonRuntimeUnavailable)
 	}
@@ -227,13 +238,13 @@ func (i *dynamicCapabilityIssuer) mintTrustedValidatedWithRequiredHeadersTracked
 	}
 	now := time.Now()
 	expiresAt := time.Unix(now.Unix()+i.policy.limits.AbsoluteLifetimeSeconds, 0)
-	cacheKey := trustedCapabilityCacheKeyWithRequiredHeaders(source, kind, depth, claimTarget, template, templateFixed, requiredHeaders)
+	cacheKey := trustedCapabilityCacheKeyWithRequiredHeaders(source, kind, depth, claimTarget, template, templateFixed, requiredHeaders) + vodScope
 	if token, exists := i.state.reuseCapability(cacheKey, now); exists {
 		return i.clientRoute(dynamicRoutePrefix + token), true, nil
 	}
 	claims := dynamicCapabilityClaims{
 		Version:         dynamicCapabilityVersion,
-		SiteID:          i.siteID,
+		SiteID:          i.playbackSiteID(),
 		PolicyRevision:  i.policyRevision,
 		Source:          source,
 		Target:          claimTarget,

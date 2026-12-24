@@ -180,21 +180,25 @@ func agentBinaryIdentityForPlatform(platform string) (string, string, error) {
 
 type nodeAPIInput struct {
 	Name       string `json:"name"`
+	IconName   string `json:"icon_name"`
+	IconURL    string `json:"icon_url"`
 	Address    string `json:"address"`
 	AddressV4  string `json:"address_v4"`
 	AddressV6  string `json:"address_v6"`
 	DNSPublish string `json:"dns_publish"`
 	// ListenInterface is accepted from cached clients for compatibility but ignored.
-	ListenInterface          *string `json:"listen_interface"`
-	Port                     int     `json:"port"`
-	HTTPSPort                int     `json:"https_port"` // Deprecated compatibility for cached pre-single-port pages.
-	Enabled                  *bool   `json:"enabled"`
-	Priority                 int     `json:"priority"`
-	TrafficQuota             int64   `json:"traffic_quota"`
-	TrafficManualOffsetBytes int64   `json:"traffic_manual_offset_bytes"`
-	BillingMode              string  `json:"billing_mode"`
-	ResetDay                 int     `json:"reset_day"`
-	ControllerURL            string  `json:"controller_url"`
+	ListenInterface          *string  `json:"listen_interface"`
+	Port                     int      `json:"port"`
+	HTTPSPort                int      `json:"https_port"` // Deprecated compatibility for cached pre-single-port pages.
+	Enabled                  *bool    `json:"enabled"`
+	Priority                 int      `json:"priority"`
+	TrafficQuota             int64    `json:"traffic_quota"`
+	TrafficManualOffsetBytes int64    `json:"traffic_manual_offset_bytes"`
+	CalibratedUsedBytes      *int64   `json:"calibrated_used_bytes,omitempty"`
+	BillingMode              string   `json:"billing_mode"`
+	BillingInterfaces        []string `json:"billing_interfaces,omitempty"`
+	ResetDay                 int      `json:"reset_day"`
+	ControllerURL            string   `json:"controller_url"`
 }
 
 func nodeCreateInput(input nodeAPIInput) NodeCreateInput {
@@ -203,9 +207,9 @@ func nodeCreateInput(input nodeAPIInput) NodeCreateInput {
 		port = input.HTTPSPort
 	}
 	return NodeCreateInput{
-		Name: input.Name, Address: input.Address, AddressV4: input.AddressV4, AddressV6: input.AddressV6, DNSPublish: input.DNSPublish, Port: port, Priority: input.Priority,
-		TrafficQuota: input.TrafficQuota, BillingMode: input.BillingMode, ResetDay: input.ResetDay,
-		TrafficManualOffsetBytes: input.TrafficManualOffsetBytes,
+		Name: input.Name, IconName: input.IconName, IconURL: input.IconURL, Address: input.Address, AddressV4: input.AddressV4, AddressV6: input.AddressV6, DNSPublish: input.DNSPublish, Port: port, Priority: input.Priority,
+		TrafficQuota: input.TrafficQuota, BillingMode: input.BillingMode, BillingInterfaces: input.BillingInterfaces, ResetDay: input.ResetDay,
+		TrafficManualOffsetBytes: input.TrafficManualOffsetBytes, CalibratedUsedBytes: input.CalibratedUsedBytes,
 	}
 }
 
@@ -349,6 +353,29 @@ func (a *App) handleNodeByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now()
+	if action == "icon" {
+		if r.Method != http.MethodPut {
+			w.Header().Set("Allow", http.MethodPut)
+			a.jsonErr(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		var input struct {
+			IconName string `json:"icon_name"`
+			IconURL  string `json:"icon_url"`
+		}
+		if err := decodeJSONBody(w, r, &input); err != nil {
+			a.jsonErr(w, http.StatusBadRequest, "invalid request")
+			return
+		}
+		node, err := a.db.UpdateControlNodeIcon(id, input.IconName, input.IconURL, now)
+		if err != nil {
+			writeNodeAPIError(a, w, err)
+			return
+		}
+		a.db.pruneUnusedNodeIcons()
+		a.jsonOK(w, node)
+		return
+	}
 	if action == "enrollment" {
 		if r.Method != http.MethodPost {
 			a.jsonErr(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -397,6 +424,7 @@ func (a *App) handleNodeByID(w http.ResponseWriter, r *http.Request) {
 			writeNodeAPIError(a, w, err)
 			return
 		}
+		a.db.pruneUnusedNodeIcons()
 		a.jsonOK(w, map[string]bool{"deleted": true, "agent_uninstalled": false})
 		return
 	}
@@ -422,6 +450,7 @@ func (a *App) handleNodeByID(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		a.jsonOK(w, node)
+		a.db.pruneUnusedNodeIcons()
 	case http.MethodDelete:
 		// Make the node ineligible before taking the site snapshot, so the
 		// scheduler cannot assign new work while DNS and route references drain.
@@ -446,6 +475,7 @@ func (a *App) handleNodeByID(w http.ResponseWriter, r *http.Request) {
 			writeNodeAPIError(a, w, err)
 			return
 		}
+		a.db.pruneUnusedNodeIcons()
 		a.jsonOK(w, map[string]bool{"deleted": true, "agent_uninstalled": false})
 	default:
 		a.jsonErr(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -808,9 +838,10 @@ func (a *App) handleAgentReport(w http.ResponseWriter, r *http.Request) {
 		"accepted_user_identity_site_ids": result.AcceptedUserIdentitySiteIDs, "discarded_user_identity_site_ids": result.DiscardedUserIdentitySiteIDs,
 		"accepted_event_ids": result.AcceptedEventIDs, "accepted_event_uids": result.AcceptedEventUIDs,
 		"discarded_event_ids": result.DiscardedEventIDs, "discarded_event_uids": result.DiscardedEventUIDs,
-		"config_hash":    result.Node.DesiredConfigHash,
-		"config_changed": configChanged,
-		"policy_changed": policyChanged,
+		"config_hash":        result.Node.DesiredConfigHash,
+		"config_changed":     configChanged,
+		"policy_changed":     policyChanged,
+		"billing_interfaces": result.Node.BillingInterfaces,
 	})
 }
 
@@ -1098,9 +1129,10 @@ func (a *App) handleAgentWebSocket(ws *websocket.Conn) {
 			"accepted_user_identity_site_ids": result.AcceptedUserIdentitySiteIDs, "discarded_user_identity_site_ids": result.DiscardedUserIdentitySiteIDs,
 			"accepted_event_ids": result.AcceptedEventIDs, "accepted_event_uids": result.AcceptedEventUIDs,
 			"discarded_event_ids": result.DiscardedEventIDs, "discarded_event_uids": result.DiscardedEventUIDs,
-			"config_hash":    result.Node.DesiredConfigHash,
-			"config_changed": configChanged,
-			"policy_changed": policyChanged,
+			"config_hash":        result.Node.DesiredConfigHash,
+			"config_changed":     configChanged,
+			"policy_changed":     policyChanged,
+			"billing_interfaces": result.Node.BillingInterfaces,
 		}
 		if err := ws.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
 			return

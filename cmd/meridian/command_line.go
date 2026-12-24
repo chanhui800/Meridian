@@ -60,6 +60,10 @@ func runHealthcheckCommand() error {
 	if dbPath == "" {
 		dbPath = "/app/data/meridian.db"
 	}
+	return runHealthcheckForDatabase(dbPath)
+}
+
+func runHealthcheckForDatabase(dbPath string) error {
 	markerPath := filepath.Join(filepath.Dir(dbPath), "panel-port")
 	// #nosec G703 G304 -- DB_PATH is an administrator-controlled local database location; this only reads the sibling panel-port marker written by Meridian itself.
 	marker, err := os.ReadFile(markerPath)
@@ -85,6 +89,11 @@ func runHealthcheckCommand() error {
 	}
 	var lastErr error
 	hosts := []string{"127.0.0.1", "::1"}
+	if rawBind := strings.Trim(strings.TrimSpace(os.Getenv("PANEL_BIND_ADDR")), "[]"); rawBind != "" {
+		if ip := net.ParseIP(rawBind); ip != nil && !ip.IsUnspecified() && !ip.IsLoopback() {
+			hosts = append([]string{ip.String()}, hosts...)
+		}
+	}
 	for _, scheme := range []string{"https", "http"} {
 		for _, host := range hosts {
 			endpoint := fmt.Sprintf("%s://%s/api/auth/check", scheme, net.JoinHostPort(host, strconv.Itoa(port)))

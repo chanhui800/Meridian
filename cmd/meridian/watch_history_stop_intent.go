@@ -539,6 +539,16 @@ func (d *DB) writeWatchHistoryStopTx(tx *sql.Tx, event watchHistoryEvent, succes
 		if !resolved.IsPaused && resolved.ObservedAtMS > lastSeenMS && resolved.ObservedAtMS-lastSeenMS <= watchHistoryMaxActiveStepMS {
 			finalDeltaMS = resolved.ObservedAtMS - lastSeenMS
 		}
+		if cut, ok := watchCutoff(lastSeenMS, resolved.ObservedAtMS, finalDeltaMS, 0, timezoneLocation(d.currentSystemSettings().ScheduleTimezone)); ok {
+			var prior int64
+			if err := tx.QueryRow(`SELECT watched_ms FROM watch_sessions WHERE id=?`, id).Scan(&prior); err != nil {
+				return event, false, err
+			}
+			cut.beforeMS += max(prior, 0)
+			if err := storeWatchCutoff(tx, id, cut); err != nil {
+				return event, false, err
+			}
+		}
 		if resolved.ObservedAtMS > lastSeenMS || resolved.PositionTicks >= positionTicks {
 			positionTicks = resolved.PositionTicks
 			if resolved.RunTimeTicks > 0 {

@@ -646,6 +646,9 @@ func (pm *ProxyManager) dashboardSnapshotWithSites(sites []Site, settings System
 	}
 	snapshot := pm.dashboardSnapshotFromSites(sites, monthlyBySite, nodeLiveBySite, settings, now)
 	snapshot.MonthlyRequests = monthlyRequests
+	if clusterNIC, nicErr := pm.database.ClusterNICSummary(now); nicErr == nil {
+		snapshot.ClusterNIC = &clusterNIC
+	}
 	return snapshot, nil
 }
 

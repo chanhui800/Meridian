@@ -21,7 +21,7 @@ const (
 	// databaseSchemaVersion is independent from the application and backup
 	// format versions. It is persisted in SQLite so restores can reject a
 	// database whose columns/state are newer than this binary understands.
-	databaseSchemaVersion                      = 66
+	databaseSchemaVersion                      = 70
 	watchHistorySourceBackfillSiteLimit        = 128
 	watchHistorySourceBackfillSourceLimit      = 4096
 	watchHistorySourceBackfillPerCategoryLimit = 256
@@ -73,6 +73,28 @@ func (d *DB) migrateOnce() error {
 		return err
 	}
 	defer conn.Close()
+
+	var needsControlNodesRebuild bool
+	var controlNodesSQL string
+	if err := conn.QueryRowContext(ctx, "SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='control_nodes'").Scan(&controlNodesSQL); err == nil {
+		needsControlNodesRebuild = strings.Contains(controlNodesSQL, "CHECK(billing_mode IN ('outbound','bidirectional'))")
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if needsControlNodesRebuild {
+		var priorFK int
+		if err := conn.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&priorFK); err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys = OFF"); err != nil {
+			return err
+		}
+		if priorFK != 0 {
+			defer func() {
+				_, _ = conn.ExecContext(ctx, "PRAGMA foreign_keys = ON")
+			}()
+		}
+	}
 
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return err
@@ -266,6 +288,14 @@ func (d *DB) migrateOnce() error {
 	CREATE INDEX IF NOT EXISTS idx_watch_sessions_time ON watch_sessions(last_seen_at_ms DESC, id DESC);
 	CREATE INDEX IF NOT EXISTS idx_watch_sessions_site_time ON watch_sessions(site_id, last_seen_at_ms DESC, id DESC);
 	CREATE INDEX IF NOT EXISTS idx_watch_sessions_media_time ON watch_sessions(media_item_id, last_seen_at_ms DESC);
+	CREATE TABLE IF NOT EXISTS watch_session_cutoffs (
+		session_id INTEGER NOT NULL REFERENCES watch_sessions(id) ON DELETE CASCADE,
+		day_start_ms INTEGER NOT NULL,
+		watched_before_ms INTEGER NOT NULL,
+		PRIMARY KEY(session_id, day_start_ms)
+	) WITHOUT ROWID;
+	CREATE TRIGGER IF NOT EXISTS watch_session_cutoffs_delete AFTER DELETE ON watch_sessions
+	BEGIN DELETE FROM watch_session_cutoffs WHERE session_id=OLD.id; END;
 	CREATE TABLE IF NOT EXISTS tmdb_jobs (
 		media_item_id INTEGER PRIMARY KEY REFERENCES media_items(id) ON DELETE CASCADE,
 		state TEXT NOT NULL DEFAULT 'pending',
@@ -399,6 +429,8 @@ func (d *DB) migrateOnce() error {
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		guid TEXT NOT NULL UNIQUE,
 		name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+		icon_name TEXT NOT NULL DEFAULT '',
+		icon_url TEXT NOT NULL DEFAULT '',
 		address TEXT NOT NULL DEFAULT '',
 		address_source TEXT NOT NULL DEFAULT 'manual',
 		address_v4 TEXT NOT NULL DEFAULT '',
@@ -415,7 +447,7 @@ func (d *DB) migrateOnce() error {
 		enabled INTEGER NOT NULL DEFAULT 1,
 		priority INTEGER NOT NULL DEFAULT 100,
 		traffic_quota BIGINT NOT NULL DEFAULT 0,
-		billing_mode TEXT NOT NULL DEFAULT 'outbound' CHECK(billing_mode IN ('outbound','bidirectional')),
+		billing_mode TEXT NOT NULL DEFAULT 'outbound' CHECK(billing_mode IN ('outbound','inbound','bidirectional','max')),
 		reset_day INTEGER NOT NULL DEFAULT 1 CHECK(reset_day BETWEEN 0 AND 31),
 		cycle_started_at_ms INTEGER NOT NULL DEFAULT 0,
 		period_rx_bytes BIGINT NOT NULL DEFAULT 0,
@@ -585,6 +617,8 @@ func (d *DB) migrateOnce() error {
 		}
 	}
 	for _, migration := range []struct{ column, sql string }{
+		{"icon_name", "ALTER TABLE control_nodes ADD COLUMN icon_name TEXT NOT NULL DEFAULT ''"},
+		{"icon_url", "ALTER TABLE control_nodes ADD COLUMN icon_url TEXT NOT NULL DEFAULT ''"},
 		{"cache_clear_generation", "ALTER TABLE control_nodes ADD COLUMN cache_clear_generation BIGINT NOT NULL DEFAULT 0"},
 		{"cache_clear_applied_generation", "ALTER TABLE control_nodes ADD COLUMN cache_clear_applied_generation BIGINT NOT NULL DEFAULT 0"},
 		{"entry_mode", "ALTER TABLE control_nodes ADD COLUMN entry_mode TEXT NOT NULL DEFAULT 'direct'"},
@@ -980,6 +1014,9 @@ func (d *DB) migrateOnce() error {
 		return err
 	}
 	if err := ensureSiteNodeHostAliasesSchema(ctx, conn); err != nil {
+		return err
+	}
+	if err := ensureHostTrafficSchema(ctx, conn); err != nil {
 		return err
 	}
 	// Schema 45 briefly treated legacy host aliases as acknowledged during
@@ -1410,6 +1447,9 @@ func (d *DB) migrateOnce() error {
 				return err
 			}
 		}
+	}
+	if err := ensureMachineAttributionSchema(ctx, conn); err != nil {
+		return err
 	}
 	if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", databaseSchemaVersion)); err != nil {
 		return err

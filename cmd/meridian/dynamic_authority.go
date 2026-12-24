@@ -121,6 +121,11 @@ func (runtime *dynamicRuntime) evictIdleAuthoritiesGloballyLocked(now time.Time,
 		if state == nil || state == skip {
 			continue
 		}
+		if skip != nil && state.dynamicPlaybackState == skip.dynamicPlaybackState {
+			// A draining generation of the same route uses the caller's lock.
+			state.evictIdleAuthoritiesLocked(runtime, now)
+			continue
+		}
 		state.mu.Lock()
 		state.evictIdleAuthoritiesLocked(runtime, now)
 		state.mu.Unlock()
@@ -445,6 +450,11 @@ func (s *dynamicSiteState) close() {
 				runtime.authorities[authority]--
 			}
 		}
+		s.authorities = nil
+		s.owners--
+		if s.owners > 0 {
+			return
+		}
 		if count := len(s.capabilities); count > 0 {
 			runtime.activeCapabilities -= count
 			if runtime.activeCapabilities < 0 {
@@ -459,7 +469,6 @@ func (s *dynamicSiteState) close() {
 		s.capabilities = nil
 		s.capabilityByTarget = nil
 		s.learnedPlaybackPaths = nil
-		s.authorities = nil
 	})
 }
 

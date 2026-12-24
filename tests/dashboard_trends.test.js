@@ -36,10 +36,14 @@ function makeEl(id, extra = {}) {
 }
 
 function makeDashboardSandbox() {
+  const scopeButtons = ['proxy', 'nic'].map(trendScope => makeEl(trendScope, { dataset: { trendScope } }));
   const rangeButtons = ['realtime', 'hour', '6h', 'day', '7d', 'month', 'custom'].map(v =>
     makeEl(`range-${v}`, { dataset: { trendRange: v } }),
   );
   const elements = {
+    'console-tab-requests': makeEl('console-tab-requests'),
+    'dashboard-trend-nic-wrap': makeEl('dashboard-trend-nic-wrap'),
+    'dashboard-trend-nic-target': makeEl('dashboard-trend-nic-target', { value: 'all' }),
     'dashboard-trend-site': makeEl('dashboard-trend-site', { value: 'all' }),
     'dashboard-trend-custom': makeEl('dashboard-trend-custom', { hidden: true }),
     'dashboard-trend-start': makeEl('dashboard-trend-start'),
@@ -81,7 +85,7 @@ function makeDashboardSandbox() {
     },
     document: {
       getElementById: id => elements[id] || null,
-      querySelectorAll: sel => (sel === '[data-trend-range]' ? rangeButtons : []),
+      querySelectorAll: sel => sel === '[data-trend-scope]' ? scopeButtons : (sel === '[data-trend-range]' ? rangeButtons : []),
       documentElement: { getAttribute: () => 'light' },
       body: { classList: { contains: () => false } },
     },
@@ -96,8 +100,92 @@ function makeDashboardSandbox() {
     const src = fs.readFileSync(path.join(JS_ROOT, rel), 'utf8');
     vm.runInContext(src, sandbox, { filename: rel });
   }
-  return { sandbox, elements, rangeButtons, trendCalls };
+  return { sandbox, elements, rangeButtons, scopeButtons, trendCalls };
 }
+
+test('historical scope switches restore the selected site and discard late host responses', async () => {
+  const { sandbox: s, elements, scopeButtons: [proxy, nic] } = makeDashboardSandbox();
+  const queries = [];
+  let finishHost;
+  s.API.dashboardTrends = async (site, range, start, end, signal, target) => {
+    queries.push([site, target]);
+    const requests = site === '7' ? 5 : 240;
+    const response = { site_id: site, range, points: [{ timestamp_ms: 1700000000000, requests }], summary: { total_requests: requests } };
+    if (target === 'host') await new Promise(resolve => { finishHost = resolve; });
+    return response;
+  };
+  vm.runInContext(`dashboardSites = [{ id: 7 }]; dashboardSitesInitialized = true;
+    dashboardTrendState.range = 'hour'; dashboardTrendState.siteId = '7'; setupDashboardTrendControls();`, s);
+  await s.loadDashboardTrends();
+  assert.equal(s.dashboardTrendChartPoints()[0].requests, 5);
+  nic.onclick();
+  await new Promise(setImmediate);
+  assert.equal(s.dashboardTrendChartPoints()[0].requests, 240);
+  proxy.onclick();
+  await new Promise(setImmediate);
+  assert.equal(elements['dashboard-trend-site'].value, '7');
+  assert.equal(s.dashboardTrendChartPoints()[0].requests, 5);
+  assert.deepEqual(queries, [['7', undefined], ['all', 'all'], ['7', undefined]]);
+  nic.onclick();
+  await new Promise(setImmediate);
+  const target = elements['dashboard-trend-nic-target'];
+  target.value = 'host';
+  target.onchange();
+  proxy.onclick();
+  await new Promise(setImmediate);
+  finishHost();
+  await new Promise(setImmediate);
+  assert.equal(s.dashboardTrendChartPoints()[0].requests, 5);
+});
+
+test('NIC requests show the global scope without a machine selector and realtime keeps unprojected samples', async () => {
+  const { sandbox: s, elements, trendCalls } = makeDashboardSandbox();
+  vm.runInContext(`dashboardTrendState.siteId = '7'; dashboardTrendState.scope = 'nic';
+    dashboardTrendState.nicTarget = 'node:2'; setupDashboardTrendControls();`, s);
+  const samples = [{ timestamp_ms: Date.now(), requests: 240, nic_machine_rates: {
+    host: { available: true, download_bps: 3 }, 'node:2': { available: true, download_bps: 5 },
+  } }];
+  s.API.dashboardTrends = async (...args) => {
+    trendCalls.push(args);
+    return { site_id: args[0], realtime_points: samples };
+  };
+  await s.loadDashboardTrends();
+  assert.equal(trendCalls[0][0], 'all');
+  assert.equal(trendCalls[0][5], undefined);
+  assert.equal(s.dashboardTrendChartPoints()[0].nic_download_bps, 5);
+  s.dashboardSelectConsoleMetric('requests');
+  assert.match(elements['console-tab-requests'].textContent, /全站请求/);
+  assert.match(elements['dashboard-kpi-label-1'].textContent, /全站请求/);
+  assert.equal(elements['dashboard-kpi-val-1'].textContent, '240 次');
+  assert.equal(elements['dashboard-trend-nic-wrap'].hidden, true);
+  s.dashboardSelectConsoleMetric('speed');
+  const target = elements['dashboard-trend-nic-target'];
+  assert.equal(elements['dashboard-trend-nic-wrap'].hidden, false);
+  assert.equal(target.disabled, false);
+  target.value = 'host';
+  target.onchange();
+  assert.equal(trendCalls.length, 1);
+  assert.equal(s.dashboardTrendChartPoints()[0].nic_download_bps, 3);
+});
+
+test('NIC totals take the larger direction once per machine and retain older aggregate-only points', () => {
+  const { sandbox: s, elements } = makeDashboardSandbox();
+  const samples = [0, 1].map(i => ({
+    timestamp_ms: Date.now() + i * 2000,
+    nic_traffic_bytes: 180,
+    nic_machine_rates: {
+      host: { billing_mode: 'max', rx_bytes: i ? 0 : 100, tx_bytes: i ? 100 : 0, traffic_bytes: 100, meridian_traffic_bytes: 20 },
+      'node:1': { billing_mode: 'max', rx_bytes: 0, tx_bytes: 50, traffic_bytes: 50 },
+      'node:2': { billing_mode: 'outbound', rx_bytes: 400, tx_bytes: 30, traffic_bytes: 30 },
+    },
+  }));
+  assert.equal(s.dashboardComputeRealtimeSummary(samples).nic_total_traffic, 260);
+  assert.equal(s.dashboardComputeRealtimeSummary([...samples, { nic_traffic_bytes: 7 }]).nic_total_traffic, 267);
+  s.dashboardMergeServerRealtimePoints({ site_id: 'all', realtime_points: samples });
+  vm.runInContext(`dashboardTrendState.scope = 'nic'; dashboardTrendState.nicTarget = 'host'; dashboardSelectConsoleMetric('traffic');`, s);
+  assert.equal(elements['dashboard-kpi-val-1'].textContent, '100 B');
+  assert.equal(elements['dashboard-kpi-val-3'].textContent, '40 B / 60 B');
+});
 
 test('dashboard trend controls expose segmented range buttons and minute-precision custom inputs', () => {
   const source = fs.readFileSync(path.join(JS_ROOT, 'pages', 'dashboard.js'), 'utf8');

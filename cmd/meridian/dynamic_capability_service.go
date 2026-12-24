@@ -606,7 +606,7 @@ func (i *dynamicCapabilityIssuer) serve(w http.ResponseWriter, r *http.Request) 
 	issuedAt := time.Unix(claims.IssuedAt, 0)
 	expiresAt := time.Unix(claims.ExpiresAt, 0)
 	maximumLifetime := time.Duration(i.policy.limits.AbsoluteLifetimeSeconds) * time.Second
-	if claims.Version != dynamicCapabilityVersion || claims.SiteID != i.siteID || claims.PolicyRevision != i.policyRevision ||
+	if claims.Version != dynamicCapabilityVersion || claims.SiteID != i.playbackSiteID() || claims.PolicyRevision != i.policyRevision ||
 		!i.policy.sourceEnabled(claims.Source) || claims.Target == "" || !validDynamicCapabilityResource(claims.Source, claims.Kind, claims.Depth) ||
 		claims.IssuedAt <= 0 || claims.ExpiresAt <= claims.IssuedAt || issuedAt.After(now.Add(30*time.Second)) ||
 		!expiresAt.After(now) || expiresAt.Sub(issuedAt) > maximumLifetime || !i.state.hasCapability(token, now) {

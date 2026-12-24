@@ -126,8 +126,10 @@ jobs:
           mkdir -p release-artifacts
           build_bin() {
             local goos="$1" goarch="$2" mode="$3" output="$4"
+            local -a tags=()
+            if [[ "$mode" == agent ]]; then tags=(-tags agent); fi
             echo "Building ${goos}/${goarch} (${mode}) -> ${output}"
-            GOOS="${goos}" GOARCH="${goarch}" go build -trimpath -buildvcs=false \
+            GOOS="${goos}" GOARCH="${goarch}" go build "${tags[@]}" -trimpath -buildvcs=false \
               -ldflags="-s -w -X main.appVersion=${RELEASE_TAG} -X main.buildMode=${mode}" \
               -o "release-artifacts/${output}" ./cmd/meridian
           }

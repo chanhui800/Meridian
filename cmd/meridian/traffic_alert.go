@@ -108,7 +108,18 @@ func (d *DB) scanTelegramTrafficAlerts(now time.Time) ([]telegramTrafficAlert, i
 	if err != nil {
 		return nil, warnPercent, err
 	}
-	alerts := make([]telegramTrafficAlert, 0, len(nodes))
+	alerts := make([]telegramTrafficAlert, 0, len(nodes)+1)
+	if hostState, hostErr := d.GetHostTrafficState(localNow); hostErr == nil && hostState.TrafficQuota > 0 {
+		bucket := telegramReportAlertBucket(hostState.TrafficUsed, hostState.TrafficQuota, warnPercent)
+		if bucket > 0 {
+			alerts = append(alerts, telegramTrafficAlert{
+				kind: "host", id: 1, name: "主控本机",
+				bucket: bucket, cycleStartMS: hostState.CycleStartedAtMS,
+				used: hostState.TrafficUsed, limit: hostState.TrafficQuota, remaining: hostState.TrafficRemaining,
+				cycleTraffic: hostState.TrafficUsed,
+			})
+		}
+	}
 	for _, node := range nodes {
 		if !node.HasQuota {
 			continue
@@ -214,7 +225,8 @@ func (d *DB) recordTelegramTrafficAlertClaim(alert telegramTrafficAlert, claim t
 	defer tx.Rollback()
 	var resourceExists, highestBucket int
 	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM control_nodes WHERE ?='node' AND id=?) OR
-		EXISTS(SELECT 1 FROM sites WHERE ?='site' AND id=?)`, alert.kind, alert.id, alert.kind, alert.id).Scan(&resourceExists); err != nil {
+		EXISTS(SELECT 1 FROM sites WHERE ?='site' AND id=?) OR
+		EXISTS(SELECT 1 FROM host_traffic_state WHERE ?='host' AND id=?)`, alert.kind, alert.id, alert.kind, alert.id, alert.kind, alert.id).Scan(&resourceExists); err != nil {
 		return err
 	}
 	if resourceExists == 0 {
@@ -305,6 +317,8 @@ func buildTelegramTrafficAlertMessage(alert telegramTrafficAlert, warnPercent in
 	label := "节点"
 	if alert.kind == "site" {
 		label = "站点"
+	} else if alert.kind == "host" {
+		label = "主控"
 	}
 	fmt.Fprintf(&b, "• %s：%s\n", label, truncateTelegramText(alert.name, 48))
 	ratio := float64(0)
@@ -387,7 +401,8 @@ func runTelegramTrafficAlertTick(ctx context.Context, db *DB, now time.Time, sen
 		if !claimed {
 			continue
 		}
-		if err := send(ctx, token, stored.ChatID, buildTelegramTrafficAlertMessage(alert, warnPercent, now)); err != nil {
+		alertNow := now.In(timezoneLocation(db.currentSystemSettings().ScheduleTimezone))
+		if err := send(ctx, token, stored.ChatID, buildTelegramTrafficAlertMessage(alert, warnPercent, alertNow)); err != nil {
 			if retryErr := db.retryTelegramTrafficAlert(alert, claim, now.Add(time.Since(started))); retryErr != nil {
 				log.Printf("[telegram-alert] retry state failed for %s %q: %v", alert.kind, alert.name, retryErr)
 			}

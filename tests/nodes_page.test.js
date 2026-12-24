@@ -104,6 +104,87 @@ function makeNodeFormHarness(node) {
   return { sandbox, document, element, updates, errors, successes };
 }
 
+function makeIconModalHarness() {
+  const h = makeNodeFormHarness({ id: 1, name: 'sample' });
+  const s = h.sandbox;
+  const intents = fs.readFileSync(path.join(root, 'web/static/js/app.js'), 'utf8').split('(function()')[0];
+  vm.runInContext(intents, s);
+  s.openModal = opts => { h.intent = opts.intent; };
+  s.closeModal = (opts = {}) => {
+    if (!opts.intent || s.isModalIntentCurrent(opts.intent)) s.invalidateModalIntent();
+  };
+  s.API.searchProviderLogos = async () => ({ providers: [] });
+  return h;
+}
+
+test('late uploads cannot apply a cancelled icon or close the replacement modal', async () => {
+  const h = makeIconModalHarness();
+  const s = h.sandbox;
+  let saved = 0, finish;
+  s.API.uploadNodeIcon = () => new Promise(resolve => { finish = resolve; });
+  s.openProviderIconQuickModal({ title: 'A', onSave: async () => { saved++; return true; } });
+  const input = h.element('node-quick-icon-file');
+  input.files = [{ name: 'sample.png' }];
+  input.dispatch('change');
+  s.closeModal();
+  s.openProviderIconQuickModal({ title: 'B', onSave: async () => true });
+  assert.ok(s.isModalIntentCurrent(h.intent));
+  finish({ name: 'sample', url: '/api/node-icons/0123456789abcdef0123456789abcdef.png' });
+  await new Promise(setImmediate);
+  assert.equal(saved, 0);
+  assert.ok(s.isModalIntentCurrent(h.intent));
+});
+
+test('a late icon save response cannot close a newer form', async () => {
+  const h = makeIconModalHarness();
+  const s = h.sandbox;
+  let finish;
+  s.openProviderIconQuickModal({ title: 'A', onSave: () => new Promise(resolve => { finish = resolve; }) });
+  h.element('node-quick-icon-clear').dispatch('click');
+  s.closeModal();
+  const next = s.beginModalIntent('nodes');
+  finish(true);
+  await new Promise(setImmediate);
+  assert.ok(s.isModalIntentCurrent(next));
+});
+
+test('a rejected catalog request can retry and the successful response is shared with the node form', async () => {
+  const h = makeIconModalHarness();
+  const s = h.sandbox;
+  let calls = 0;
+  s.API.searchProviderLogos = async () => {
+    if (++calls === 1) throw new Error('temporary');
+    return { providers: [] };
+  };
+  s.openProviderIconQuickModal({ title: 'A' });
+  await new Promise(setImmediate);
+  assert.match(h.element('node-quick-icon-grid').innerHTML, /重新加载/);
+  s.closeModal();
+  s.openProviderIconQuickModal({ title: 'B' });
+  await new Promise(setImmediate);
+  assert.equal(calls, 2);
+  s.closeModal();
+  s.openNodeForm({ id: 1, name: 'sample' });
+  h.element('node-icon-picker').hidden = true;
+  h.element('node-icon-choose').dispatch('click');
+  await new Promise(setImmediate);
+  assert.equal(calls, 2);
+});
+
+test('unavailable manual billing stays visible even when inventory loses the selected interface', () => {
+  const node = { id: 1, name: 'sample', interface_name: 'unavailable', billing_interfaces: ['eth7'], network_interfaces: [{ name: 'eth0' }] };
+  const h = makeNodeFormHarness(node);
+  assert.match(h.sandbox.nodeBillingInterfaceLabel(node), /网卡不可用.*eth7/);
+  h.sandbox.sample = node;
+  vm.runInContext('nodesSnapshot.nodes = [sample]; renderNodeCards();', h.sandbox);
+  assert.match(h.element('node-list').innerHTML, /计费暂停/);
+  const partlyReadable = { ...node, billing_interfaces: ['eth0', 'eth7'], interface_name: 'eth0' };
+  assert.match(h.sandbox.nodeBillingInterfaceLabel(partlyReadable), /eth0 \+ eth7.*实际采集：eth0/);
+  const form = h.element('modal-body').innerHTML;
+  assert.match(form, /value="eth7" checked/);
+  assert.match(form, /value="eth0"/);
+});
+
 test('node scheduling is a first-level page with refresh cleanup', () => {
   assert.match(html, /data-page="nodes"/);
   assert.match(html, /id="page-nodes"/);

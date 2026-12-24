@@ -200,6 +200,33 @@ test('time ticks are evenly distributed in both realtime and historical modes', 
   assert.equal(dayTicks[dayTicks.length - 1].timestampMS, 24 * 3600_000);
 });
 
+test('legend choices persist per scope and metric without hiding the only proxy traffic curve', () => {
+  const { baseCanvas, container } = makeChartContainer();
+  const chart = loadChartComponent().DashboardTrendChart.create(container);
+  const points = [1, 2, 3].map(n => ({
+    timestamp_ms: 1700000000000 + n * 60000, traffic_bytes: n * 10,
+    nic_available: true, nic_traffic_bytes: n * 20, nic_meridian_traffic_bytes: n * 5,
+  }));
+  const draw = (scope, metric = 'traffic') => {
+    baseCanvas.calls.length = 0;
+    chart.update({ scope, metric, range: 'hour', bucketSeconds: 60, startMS: points[0].timestamp_ms, endMS: points[2].timestamp_ms + 60000, points });
+    return baseCanvas.calls.filter(call => call[0] === 'bezierCurveTo').length;
+  };
+  const count = draw('proxy');
+  assert.ok(count > 0);
+  draw('nic');
+  chart.toggleSeries('traffic');
+  assert.equal(draw('proxy'), count);
+  assert.equal(chart.isSeriesHidden('traffic'), false);
+  draw('nic', 'speed');
+  chart.toggleSeries('meridian');
+  draw('nic');
+  assert.equal(chart.isSeriesHidden('traffic'), true);
+  assert.equal(chart.isSeriesHidden('meridian'), false);
+  draw('nic', 'speed');
+  assert.equal(chart.isSeriesHidden('meridian'), true);
+});
+
 test('dashboard 2s SSE ticks update site rows in place without rebuilding innerHTML or stealing link focus', () => {
   const src = fs.readFileSync(path.join(JS_ROOT, 'pages', 'dashboard.js'), 'utf8');
   let innerHTMLWrites = 0;
