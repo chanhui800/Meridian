@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <title>Meridian Wiki · Emby / Jellyfin 多站点反向代理与节点调度文档</title>
-  <meta name="description" content="Meridian 官方 Wiki：覆盖快速安装、固定回源、通用反代、HTTP/2 协议日志、边缘节点调度、Agent 管理、观看历史、TLS 证书与环境变量参考。">
+  <meta name="description" content="Meridian 官方 Wiki：覆盖快速安装、双平面物理网卡账单、固定回源、通用反代、HTTP/2 协议日志、422 家服务商图标、边缘节点调度、Agent 管理、观看历史封禁、TLS 证书与环境变量参考。">
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <script>
     try {
@@ -110,7 +110,7 @@
             <ul role="list">
               <li><a href="#overview" data-keywords="概览 简介 架构 功能 仪表盘 版本">概览与核心能力</a></li>
               <li><a href="#install" data-keywords="安装 docker compose linux systemd 原生 一键脚本 初始化令牌">快速安装</a></li>
-              <li><a href="#dashboard-guide" data-keywords="仪表盘 趋势图 网速 请求 流量 实时采样 界面">仪表盘与实时趋势</a></li>
+              <li><a href="#dashboard-guide" data-keywords="仪表盘 趋势图 网速 请求 流量 实时采样 物理网卡 整机网卡 双平面 归因 sse 自动刷新">仪表盘与双平面网卡账单</a></li>
             </ul>
           </div>
 
@@ -120,24 +120,24 @@
               <li><a href="#sites-guide" data-keywords="站点管理 固定回源 备用线路 入口模式 独立端口 路径前缀 域名前缀 直连 测速">固定回源与站点管理</a></li>
               <li><a href="#generic-proxy" data-keywords="通用反代 动态回源 _proxy v1 公网限制 多来源 服务器地址">通用反代模式</a></li>
               <li><a href="#http2-guide" data-keywords="http2 h2 alpn websocket nginx 协议日志 并发">HTTP/2 与协议日志</a></li>
-              <li><a href="#icon-packs" data-keywords="图标包 离歌 sakura 良友 json 自定义图标">站点图标包</a></li>
+              <li><a href="#icon-packs" data-keywords="图标包 离歌 sakura 良友 json 自定义图标 服务商图标 422 vps 头像 本地上传 快捷换图">站点与服务商图标</a></li>
             </ul>
           </div>
 
           <div class="nav-group" data-group="节点与调度">
             <p class="nav-group-title">节点与调度</p>
             <ul role="list">
-              <li><a href="#node-scheduling" data-keywords="节点调度 主控模式 dns cloudflare 421 健康检查 切换缓冲">节点调度与主控模式</a></li>
-              <li><a href="#agent" data-keywords="agent 安装 卸载 自动升级 reenroll ipv4 ipv6 v6only 地址发现">Agent 节点管理</a></li>
+              <li><a href="#node-scheduling" data-keywords="节点调度 主控模式 dns cloudflare 421 健康检查 切换缓冲 计费口径 单向 双向 取大 校准 多网卡 站点路由 头像">节点调度与物理网卡计费</a></li>
+              <li><a href="#agent" data-keywords="agent 安装 卸载 自动升级 reenroll ipv4 ipv6 v6only 地址发现 热同步 billing_interfaces 优雅降级 体积">Agent 节点管理</a></li>
             </ul>
           </div>
 
           <div class="nav-group" data-group="运维与观测">
             <p class="nav-group-title">运维与观测</p>
             <ul role="list">
-              <li><a href="#logs-guide" data-keywords="请求日志 故障诊断 延迟 协议 回源过程 ua">请求日志与故障诊断</a></li>
-              <li><a href="#watch-history-guide" data-keywords="观看历史 账号统计 封禁管理 tmdb 活跃时长 去重">观看历史与账号治理</a></li>
-              <li><a href="#settings-guide" data-keywords="全局设置 tls 证书 acme dns-01 telegram 日报 预警 地区访问">全局设置、TLS 与通知</a></li>
+              <li><a href="#logs-guide" data-keywords="请求日志 故障诊断 延迟 协议 回源过程 ua 归属地 ip9 ip-api 缓存">请求日志与故障诊断</a></li>
+              <li><a href="#watch-history-guide" data-keywords="观看历史 账号统计 封禁管理 tmdb 活跃时长 去重 起始时间 元数据补全 hmac">观看历史与账号治理</a></li>
+              <li><a href="#settings-guide" data-keywords="全局设置 tls 证书 acme dns-01 telegram 日报 预警 地区访问 主控本机 网卡 校准 强制刷新">全局设置、TLS 与通知</a></li>
             </ul>
           </div>
 
@@ -145,7 +145,7 @@
             <p class="nav-group-title">参考手册</p>
             <ul role="list">
               <li><a href="#env-reference" data-keywords="环境变量 port db_path jwt_secret trusted_proxy_cidrs tls_state_dir">环境变量参考</a></li>
-              <li><a href="#upgrade-guide" data-keywords="备份 恢复 mrbak 在线更新 版本升级 回退 schema">备份恢复与版本升级</a></li>
+              <li><a href="#upgrade-guide" data-keywords="备份 恢复 mrbak 在线更新 版本升级 回退 schema 试用期 图标打包">备份恢复与版本升级</a></li>
               <li><a href="#faq" data-keywords="常见问题 排查 421 路径无效 端口冲突">常见问题与排查</a></li>
               <li><a href="#screenshots" data-keywords="界面 截图 示例图片 图库">界面示例图库</a></li>
             </ul>
@@ -313,8 +313,8 @@ curl -fsSL https://github.com/chanhui800/Meridian/releases/latest/download/insta
       <section id="dashboard-guide" class="wiki-section wiki-panel" tabindex="-1">
         <div class="section-head">
           <span class="section-eyebrow">INTERFACE · OVERVIEW</span>
-          <h2>仪表盘与实时趋势</h2>
-          <p class="section-desc">登录后进入仪表盘，顶部悬浮胶囊导航串联 6 个核心工作区，首页汇聚站点健康、自然月请求与双层实时趋势图。</p>
+          <h2>仪表盘与双平面网卡账单</h2>
+          <p class="section-desc">登录后进入仪表盘，顶部悬浮胶囊导航串联 6 个核心工作区，首页汇聚站点健康、自然月请求、双口径实时趋势图与整机物理网卡账单总览。</p>
         </div>
 
         <figure class="wiki-figure">
@@ -325,7 +325,7 @@ curl -fsSL https://github.com/chanhui800/Meridian/releases/latest/download/insta
               <span class="shot-zoom-badge">点击放大</span>
             </button>
           </div>
-          <figcaption>图 1：仪表盘示例界面（演示数据）。上方展示运行站点、本周期已用流量、本月请求与当前实时速率；下方为支持多维度切换的流量与访问趋势图。</figcaption>
+          <figcaption>图 1：仪表盘示例界面（演示数据）。上方展示运行站点、本周期已用流量、本月请求与当前实时速率；下方为支持双口径切换的流量与访问趋势图及物理网卡账单总览。</figcaption>
         </figure>
 
         <div class="guide-grid">
@@ -333,17 +333,17 @@ curl -fsSL https://github.com/chanhui800/Meridian/releases/latest/download/insta
             <h3>四项核心 KPI 口径</h3>
             <ul>
               <li><strong>运行站点</strong>：已启用并处于活跃监听状态的站点比例。</li>
-              <li><strong>已用流量</strong>：按全局设置的计费方向（单向/双向）与重置日汇总本周期用量。</li>
+              <li><strong>已用流量</strong>：支持在<strong>代理流量</strong>与<strong>整机网卡</strong>双口径间切换，按配置的计费方向与重置日汇总本周期用量。</li>
               <li><strong>本月请求</strong>：按调度时区自然月统计 Controller 与 Agent 总请求，不随图表范围变化。</li>
-              <li><strong>当前下载 / 上传</strong>：2 秒轻量采样就地刷新，实时反映瞬时带宽。</li>
+              <li><strong>当前下载 / 上传</strong>：2 秒轻量采样通过 SSE 就地刷新，实时反映瞬时带宽；页面切至后台或打开弹窗编辑时自动暂停轮询，恢复可见后立即同步。</li>
             </ul>
           </article>
           <article class="guide-card">
-            <h3>双层实时趋势图</h3>
+            <h3>双口径趋势图与物理网卡账单</h3>
             <ul>
-              <li>支持在<strong>网速 / 请求 / 计费流量</strong>三维度间切换，范围覆盖实时（5 分钟 FIFO）、1 小时、6 小时、24 小时、7 天、本月及分钟级自定义区间。</li>
-              <li>可按“全部站点”或单个站点筛选；Agent 短暂缺报恢复后会自动回填对应时间桶，保持真实峰值与字节总量一致。</li>
-              <li>底部的“站点状态”卡片支持展开查看入口、回源地址、UA 模式、缓存大小与快速跳转编辑。</li>
+              <li><strong>双层实时趋势图</strong>：支持在<strong>网速 / 请求 / 计费流量</strong>三维度间切换，覆盖实时（5 分钟 FIFO）、1 小时、6 小时、24 小时、7 天、本月及分钟级自定义区间；大时间区间保留真实 1 分钟峰值速率，整机网卡模式支持叠加虚线对比 Meridian 流量占比。</li>
+              <li><strong>物理网卡账单总览</strong>：在仪表盘直接并排展示<strong>主控本机</strong>与全部<strong>边缘节点</strong>的物理网卡周期用量、额度进度条（区分 Meridian 与代理/其他业务占比）及 2 秒实时速率，点击主控头像可直接快捷更换图标。</li>
+              <li><strong>缺报回填与站点状态</strong>：Agent 短暂缺报恢复后会自动回填对应时间桶，保持峰值与字节总量一致；底部“站点状态”支持展开查看入口、回源地址、UA 模式、缓存大小与快速编辑。</li>
             </ul>
           </article>
         </div>
@@ -537,19 +537,30 @@ curl -fsSL https://github.com/chanhui800/Meridian/releases/latest/download/insta
         </div>
       </section>
 
-      <!-- Section 7: Site Icon Packs -->
+      <!-- Section 7: Site & Provider Icon Packs -->
       <section id="icon-packs" class="wiki-section wiki-panel" tabindex="-1">
         <div class="section-head">
           <span class="section-eyebrow">CUSTOMIZATION</span>
-          <h2>站点图标包</h2>
-          <p class="section-desc">内置三套常用媒体库图标包开箱即用，支持一键刷新、HTTPS JSON 导入以及在站点卡片内按名称快速检索切换。</p>
+          <h2>站点与 VPS 服务商图标</h2>
+          <p class="section-desc">内置三套媒体库站点图标包与 422 家 VPS 服务商同源图标，支持点击头像直达快捷弹窗搜索、本地上传与自定义 HTTPS 图标。</p>
         </div>
 
-        <p>Meridian 默认内置<strong>离歌 Emby 专用</strong>、<strong>Sakura 圆形</strong>与<strong>良友媒体图标库</strong>三套 JSON 快照。打开「站点管理 → 管理图标包」可刷新已有来源或导入第三方公开 HTTPS JSON；点击站点卡片左侧圆形图标，可直接下拉切换图标包、搜索名称或切回“使用首字母”。</p>
+        <div class="guide-grid">
+          <article class="guide-card">
+            <h3>媒体站点图标包（离歌 / Sakura / 良友）</h3>
+            <p>Meridian 默认内置<strong>离歌 Emby 专用</strong>、<strong>Sakura 圆形</strong>与<strong>良友媒体图标库</strong>三套 JSON 快照。打开「站点管理 → 管理图标包」可刷新已有来源或导入第三方公开 HTTPS JSON；点击站点卡片左侧圆形图标，可直接下拉切换图标包、按名称搜索或切回“使用首字母”。</p>
+            <p>已设置的站点头像同时会在「节点调度 → 站点路由」列表中同步显示。</p>
+          </article>
+          <article class="guide-card">
+            <h3>422 家 VPS 服务商图标与快捷换图</h3>
+            <p>主控通过 <code>//go:embed</code> 同源内置 <strong>422 家常见 VPS 服务商图标</strong>（边缘 Agent 通过 <code>-tags agent</code> 构建完全隔离，不增加节点体积与内存占用）。</p>
+            <p>在「节点调度」点击任意节点头像，或在「仪表盘 / 全局设置」点击主控本机头像，即可直接打开快捷换图弹窗：按服务商名称或别名即时检索、上传本地 PNG / JPEG / WebP 图标（自动随 <code>.mrbak</code> 备份/恢复并在删除后自动清理），或填写外部 HTTPS 图标链接（带 <code>referrerpolicy="no-referrer"</code>）。</p>
+          </article>
+        </div>
 
         <div class="code-card is-compact">
           <div class="code-card-head">
-            <span class="code-filename">自定义图标包 JSON 格式（单包上限 4 MiB / 16384 个图标）</span>
+            <span class="code-filename">自定义站点图标包 JSON 格式（单包上限 4 MiB / 16384 个图标）</span>
             <button type="button" class="copy-btn" data-copy-target="iconPackJson">复制</button>
           </div>
           <pre><code id="iconPackJson">{
@@ -563,17 +574,17 @@ curl -fsSL https://github.com/chanhui800/Meridian/releases/latest/download/insta
         </div>
 
         <div class="callout callout-tip">
-          <div class="callout-title">安全抓取边界</div>
-          <p>导入和刷新图标包由浏览器直接读取公开 HTTPS 链接，服务端仅校验格式与安全约束（图片 URL 必须为 HTTPS，名称不含控制字符），不会在服务端发起 SSRF 请求。</p>
+          <div class="callout-title">安全抓取与存储边界</div>
+          <p>导入和刷新站点图标包由浏览器直接读取公开 HTTPS 链接，服务端仅校验格式与安全约束（图片 URL 必须为 HTTPS，名称不含控制字符），不会在服务端发起 SSRF 请求；本地上传的节点/主控图标经文件类型与内容哈希校验后私有存储，仅对已登录管理员返回（<code>Cache-Control: private</code>）。</p>
         </div>
       </section>
 
-      <!-- Section 8: Node Scheduling -->
+      <!-- Section 8: Node Scheduling & Physical NIC Billing -->
       <section id="node-scheduling" class="wiki-section wiki-panel" tabindex="-1">
         <div class="section-head">
-          <span class="section-eyebrow">FLEET SCHEDULING</span>
-          <h2>节点调度与主控模式</h2>
-          <p class="section-desc">通过一台 Controller 统一编排多台边缘 VPS 节点，按站点粒度启用全局自动择优或固定节点承载，配合 Cloudflare 精确 DNS 平滑切流。</p>
+          <span class="section-eyebrow">FLEET SCHEDULING &amp; NIC BILLING</span>
+          <h2>节点调度与物理网卡计费</h2>
+          <p class="section-desc">通过一台 Controller 统一编排多台边缘 VPS 节点，按站点粒度启用全局自动择优或固定节点承载，支持 4 种 VPS 商家物理网卡计费口径与一键已用量校准。</p>
         </div>
 
         <figure class="wiki-figure">
@@ -584,7 +595,7 @@ curl -fsSL https://github.com/chanhui800/Meridian/releases/latest/download/insta
               <span class="shot-zoom-badge">点击放大</span>
             </button>
           </div>
-          <figcaption>图 4：节点调度总览示例。顶部呈现当前全局出口、在线节点与已启用调度的站点数量；下方支持在“边缘节点”与“站点路由”两视图间切换。</figcaption>
+          <figcaption>图 4：节点调度总览示例。顶部呈现当前全局出口、在线节点与已启用调度的站点数量；下方支持在“边缘节点”与“站点路由”两视图间切换，节点与站点卡片均支持直观头像展示。</figcaption>
         </figure>
 
         <h3>三种站点调度模式</h3>
@@ -595,11 +606,32 @@ curl -fsSL https://github.com/chanhui800/Meridian/releases/latest/download/insta
           </article>
           <article class="guide-card">
             <h4>2. 跟随全局调度</h4>
-            <p>由 Controller 自动过滤未启用、心跳超时、配置未应用或达到流量上限的节点，按优先级与周期用量择优切换。</p>
+            <p>由 Controller 自动过滤未启用、心跳超时、配置未应用、缺少有效目标或达到流量上限的节点，结合健康评分、切主防抖冷却与周期用量择优切换。</p>
           </article>
           <article class="guide-card">
             <h4>3. 固定到指定节点</h4>
             <p>始终绑定管理员选择的节点；目标节点不可用时保持等待状态，绝不会在后台静默漂移至其他节点。</p>
+          </article>
+        </div>
+
+        <h3>物理网卡双平面计费与商家用量校准</h3>
+        <div class="guide-grid">
+          <article class="guide-card">
+            <h4>4 种 VPS 商家计费口径</h4>
+            <ul>
+              <li><strong>双向累计（RX+TX）</strong>：入站与出站字节相加计费（默认）。</li>
+              <li><strong>单向出站（TX）</strong>：仅统计网卡发出的出站流量，适配按出站计费的 VPS。</li>
+              <li><strong>单向入站（RX）</strong>：仅统计网卡接收的入站流量。</li>
+              <li><strong>双向取大（max(RX,TX)）</strong>：本周期按入站与出站中较大者计入账单。</li>
+            </ul>
+          </article>
+          <article class="guide-card">
+            <h4>多网卡指定与一键校准</h4>
+            <ul>
+              <li><strong>手动多网卡</strong>：每个节点（及主控本机）默认自动探测物理主网卡，也可手动指定最多 8 张物理网卡（自动过滤免费内网回环、隧道与虚拟网桥），并通过固定长度摘要维护 <code>CounterEpoch</code>。</li>
+              <li><strong>商家后台一键校准</strong>：在编辑节点或主控本机设置中填入 VPS 商家面板显示的当前已用 GB，系统自动反算校准偏移，无需重置网卡硬件计数器，立即对齐账单。</li>
+              <li><strong>整机归因拆分</strong>：同步对比物理网卡总量与 Meridian 代理流量，清晰区分 Meridian 与服务器上其他代理/业务的流量占比。</li>
+            </ul>
           </article>
         </div>
 
@@ -696,6 +728,7 @@ curl -fsSL https://github.com/chanhui800/Meridian/releases/latest/download/insta
           <div class="handoff-details">
             <p>首次接管前，Controller 继续承接站点请求。Agent 配置就绪、HTTPS / SNI 健康检查通过并完成 DNS 切换后，节点正式接管，Controller 对该站点的新请求返回 HTTP 421。</p>
             <p>DNS 切换只影响新连接（含 15 分钟切换缓冲），已开始的视频与 WebSocket 连接继续运行。删除在线节点时，面板会自动下发一次性卸载指令，清理 <code>meridian-agent</code> 服务与凭据，不影响机器上其他业务。</p>
+            <p><strong>双频上报与热同步</strong>：Agent 以 2 秒周期独立上报站点与物理网卡实时速率（<code>/api/agent/live</code>），以 5 秒周期上报完整状态、单调流量账本与事件（<code>/api/agent/report</code>）。修改节点 <code>billing_interfaces</code> 通过 5 秒上报响应热同步至 Agent，不会重载代理监听或中断自动升级；若指定网卡临时不可用，Agent 会优雅降级并继续上报心跳与业务状态。二进制通过 <code>-tags agent</code> 构建剔除前端与图标资源，保持极低常驻内存。</p>
           </div>
         </div>
 
@@ -735,6 +768,8 @@ sudo tail -n 80 /var/log/meridian-agent.log</code></pre>
 
         <ul class="wiki-list">
           <li><strong>回源详情排查</strong>：点击任意一条日志行即可展开详细面板，查看入站协议、末次回源协议、每跳连接复用、首字节耗时（TTFB）、缓存命中/跳过原因与通用反代来源名称。</li>
+          <li><strong>客户端 IP 归属地双源解析</strong>：主源采用 <code>ip9.com.cn</code>、备用源采用 <code>ip-api.com</code>，结合多级内存缓存、单飞去重与快速失败回退策略，大幅缩短日志与观看历史的归属地查询延迟。</li>
+          <li><strong>用户名与站点名补全</strong>：覆盖多种 Emby / Jellyfin 客户端认证头、查询参数与会话上下文提取路径，减少通用反代与固定回源日志中的匿名或缺失字段。</li>
           <li><strong>内置故障诊断</strong>：在「全局设置 → 诊断」可对任意站点或回源目标做 DNS、TLS 握手与连通性测试；测试自动拦截云元数据与链路本地地址，且不转发管理登录凭据。</li>
         </ul>
       </section>
@@ -744,7 +779,7 @@ sudo tail -n 80 /var/log/meridian-agent.log</code></pre>
         <div class="section-head">
           <span class="section-eyebrow">PLAYBACK GOVERNANCE</span>
           <h2>观看历史与账号治理</h2>
-          <p class="section-desc">播放记录、账号统计与封禁管理分为三个标签页。v1.11.25 起，播放记录保留开始时间，缺失的影片和剧集信息会在后台补全。</p>
+          <p class="section-desc">播放记录、账号统计与封禁管理分为三个独立标签页，保留真实播放起始时间、异步补全媒体元数据，并支持跨主控与边缘节点实时封禁。</p>
         </div>
 
         <figure class="wiki-figure">
@@ -760,16 +795,16 @@ sudo tail -n 80 /var/log/meridian-agent.log</code></pre>
 
         <div class="mode-cards">
           <article class="guide-card">
-            <h4>播放记录</h4>
-            <p>实时区分“正在观看”与历史记录，明确区分客户端停止意图与源站确认停止；Agent 升级或热重载期间自动会话去重，不产生重复条目。</p>
+            <h4>播放记录与元数据补全</h4>
+            <p>实时区分“正在观看”与历史记录，保留真实播放起始时间（<code>started_at_ms</code>）且不被停止时间覆盖；通用反代或播放请求缺失片名时通过异步元数据队列后台补全剧集/影片信息，Agent 升级与热重载期间自动会话去重。</p>
           </article>
           <article class="guide-card">
             <h4>账号统计</h4>
-            <p>支持按日 / 周 / 月 / 全量周期检索账号观看卡片，基于增量活跃观看时长（<code>watched_ms</code>）精确统计真实观影时间而非片长。</p>
+            <p>支持按日 / 周 / 月 / 全量周期检索账号观看卡片与后端分布，基于增量活跃观看时长（<code>watched_ms</code>）精确统计真实观影时间而非片长。</p>
           </article>
           <article class="guide-card">
             <h4>封禁管理</h4>
-            <p>支持按「用户名 + 后端域名」一键封禁或解封，自动关联设备与 HMAC 摘要 Token，主控与全部在线边缘 Agent 实时同步拦截。</p>
+            <p>支持从已有记录快捷选择或手动录入「用户名 + 后端域名」一键封禁/解封，自动关联设备 ID 与 HMAC-SHA256 摘要 Token，主控与全部在线边缘 Agent 实时同步阻断。</p>
           </article>
         </div>
       </section>
@@ -779,11 +814,11 @@ sudo tail -n 80 /var/log/meridian-agent.log</code></pre>
         <div class="section-head">
           <span class="section-eyebrow">SYSTEM CONFIGURATION</span>
           <h2>全局设置、TLS 与通知</h2>
-          <p class="section-desc">将流量计费口径、访问控制、媒体资料（TMDB）、TLS 证书、Telegram 日报、诊断、备份与在线更新收归统一分类导航。</p>
+          <p class="section-desc">将流量计费口径、主控本机物理网卡、访问控制、媒体资料（TMDB）、TLS 证书、Telegram 日报、诊断、备份与在线更新收归统一分类导航。</p>
         </div>
 
-        <h3>基础设置与流量口径</h3>
-        <p>在「全局设置 → 基础设置」中配置单向/双向计费、周期重置日（默认每月 1 日，可选不重置）与调度时区（默认 UTC+8）；另可在「访问控制」配置地区访问策略与中转来源例外，在「媒体资料」配置 TMDB Token 与 1–3650 天历史保留期。</p>
+        <h3>基础设置、主控本机网卡与访问控制</h3>
+        <p>在「全局设置 → 基础设置」中可配置全局默认计费方向、周期重置日（默认每月 1 日，可选不重置）与调度时区（默认 UTC+8），并直接管理<strong>主控本机物理网卡</strong>（指定网卡、4 种计费口径、月度额度、商家后台已用量一键校准及点击头像快捷换图）；另可在「访问控制」配置地区访问策略与中转来源例外，在「媒体资料」配置 TMDB Token 与 1–3650 天历史保留期。</p>
 
         <figure class="wiki-figure">
           <div class="browser-frame">
@@ -811,7 +846,7 @@ sudo tail -n 80 /var/log/meridian-agent.log</code></pre>
         </figure>
 
         <h3>Telegram 日报与额度预警</h3>
-        <p>配置 Bot Token 与目标 Chat ID 后，可定时发送每日站点流量、请求量与保号倒计时汇总，并在站点或节点达到预设流量阈值时推送预警，内置“发送测试日报”按钮快速核验通道。</p>
+        <p>配置 Bot Token 与目标 Chat ID 后，可定时发送每日站点流量、请求量与保号倒计时汇总，并在<strong>主控本机物理网卡、边缘节点或站点</strong>达到预设流量阈值时推送预警（按 <code>host → node → site</code> 稳定排序并统一按调度时区格式化时间），内置“发送测试日报”按钮快速核验通道。</p>
 
         <figure class="wiki-figure">
           <div class="browser-frame">
@@ -841,7 +876,9 @@ sudo tail -n 80 /var/log/meridian-agent.log</code></pre>
             <tbody>
               <tr><th scope="row"><code>PANEL_BIND_ADDR</code></th><td><code>0.0.0.0</code></td><td>面板监听地址。</td></tr>
               <tr><th scope="row"><code>PORT</code></th><td><code>9090</code></td><td>面板监听端口。</td></tr>
+              <tr><th scope="row"><code>PANEL_DOMAIN</code></th><td>无</td><td>面板固定访问域名；配置后禁止将其同时作为站点域名前缀入口，避免管理面与站点路由冲突。</td></tr>
               <tr><th scope="row"><code>DB_PATH</code></th><td><code>meridian.db</code></td><td>SQLite 数据库文件路径（Docker 建议放 <code>/app/data/meridian.db</code>）。</td></tr>
+              <tr><th scope="row"><code>SETUP_TOKEN</code></th><td>首次启动自动生成</td><td>管理员初始化令牌（手动指定时须不少于 32 字节），用于首次创建管理员账号。</td></tr>
               <tr><th scope="row"><code>JWT_SECRET</code></th><td>自动生成</td><td>登录会话与敏感配置加密密钥；未固定时服务重启会要求重新登录。</td></tr>
               <tr><th scope="row"><code>UPSTREAM_HEADER_KEY</code></th><td>自动生成</td><td>站点主回源固定请求头加密密钥。</td></tr>
               <tr><th scope="row"><code>DYNAMIC_ROUTE_KEY</code></th><td>自动生成</td><td>通用反代与动态媒体能力路由签名密钥。</td></tr>
@@ -851,6 +888,8 @@ sudo tail -n 80 /var/log/meridian-agent.log</code></pre>
               <tr><th scope="row"><code>TLS_STATE_DIR</code></th><td>数据库目录下 <code>tls</code></td><td>Meridian 托管的 TLS 状态与证书目录（须为绝对路径，并与数据库分离）。</td></tr>
               <tr><th scope="row"><code>PANEL_TLS_CERT_FILE</code> / <code>_KEY_FILE</code></th><td>托管面板证书</td><td>指定运维外部管理的面板证书，备份恢复不会覆盖或删除外部文件。</td></tr>
               <tr><th scope="row"><code>EDGE_TLS_CERT_FILE</code> / <code>_KEY_FILE</code></th><td>托管边缘证书</td><td>指定外部边缘证书文件，节点证书状态仍由 <code>TLS_STATE_DIR</code> 管理。</td></tr>
+              <tr><th scope="row"><code>CLIENT_IP_REGION_ENDPOINT</code></th><td>内置 <code>ip9.com.cn</code> + <code>ip-api.com</code></td><td>自定义客户端 IP 归属地查询端点模板（路径或查询参数中须包含 <code>{ip}</code>）。</td></tr>
+              <tr><th scope="row"><code>CLIENT_COUNTRY_ENDPOINT</code></th><td>内置地区解析源</td><td>自定义访问控制地区判定 HTTPS 端点模板（须包含单个 <code>{ip}</code>）。</td></tr>
               <tr><th scope="row"><code>DNS_PROPAGATION_RESOLVERS</code></th><td>系统默认 resolver</td><td>逗号分隔的 IPv4 / IPv6 DNS 查询服务器，用于 ACME DNS-01 传播检查。</td></tr>
               <tr><th scope="row"><code>DNS_PROPAGATION_TIMEOUT</code></th><td><code>120s</code></td><td>DNS-01 传播检查超时时间。</td></tr>
               <tr><th scope="row"><code>MERIDIAN_SELF_CONTAINER</code></th><td>自动探测</td><td>Docker 在线更新时的容器名称（推荐显式设为 <code>meridian</code>）。</td></tr>
@@ -871,17 +910,17 @@ sudo tail -n 80 /var/log/meridian-agent.log</code></pre>
           <article class="guide-card">
             <h3>加密备份与恢复（<code>.mrbak</code>）</h3>
             <ul>
-              <li>在「全局设置 → 备份与恢复」中设置密码即可导出 <code>MRDBKP02</code> 分块加密备份（兼容读取旧版 <code>MRDBKP01</code>）。</li>
-              <li>恢复前自动校验文件数、展开大小、数据库 Schema 版本、路径与证书密钥对；任何校验失败都不会破坏现有数据。</li>
+              <li>在「全局设置 → 备份与恢复」中设置密码即可导出 <code>MRDBKP02</code> 分块加密备份（兼容读取旧版 <code>MRDBKP01</code>），完整包含数据库与本地上传的节点/主控图标文件。</li>
+              <li>恢复前自动校验文件数、展开大小、数据库 Schema 版本、路径与证书密钥对；采用原子回滚机制，任何校验失败都不会破坏现有数据与图标。</li>
               <li>默认备份不包含 TLS 状态，仅在迁移域名或节点证书时显式勾选包含 TLS。</li>
             </ul>
           </article>
           <article class="guide-card">
-            <h3>在线更新与回退注意</h3>
+            <h3>在线更新与 Schema 试用期保护</h3>
             <ul>
               <li>在「全局设置 → 更新」可查看最新正式版更新日志并点击“强制刷新”或“在线更新”（systemd 二进制原子替换 / Docker 原地重建容器）。</li>
               <li>升级 Controller 后，全部在线 Edge Agent 会自动在后台校验 SHA-256 并平滑跟随升级，无需重新注册。</li>
-              <li>v1.11.26 使用 schema 70。跨 Schema 升级前请先导出备份；如需回退旧版程序，必须停止服务并恢复升级前对应版本的备份。</li>
+              <li>v1.11.26 使用 schema 70。跨 Schema 升级自动生成回滚快照与<strong>试用期验收标记</strong>，待新版本健康检查通过后确认升级；如需手动回退旧版程序，必须停止服务并恢复升级前对应版本的备份。</li>
             </ul>
           </article>
         </div>
@@ -1014,11 +1053,12 @@ sudo tail -n 80 /var/log/meridian-agent.log</code></pre>
         <nav class="rail-links" id="railLinks" aria-label="章节速览">
           <a href="#overview">概览与核心能力</a>
           <a href="#install">Docker / Linux 安装</a>
-          <a href="#dashboard-guide">仪表盘与趋势</a>
+          <a href="#dashboard-guide">仪表盘与网卡账单</a>
           <a href="#sites-guide">固定回源与站点</a>
           <a href="#generic-proxy">通用反代模式</a>
           <a href="#http2-guide">HTTP/2 与协议</a>
-          <a href="#node-scheduling">节点调度</a>
+          <a href="#icon-packs">站点与服务商图标</a>
+          <a href="#node-scheduling">节点调度与计费</a>
           <a href="#agent">Agent 节点管理</a>
           <a href="#watch-history-guide">观看历史与封禁</a>
           <a href="#settings-guide">全局设置与 TLS</a>
