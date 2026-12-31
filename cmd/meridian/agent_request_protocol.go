@@ -91,7 +91,24 @@ func edgeReportHTTP(ctx context.Context, client *http.Client, endpoint, token st
 		return ack, false, nil
 	}
 	var apiErr *edgeAPIError
-	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest || apiErr.Message != "invalid request" || apiErr.AgentState != "" || apiErr.RequestProtocolVersion >= agentRequestProtocolVersion {
+	if !edgeReportSchemaRejected(err) {
+		return edgeReportAck{}, false, err
+	}
+	// A Controller rollback can leave one generation of cached capabilities.
+	// Retry only a rejected envelope, preserving the original sample sequence,
+	// event IDs and unrelated protocol metadata. A modern Controller's more
+	// specific validation errors are never treated as a downgrade.
+	omittedCounters := len(report.NICCounters) != 0
+	if omittedCounters {
+		report.NICCounters = nil
+		ack = edgeReportAck{}
+		err = edgeAPIRequest(ctx, client, http.MethodPost, endpoint, token, report, &ack)
+		if err == nil {
+			ack.omitNICCounters = true
+			return ack, false, nil
+		}
+	}
+	if !edgeReportSchemaRejected(err) || !errors.As(err, &apiErr) || apiErr.RequestProtocolVersion >= agentRequestProtocolVersion {
 		return edgeReportAck{}, false, err
 	}
 	legacy, changed := edgeReportWithoutProtocols(report)
@@ -102,5 +119,11 @@ func edgeReportHTTP(ctx context.Context, client *http.Client, endpoint, token st
 	if retryErr := edgeAPIRequest(ctx, client, http.MethodPost, endpoint, token, legacy, &ack); retryErr != nil {
 		return edgeReportAck{}, false, retryErr
 	}
+	ack.omitNICCounters = omittedCounters
 	return ack, true, nil
+}
+
+func edgeReportSchemaRejected(err error) bool {
+	var apiErr *edgeAPIError
+	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusBadRequest && apiErr.Message == "invalid request" && apiErr.AgentState == ""
 }

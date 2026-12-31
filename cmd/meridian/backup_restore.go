@@ -2118,6 +2118,10 @@ func reconcileRestoredSiteIngress(path string, hostIngressAvailable bool) (int64
 }
 
 func writeRestorePendingFromPaths(dbPath string, manifest backupManifest, entries map[string]string, targetJWT, targetHeaderKey []byte, preservedPanelSettings *backupPanelSettings, targetHostIngressWithoutTLS bool) (int64, error) {
+	return stageRestoreFromPaths(dbPath, manifest, entries, targetJWT, targetHeaderKey, preservedPanelSettings, targetHostIngressWithoutTLS, nil)
+}
+
+func stageRestoreFromPaths(dbPath string, manifest backupManifest, entries map[string]string, targetJWT, targetHeaderKey []byte, preservedPanelSettings *backupPanelSettings, targetHostIngressWithoutTLS bool, missingIcons *int64) (int64, error) {
 	if dbPath == "" || dbPath == ":memory:" || strings.HasPrefix(dbPath, "file:") {
 		return 0, errors.New("当前数据库模式不支持恢复")
 	}
@@ -2182,6 +2186,15 @@ func writeRestorePendingFromPaths(dbPath string, manifest backupManifest, entrie
 	}
 	if err := reencryptRestoredSecrets(databasePath, oldJWT, oldHeaderKey, targetJWT, targetHeaderKey); err != nil {
 		return 0, err
+	}
+	if schemaVersion < 70 {
+		count, err := reconcileLegacyIcons(databasePath, dbPath, entries)
+		if err != nil {
+			return 0, err
+		}
+		if missingIcons != nil {
+			*missingIcons = count
+		}
 	}
 	if err := stageNodeIcons(tmp, databasePath, entries, schemaVersion); err != nil {
 		return 0, err
@@ -3515,13 +3528,17 @@ func (a *App) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	targetHostIngressWithoutTLS := hostOnlyIngressAvailable(a.panelBindLoopback, false, a.panelExternalProxyEnabled, a.trustedProxies)
-	resetIngressCount, err := writeRestorePendingFromPaths(a.dbPath, manifest, entries, jwtSecret, targetHeaderKey, preservedPanelSettings, targetHostIngressWithoutTLS)
+	var missingIcons int64
+	resetIngressCount, err := stageRestoreFromPaths(a.dbPath, manifest, entries, jwtSecret, targetHeaderKey, preservedPanelSettings, targetHostIngressWithoutTLS, &missingIcons)
 	if err != nil {
 		a.jsonErr(w, http.StatusBadRequest, "恢复校验失败："+err.Error())
 		return
 	}
 	a.clearSessionCookie(w, r)
 	message := "备份已通过校验，Meridian 正在重启并应用恢复数据"
+	if missingIcons > 0 {
+		message += fmt.Sprintf("；旧备份未包含 %d 个本地图标，已改用默认图标，可在恢复后重新上传", missingIcons)
+	}
 	if resetIngressCount > 0 {
 		message += fmt.Sprintf("；%d 个站点的原入口不适用于当前服务器，已保留站点、清空入口并停用，请恢复后编辑入口再启用", resetIngressCount)
 	}

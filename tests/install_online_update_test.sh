@@ -30,8 +30,12 @@ curl() {
         esac
     done
     if [[ "$url" == */api/auth/check ]]; then
-        [[ "$url" == http://127.0.0.1:* || "$url" == https://127.0.0.1:* \
-            || "$url" == 'http://[::1]:'* || "$url" == 'https://[::1]:'* ]] || return 91
+        if [[ "$url" == https://panel.example.test:* ]]; then
+            [[ "$safety" == *'--resolve panel.example.test:9090:192.0.2.4'* ]] || return 91
+        else
+            [[ "$url" == http://127.0.0.1:* || "$url" == https://127.0.0.1:* \
+                || "$url" == 'http://[::1]:'* || "$url" == 'https://[::1]:'* ]] || return 91
+        fi
         [[ "$safety" == *"--noproxy *"* && "$safety" == *'--max-time 2'* \
             && "$safety" != *--location* && "$safety" != *-fsSL* ]] || return 92
         printf 'probe %s\n' "$url" >> "$mock_case/events"
@@ -64,6 +68,7 @@ curl() {
         *) return 94 ;;
     esac
 }
+ip() { printf '3: eth0 inet 192.0.2.4/24 scope global eth0\n'; }
 systemctl() {
     printf 'systemctl %s\n' "$*" >> "$mock_case/events"
     case "$1" in
@@ -195,6 +200,29 @@ assert_no_state
 grep -Fqx 'sleep 1' "$mock_case/events" || fail 'acceptance did not separate healthy probes'
 if grep -Fq 'systemctl --no-block stop ' "$mock_case/events"; then fail 'healthy acceptance stopped the controller'; fi
 echo 'PASS: the expected running executable and two local HTTP successes accept the update'
+
+reset_case named-panel
+run_helper
+printf '192.0.2.4\npanel.example.test\n' > "$mock_case/data/panel-health"
+run_helper --accept
+assert_target 'named listener acceptance'
+assert_no_state
+[ "$(grep -c '^probe https://panel.example.test:9090/api/auth/check' "$mock_case/events")" -eq 2 ] || fail 'named listener did not use its effective domain'
+echo 'PASS: effective panel host is pinned to the configured local interface'
+
+for bad_domain in 2852039166 0xa9fea9fe 169.254.43518 169.254.169.254. localhost; do
+    reset_case "bad-health-domain-$bad_domain"
+    run_helper
+    printf '192.0.2.4\n%s\n' "$bad_domain" > "$mock_case/data/panel-health"
+    run_helper --accept
+    assert_old "rejected forged panel-health domain $bad_domain"
+    assert_no_state
+    assert_restart
+    if grep -Eq '^probe ' "$mock_case/events"; then
+        fail "helper issued curl probe for non-FQDN panel-health domain $bad_domain"
+    fi
+done
+echo 'PASS: update helper rejects numeric/IPv4/non-FQDN panel-health domains'
 
 reset_case corrupt-checksum
 mock_checksum=corrupt

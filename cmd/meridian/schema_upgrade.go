@@ -111,7 +111,7 @@ func prepareControllerDatabase(path string) (*restoreAppliedState, bool, error) 
 		return nil, false, err
 	}
 	// #nosec G304 G703 -- snapshot is a private staging file created by os.MkdirTemp above.
-	f, err := os.Open(snapshot)
+	f, err := os.OpenFile(snapshot, os.O_RDWR, 0)
 	if err != nil {
 		return nil, false, err
 	}

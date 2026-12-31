@@ -38,8 +38,10 @@ type telegramTrafficAlert struct {
 	// bucket is the threshold step this state belongs to and is part of the
 	// delivery key, so crossing into a higher step is what re-arms an alert.
 	bucket int
-	// cycleStartMS identifies the billing cycle for de-duplication.
+	// The boundary shown in the panel can change when the timezone moves.
+	// The ledger key remains fixed with the counters, including active claims.
 	cycleStartMS int64
+	alertCycleID int64
 
 	used      int64
 	limit     int64
@@ -47,6 +49,13 @@ type telegramTrafficAlert struct {
 	// cycleTraffic and dailyTraffic are message context only.
 	cycleTraffic int64
 	dailyTraffic int64
+}
+
+func (a telegramTrafficAlert) ledgerCycle() int64 {
+	if a.alertCycleID > 0 {
+		return a.alertCycleID
+	}
+	return a.cycleStartMS
 }
 
 // telegramReportAlertBucket maps a used/limit state onto its escalation step.
@@ -100,6 +109,7 @@ func (d *DB) scanTelegramTrafficAlerts(now time.Time) ([]telegramTrafficAlert, i
 	if !cycleStart.IsZero() {
 		cycleStartMS = cycleStart.UnixMilli()
 	}
+	siteAlertCycle := d.resolveSiteAlertCycleID(cycleStartMS)
 	billingMode := settings.TrafficBillingMode
 	todayStart := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, location)
 	tomorrow := todayStart.AddDate(0, 0, 1)
@@ -114,7 +124,7 @@ func (d *DB) scanTelegramTrafficAlerts(now time.Time) ([]telegramTrafficAlert, i
 		if bucket > 0 {
 			alerts = append(alerts, telegramTrafficAlert{
 				kind: "host", id: 1, name: "主控本机",
-				bucket: bucket, cycleStartMS: hostState.CycleStartedAtMS,
+				bucket: bucket, cycleStartMS: hostState.CycleStartedAtMS, alertCycleID: hostState.alertCycleID,
 				used: hostState.TrafficUsed, limit: hostState.TrafficQuota, remaining: hostState.TrafficRemaining,
 				cycleTraffic: hostState.TrafficUsed,
 			})
@@ -130,7 +140,7 @@ func (d *DB) scanTelegramTrafficAlerts(now time.Time) ([]telegramTrafficAlert, i
 		}
 		alerts = append(alerts, telegramTrafficAlert{
 			kind: "node", id: node.ID, name: node.Name,
-			bucket: bucket, cycleStartMS: node.CycleStartMS,
+			bucket: bucket, cycleStartMS: node.CycleStartMS, alertCycleID: node.alertCycleID,
 			used: node.CycleTraffic, limit: node.Limit, remaining: node.Remaining,
 			cycleTraffic: node.CycleTraffic, dailyTraffic: node.TodayTraffic,
 		})
@@ -157,7 +167,7 @@ func (d *DB) scanTelegramTrafficAlerts(now time.Time) ([]telegramTrafficAlert, i
 		}
 		alerts = append(alerts, telegramTrafficAlert{
 			kind: "site", id: site.id, name: site.name,
-			bucket: bucket, cycleStartMS: cycleStartMS,
+			bucket: bucket, cycleStartMS: cycleStartMS, alertCycleID: siteAlertCycle,
 			used: used, limit: site.quota, remaining: remaining,
 			cycleTraffic: used,
 		})
@@ -200,7 +210,7 @@ func (d *DB) pendingTelegramTrafficAlerts(alerts []telegramTrafficAlert) ([]tele
 		var highestBucket int
 		err := d.db.QueryRow(`SELECT COALESCE(MAX(highest_bucket),0) FROM telegram_traffic_alert_state
 			WHERE kind=? AND resource_id=? AND cycle_start_ms=?`,
-			alert.kind, alert.id, alert.cycleStartMS).Scan(&highestBucket)
+			alert.kind, alert.id, alert.ledgerCycle()).Scan(&highestBucket)
 		if err != nil {
 			return nil, err
 		}
@@ -235,7 +245,7 @@ func (d *DB) recordTelegramTrafficAlertClaim(alert telegramTrafficAlert, claim t
 	if claim.leaseID != "" {
 		var leaseID string
 		if err := tx.QueryRow(`SELECT lease_id FROM telegram_traffic_alert_state WHERE kind=? AND resource_id=?
-			AND cycle_start_ms=?`, alert.kind, alert.id, alert.cycleStartMS).Scan(&leaseID); err != nil {
+			AND cycle_start_ms=?`, alert.kind, alert.id, alert.ledgerCycle()).Scan(&leaseID); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil
 			}
@@ -246,7 +256,7 @@ func (d *DB) recordTelegramTrafficAlertClaim(alert telegramTrafficAlert, claim t
 		}
 	}
 	if err := tx.QueryRow(`SELECT COALESCE(MAX(highest_bucket),0) FROM telegram_traffic_alert_state
-		WHERE kind=? AND resource_id=? AND cycle_start_ms=?`, alert.kind, alert.id, alert.cycleStartMS).Scan(&highestBucket); err != nil {
+		WHERE kind=? AND resource_id=? AND cycle_start_ms=?`, alert.kind, alert.id, alert.ledgerCycle()).Scan(&highestBucket); err != nil {
 		return err
 	}
 	if highestBucket >= alert.bucket {
@@ -257,7 +267,7 @@ func (d *DB) recordTelegramTrafficAlertClaim(alert telegramTrafficAlert, claim t
 		ON CONFLICT(kind,resource_id,cycle_start_ms) DO UPDATE SET
 			highest_bucket=MAX(highest_bucket,excluded.highest_bucket),
 			lease_id='',lease_until_ms=0,retry_attempts=0,next_attempt_at_ms=0,
-			updated_at_ms=MAX(updated_at_ms,excluded.updated_at_ms)`, alert.kind, alert.id, alert.cycleStartMS, alert.bucket, now.UnixMilli()); err != nil {
+			updated_at_ms=MAX(updated_at_ms,excluded.updated_at_ms)`, alert.kind, alert.id, alert.ledgerCycle(), alert.bucket, now.UnixMilli()); err != nil {
 		return err
 	}
 	_, err = tx.Exec(`INSERT OR IGNORE INTO telegram_traffic_alerts

@@ -321,6 +321,19 @@ test('editing IPv6 origin URLs preserves their brackets and standalone ports', a
   assert.deepEqual(saved[0].failover_lines, [{ name: 'IPv6 backup', url: 'https://[2001:db8::2]:8443/base', enabled: true }]);
 });
 
+test('unrelated site edits keep byte-precise quotas while entered decimals are interpreted as GiB', async () => {
+  const original = 2 ** 30 + 1234;
+  for (const changed of [false, true]) {
+    const { sandbox, element, saved } = siteModalHarness();
+    await sandbox.showSiteModal({ id: 7, name: 'Sample', ingress_mode: 'port', listen_port: 8001,
+      target_url: 'https://sample.invalid/', ua_mode: 'passthrough', traffic_quota: original });
+    if (changed) element('m-quota').value = '1.25';
+    element('m-name').value = 'Renamed';
+    await element('m-submit').onclick();
+    assert.equal(saved[0].traffic_quota, changed ? 1.25 * 2 ** 30 : original);
+  }
+});
+
 test('editing a site name preserves populated ingress and advanced policies', async () => {
   const { sandbox, element, saved } = siteModalHarness();
   await sandbox.showSiteModal({

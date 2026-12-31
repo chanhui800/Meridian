@@ -108,6 +108,7 @@ type telegramReportNodeStat struct {
 	// CycleStartMS is the node's own billing-cycle boundary, used to scope the
 	// alert ledger to one cycle.
 	CycleStartMS int64
+	alertCycleID int64
 	// ResetDay is the node's own configured reset day. Zero means the node's
 	// period counters never reset, so its "cycle" figure is a lifetime total and
 	// must not be labelled as a monthly one.
@@ -619,7 +620,7 @@ func (d *DB) telegramReportNodeStats(localNow, todayStart, tomorrow time.Time, b
 	todayStartMS, tomorrowMS := todayStart.UnixMilli(), tomorrow.UnixMilli()
 	query := `
 		SELECT n.id, n.name, n.billing_mode, n.traffic_quota, n.period_rx_bytes, n.period_tx_bytes,
-			n.traffic_manual_offset_bytes, n.cycle_started_at_ms, n.reset_day, COUNT(sch.site_id),
+			n.traffic_manual_offset_bytes, n.cycle_started_at_ms, COALESCE(n.alert_cycle_id,n.cycle_started_at_ms), n.reset_day, COUNT(sch.site_id),
 			COALESCE((SELECT SUM(t.bytes_in) FROM node_site_traffic_logs t WHERE t.node_id=n.id AND t.recorded_at_ms>=? AND t.recorded_at_ms<?),0),
 			COALESCE((SELECT SUM(t.bytes_out) FROM node_site_traffic_logs t WHERE t.node_id=n.id AND t.recorded_at_ms>=? AND t.recorded_at_ms<?),0),
 			COALESCE((SELECT SUM(t.cache_bytes_out) FROM node_site_traffic_logs t WHERE t.node_id=n.id AND t.recorded_at_ms>=? AND t.recorded_at_ms<?),0)
@@ -634,7 +635,7 @@ func (d *DB) telegramReportNodeStats(localNow, todayStart, tomorrow time.Time, b
 	}
 	query += `
 		GROUP BY n.id, n.name, n.billing_mode, n.traffic_quota, n.period_rx_bytes, n.period_tx_bytes,
-			n.traffic_manual_offset_bytes, n.cycle_started_at_ms, n.reset_day
+			n.traffic_manual_offset_bytes, n.cycle_started_at_ms, n.alert_cycle_id, n.reset_day
 		ORDER BY COUNT(sch.site_id) DESC, n.name`
 
 	rows, err := d.db.Query(query, todayStartMS, tomorrowMS, todayStartMS, tomorrowMS, todayStartMS, tomorrowMS)
@@ -646,7 +647,7 @@ func (d *DB) telegramReportNodeStats(localNow, todayStart, tomorrow time.Time, b
 		var node telegramReportNodeStat
 		var quota, periodIn, periodOut, manualOffset, sites, bytesIn, bytesOut, cacheBytesOut int64
 		var nodeBillingMode string
-		if err := rows.Scan(&node.ID, &node.Name, &nodeBillingMode, &quota, &periodIn, &periodOut, &manualOffset, &node.CycleStartMS, &node.ResetDay, &sites, &bytesIn, &bytesOut, &cacheBytesOut); err != nil {
+		if err := rows.Scan(&node.ID, &node.Name, &nodeBillingMode, &quota, &periodIn, &periodOut, &manualOffset, &node.CycleStartMS, &node.alertCycleID, &node.ResetDay, &sites, &bytesIn, &bytesOut, &cacheBytesOut); err != nil {
 			rows.Close()
 			return nil, err
 		}

@@ -81,6 +81,58 @@ func archiveNodeIcons(z *zip.Writer, files *[]string, size *int64, snapshot, dbP
 	return nil
 }
 
+// Before schema 70 archives contained only references. Keep a valid local
+// copy if available, otherwise drop only the dangling reference in the staged
+// database. Never change the live database during archive validation.
+func reconcileLegacyIcons(snapshot, dbPath string, entries map[string]string) (int64, error) {
+	names, err := referencedNodeIcons(snapshot)
+	if err != nil || len(names) == 0 {
+		return 0, err
+	}
+	db, err := sql.Open("sqlite", snapshot+"?mode=rw&_pragma=journal_mode(DELETE)")
+	if err != nil {
+		return 0, err
+	}
+	defer db.Close()
+	tx, err := db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	var cleared int64
+	for _, table := range []string{"control_nodes", "host_traffic_state"} {
+		ok, err := backupSQLiteColumnExists(tx, table, "icon_url")
+		if err != nil {
+			return 0, err
+		}
+		if !ok {
+			continue
+		}
+		for _, name := range names {
+			if entries[backupIconPrefix+name] != "" {
+				continue
+			}
+			_, err := readUploadedNodeIcon(filepath.Join(filepath.Dir(dbPath), "node-icons", name), name)
+			if err == nil {
+				continue
+			}
+			if !errors.Is(err, os.ErrNotExist) {
+				return 0, err
+			}
+			result, err := tx.Exec("UPDATE "+table+" SET icon_name='',icon_url='' WHERE icon_url=?", nodeIconRoute+name) // #nosec G202 -- fixed table names only.
+			if err != nil {
+				return 0, err
+			}
+			n, err := result.RowsAffected()
+			if err != nil {
+				return 0, err
+			}
+			cleared += n
+		}
+	}
+	return cleared, tx.Commit()
+}
+
 func stageNodeIcons(stage, snapshot string, entries map[string]string, schema int) error {
 	names, err := referencedNodeIcons(snapshot)
 	if err != nil {

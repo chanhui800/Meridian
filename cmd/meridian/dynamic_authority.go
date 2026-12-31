@@ -455,7 +455,7 @@ func (s *dynamicSiteState) close() {
 		if s.owners > 0 {
 			return
 		}
-		if count := len(s.capabilities); count > 0 {
+		if count := len(s.capabilities) + len(s.vodReferences); count > 0 {
 			runtime.activeCapabilities -= count
 			if runtime.activeCapabilities < 0 {
 				runtime.activeCapabilities = 0
@@ -467,6 +467,7 @@ func (s *dynamicSiteState) close() {
 		}
 		s.capabilityMemory = 0
 		s.capabilities = nil
+		s.vodReferences = nil
 		s.capabilityByTarget = nil
 		s.learnedPlaybackPaths = nil
 	})

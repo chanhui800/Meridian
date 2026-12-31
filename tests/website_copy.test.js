@@ -36,6 +36,17 @@ test('website release links and cache versions match the announced release', () 
   for (const link of releaseLinks) assert.ok(link[1].endsWith(`/releases/tag/${release[1]}`));
 });
 
+test('Wiki explains direct playback fallback and vendor GB conversion to the GiB used by the forms', () => {
+  const html = fs.readFileSync(path.join(__dirname, '../website/index.html'), 'utf8');
+  const direct = html.match(/<li>主视频流可选(.*?)<\/li>/)?.[1];
+  assert.match(direct, /直连（307）.*公网校验.*连接失败.*原播放线路地址/);
+  assert.match(direct, /策略拒绝/);
+  const example = html.match(/十进制 GB 时，先除以 ([\d.]+)。例如，(\d+) GB 约为 ([\d.]+) GiB/);
+  assert.ok(example);
+  assert.equal(Number(example[1]), 2 ** 30 / 1e9);
+  assert.equal(example[3], (Number(example[2]) / Number(example[1])).toFixed(2));
+});
+
 test('website Agent section explains installation, updates and address-family listeners', () => {
   const html = fs.readFileSync(path.join(__dirname, '../website/index.html'), 'utf8');
   const section = html.match(/<section id="agent"[^>]*>([\s\S]*?)<\/section>/)?.[1];

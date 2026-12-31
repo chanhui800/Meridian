@@ -195,6 +195,7 @@ type nodeAPIInput struct {
 	TrafficQuota             int64    `json:"traffic_quota"`
 	TrafficManualOffsetBytes int64    `json:"traffic_manual_offset_bytes"`
 	CalibratedUsedBytes      *int64   `json:"calibrated_used_bytes,omitempty"`
+	ExpectedCycleStartMS     *int64   `json:"expected_cycle_start_ms,omitempty"`
 	BillingMode              string   `json:"billing_mode"`
 	BillingInterfaces        []string `json:"billing_interfaces,omitempty"`
 	ResetDay                 int      `json:"reset_day"`
@@ -210,6 +211,7 @@ func nodeCreateInput(input nodeAPIInput) NodeCreateInput {
 		Name: input.Name, IconName: input.IconName, IconURL: input.IconURL, Address: input.Address, AddressV4: input.AddressV4, AddressV6: input.AddressV6, DNSPublish: input.DNSPublish, Port: port, Priority: input.Priority,
 		TrafficQuota: input.TrafficQuota, BillingMode: input.BillingMode, BillingInterfaces: input.BillingInterfaces, ResetDay: input.ResetDay,
 		TrafficManualOffsetBytes: input.TrafficManualOffsetBytes, CalibratedUsedBytes: input.CalibratedUsedBytes,
+		ExpectedCycleStartMS: input.ExpectedCycleStartMS,
 	}
 }
 

@@ -858,6 +858,10 @@ func requestLogSafeText(value string, maxBytes int) string {
 }
 
 func classifyRequestLogResource(r *http.Request) string {
+	return classifyRequestLogResourceWithPrefixes(r)
+}
+
+func classifyRequestLogResourceWithPrefixes(r *http.Request, prefixes ...string) string {
 	if r == nil || r.URL == nil {
 		return requestLogCategoryAPI
 	}
@@ -867,7 +871,7 @@ func classifyRequestLogResource(r *http.Request) string {
 		return requestLogCategoryWebSocket
 	case strings.Contains(path, "/authenticate"), strings.Contains(path, "/quickconnect"):
 		return requestLogCategoryAuth
-	case isPlaybackInfoRequest(path):
+	case isPlaybackInfoRequestWithPrefixes(path, prefixes...):
 		return requestLogCategoryPlayback
 	case isRequestLogPlaybackActivityPath(path):
 		return requestLogCategoryPlaybackSync
@@ -881,7 +885,7 @@ func classifyRequestLogResource(r *http.Request) string {
 		return requestLogCategoryImage
 	case requestLogPathHasSuffix(path, ".js", ".css", ".woff", ".woff2", ".ttf", ".otf", ".map", ".webmanifest"):
 		return requestLogCategoryAsset
-	case isPlaybackRequest(path), isPlaybackRedirectEndpoint(path), isReservedDynamicRoute(path), requestLogPathHasSuffix(path, ".mp4", ".m4v", ".ogv", ".webm", ".mkv", ".mov", ".avi", ".wmv", ".flv", ".mp3", ".m4a", ".aac", ".flac", ".wav", ".ogg", ".opus"):
+	case isPlaybackRequestWithPrefixes(path, prefixes...), isPlaybackRedirectEndpointWithPrefixes(path, prefixes...), isReservedDynamicRoute(path), requestLogPathHasSuffix(path, ".mp4", ".m4v", ".ogv", ".webm", ".mkv", ".mov", ".avi", ".wmv", ".flv", ".mp3", ".m4a", ".aac", ".flac", ".wav", ".ogg", ".opus"):
 		return requestLogCategoryStream
 	case isRequestLogMetadataPath(path):
 		return requestLogCategoryMetadata
@@ -960,11 +964,15 @@ func newRequestLogEvent(site Site, r *http.Request, trustedProxies []*net.IPNet,
 	if len(policies) > 0 && policies[0].Rewrite {
 		upstreamUserAgent = policies[0].Profile.UserAgent
 	}
+	targetBasePath := ""
+	if parsedTarget, err := url.Parse(site.TargetURL); err == nil && parsedTarget != nil {
+		targetBasePath = parsedTarget.Path
+	}
 	return requestLogEvent{
 		SiteID:            site.ID,
 		SiteName:          requestLogSafeText(site.Name, requestLogMaxSiteNameBytes),
 		FinalNode:         requestLogSafeText("主控", requestLogMaxSiteNameBytes),
-		ResourceCategory:  classifyRequestLogResource(r),
+		ResourceCategory:  classifyRequestLogResourceWithPrefixes(r, site.PathPrefix, targetBasePath),
 		ClientIP:          clientIP,
 		InboundColo:       inboundColo,
 		UserAgent:         requestLogSafeText(userAgent, requestLogMaxUserAgentBytes),

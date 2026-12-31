@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -729,7 +730,7 @@ func isMainVideoStreamURL(target *url.URL) bool {
 		}
 	}
 	parts := strings.Split(strings.Trim(pathValue, "/"), "/")
-	if len(parts) > 0 && parts[0] == "emby" {
+	if len(parts) > 0 && (parts[0] == "emby" || parts[0] == "jellyfin") {
 		parts = parts[1:]
 	}
 	if len(parts) >= 3 && parts[0] == "videos" && parts[1] != "" {
@@ -758,8 +759,32 @@ func isMainVideoStreamURL(target *url.URL) bool {
 	return false
 }
 
+func isMainVideoStreamURLWithPrefixes(target *url.URL, prefixes ...string) bool {
+	if target == nil {
+		return false
+	}
+	if isMainVideoStreamURL(target) {
+		return true
+	}
+	stripped := stripKnownSitePathPrefixes(target.Path, prefixes...)
+	if stripped == target.Path {
+		return false
+	}
+	clone := *target
+	clone.Path = stripped
+	clone.RawPath = ""
+	return isMainVideoStreamURL(&clone)
+}
+
 func isMainVideoStreamRequest(r *http.Request) bool {
-	return r != nil && r.URL != nil && (r.Method == http.MethodGet || r.Method == http.MethodHead) && !hasUpgradeIntent(r) && !isReservedDynamicRoute(r.URL.Path) && !isPlaybackInfoRequest(r.URL.Path) && isMainVideoStreamURL(r.URL)
+	return isMainVideoStreamRequestWithPrefixes(r)
+}
+
+func isMainVideoStreamRequestWithPrefixes(r *http.Request, prefixes ...string) bool {
+	return r != nil && r.URL != nil && (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+		!hasUpgradeIntent(r) && !isReservedDynamicRoute(r.URL.Path) &&
+		!isPlaybackInfoRequestWithPrefixes(r.URL.Path, prefixes...) &&
+		isMainVideoStreamURLWithPrefixes(r.URL, prefixes...)
 }
 
 func mainVideoDirectTarget(r *http.Request, upstream *url.URL) *url.URL {
@@ -790,28 +815,100 @@ func writeMainVideoDirectRedirect(w http.ResponseWriter, target *url.URL) {
 	w.WriteHeader(http.StatusTemporaryRedirect)
 }
 
+// stripKnownSitePathPrefixes strips known site ingress or upstream mount
+// prefixes at path-segment boundaries solely for playback/API classification.
+// It never strips arbitrary unknown segments or mutates forwarded URLs.
+func stripKnownSitePathPrefixes(pathValue string, prefixes ...string) string {
+	if pathValue == "" || len(prefixes) == 0 {
+		return pathValue
+	}
+	normalized := make([]string, 0, len(prefixes))
+	for _, raw := range prefixes {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || trimmed == "/" {
+			continue
+		}
+		if !strings.HasPrefix(trimmed, "/") {
+			trimmed = "/" + trimmed
+		}
+		trimmed = strings.TrimRight(trimmed, "/")
+		if trimmed == "" {
+			continue
+		}
+		normalized = append(normalized, trimmed)
+	}
+	if len(normalized) == 0 {
+		return pathValue
+	}
+	sort.Slice(normalized, func(i, j int) bool {
+		return len(normalized[i]) > len(normalized[j])
+	})
+	current := pathValue
+	for progressed := true; progressed; {
+		progressed = false
+		for _, prefix := range normalized {
+			if len(current) < len(prefix) || !strings.EqualFold(current[:len(prefix)], prefix) {
+				continue
+			}
+			if len(current) != len(prefix) && current[len(prefix)] != '/' {
+				continue
+			}
+			rest := current[len(prefix):]
+			if rest == "" {
+				rest = "/"
+			}
+			if rest != current {
+				current = rest
+				progressed = true
+				break
+			}
+		}
+	}
+	return current
+}
+
 func isPlaybackRequest(path string) bool {
 	path = strings.ToLower(path)
 	switch {
 	case strings.HasPrefix(path, "/videos/"),
 		strings.HasPrefix(path, "/emby/videos/"),
+		strings.HasPrefix(path, "/jellyfin/videos/"),
 		strings.HasPrefix(path, "/audio/"),
 		strings.HasPrefix(path, "/emby/audio/"),
+		strings.HasPrefix(path, "/jellyfin/audio/"),
 		strings.HasPrefix(path, "/livetv/"),
-		strings.HasPrefix(path, "/emby/livetv/"):
+		strings.HasPrefix(path, "/emby/livetv/"),
+		strings.HasPrefix(path, "/jellyfin/livetv/"):
 		return true
 	case strings.HasPrefix(path, "/items/"),
-		strings.HasPrefix(path, "/emby/items/"):
+		strings.HasPrefix(path, "/emby/items/"),
+		strings.HasPrefix(path, "/jellyfin/items/"):
 		return strings.Contains(path, "/download") || strings.Contains(path, "/file")
 	default:
 		return false
 	}
 }
 
+func isPlaybackRequestWithPrefixes(path string, prefixes ...string) bool {
+	if isPlaybackRequest(path) {
+		return true
+	}
+	stripped := stripKnownSitePathPrefixes(path, prefixes...)
+	return stripped != path && isPlaybackRequest(stripped)
+}
+
 func isPlaybackRedirectEndpoint(pathValue string) bool {
 	pathValue = strings.ToLower(pathValue)
-	return pathValue == "/emya/video" || pathValue == "/emby/emya/video" ||
-		pathValue == "/emya/subtitle" || pathValue == "/emby/emya/subtitle"
+	return pathValue == "/emya/video" || pathValue == "/emby/emya/video" || pathValue == "/jellyfin/emya/video" ||
+		pathValue == "/emya/subtitle" || pathValue == "/emby/emya/subtitle" || pathValue == "/jellyfin/emya/subtitle"
+}
+
+func isPlaybackRedirectEndpointWithPrefixes(pathValue string, prefixes ...string) bool {
+	if isPlaybackRedirectEndpoint(pathValue) {
+		return true
+	}
+	stripped := stripKnownSitePathPrefixes(pathValue, prefixes...)
+	return stripped != pathValue && isPlaybackRedirectEndpoint(stripped)
 }
 
 func isPlaybackInfoRequest(path string) bool {
@@ -819,13 +916,25 @@ func isPlaybackInfoRequest(path string) bool {
 	if len(parts) == 4 {
 		return parts[0] == "" && parts[1] == "items" && parts[2] != "" && parts[3] == "playbackinfo"
 	}
-	return len(parts) == 5 && parts[0] == "" && parts[1] == "emby" && parts[2] == "items" && parts[3] != "" && parts[4] == "playbackinfo"
+	return len(parts) == 5 && parts[0] == "" && (parts[1] == "emby" || parts[1] == "jellyfin") && parts[2] == "items" && parts[3] != "" && parts[4] == "playbackinfo"
+}
+
+func isPlaybackInfoRequestWithPrefixes(path string, prefixes ...string) bool {
+	if isPlaybackInfoRequest(path) {
+		return true
+	}
+	stripped := stripKnownSitePathPrefixes(path, prefixes...)
+	return stripped != path && isPlaybackInfoRequest(stripped)
 }
 
 func dynamicStructuredRequestSource(requestPath string) string {
+	return dynamicStructuredRequestSourceWithPrefixes(requestPath)
+}
+
+func dynamicStructuredRequestSourceWithPrefixes(requestPath string, prefixes ...string) string {
 	requestPath = strings.ToLower(requestPath)
 	switch {
-	case isPlaybackInfoRequest(requestPath):
+	case isPlaybackInfoRequestWithPrefixes(requestPath, prefixes...):
 		return dynamicDiscoverySourcePlaybackInfo
 	case strings.HasSuffix(requestPath, ".m3u8"), strings.HasSuffix(requestPath, ".m3u"):
 		return dynamicDiscoverySourceHLS
@@ -837,10 +946,14 @@ func dynamicStructuredRequestSource(requestPath string) string {
 }
 
 func dynamicStructuredRequestIdentity(r *http.Request) string {
+	return dynamicStructuredRequestIdentityWithPrefixes(r)
+}
+
+func dynamicStructuredRequestIdentityWithPrefixes(r *http.Request, prefixes ...string) string {
 	if r == nil || r.URL == nil {
 		return ""
 	}
-	source := dynamicStructuredRequestSource(r.URL.Path)
+	source := dynamicStructuredRequestSourceWithPrefixes(r.URL.Path, prefixes...)
 	if !dynamicStructuredMethodAllowed(source, r.Method) {
 		return ""
 	}
@@ -864,21 +977,44 @@ func pathTargetStructuredRequestIdentity(r *http.Request) string {
 }
 
 func isDynamicRedirectEligibleRequest(r *http.Request) bool {
+	return isDynamicRedirectEligibleRequestWithPrefixes(r)
+}
+
+func isDynamicRedirectEligibleRequestWithPrefixes(r *http.Request, prefixes ...string) bool {
 	if r == nil || r.URL == nil || r.Method != http.MethodGet && r.Method != http.MethodHead || hasUpgradeIntent(r) {
 		return false
 	}
-	return isPlaybackRequest(r.URL.Path) || isPlaybackRedirectEndpoint(r.URL.Path) || isPlaybackInfoRequest(r.URL.Path) || dynamicStructuredRequestSource(r.URL.Path) != ""
+	return isPlaybackRequestWithPrefixes(r.URL.Path, prefixes...) ||
+		isPlaybackRedirectEndpointWithPrefixes(r.URL.Path, prefixes...) ||
+		isPlaybackInfoRequestWithPrefixes(r.URL.Path, prefixes...) ||
+		dynamicStructuredRequestSourceWithPrefixes(r.URL.Path, prefixes...) != ""
 }
 
 func isDynamicRedirectEligibleRequestForState(r *http.Request, state *dynamicSiteState) bool {
-	if isDynamicRedirectEligibleRequest(r) {
+	return isDynamicRedirectEligibleRequestForStateWithPrefixes(r, state)
+}
+
+func isDynamicRedirectEligibleRequestForStateWithPrefixes(r *http.Request, state *dynamicSiteState, prefixes ...string) bool {
+	if isDynamicRedirectEligibleRequestWithPrefixes(r, prefixes...) {
 		return true
 	}
-	return r != nil && r.URL != nil && (r.Method == http.MethodGet || r.Method == http.MethodHead) && !hasUpgradeIntent(r) && state != nil && state.hasLearnedPlaybackPath(r.URL.Path, time.Now())
+	if r == nil || r.URL == nil || (r.Method != http.MethodGet && r.Method != http.MethodHead) || hasUpgradeIntent(r) || state == nil {
+		return false
+	}
+	now := time.Now()
+	if state.hasLearnedPlaybackPath(r.URL.Path, now) {
+		return true
+	}
+	stripped := stripKnownSitePathPrefixes(r.URL.Path, prefixes...)
+	return stripped != r.URL.Path && state.hasLearnedPlaybackPath(stripped, now)
 }
 
 func upstreamTargetForRequest(r *http.Request, apiTarget, playbackTarget *url.URL) *url.URL {
-	if playbackTarget != nil && isPlaybackRequest(r.URL.Path) {
+	return upstreamTargetForRequestWithPrefixes(r, apiTarget, playbackTarget)
+}
+
+func upstreamTargetForRequestWithPrefixes(r *http.Request, apiTarget, playbackTarget *url.URL, prefixes ...string) *url.URL {
+	if playbackTarget != nil && r != nil && r.URL != nil && isPlaybackRequestWithPrefixes(r.URL.Path, prefixes...) {
 		return playbackTarget
 	}
 	return apiTarget

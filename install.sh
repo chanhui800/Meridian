@@ -1193,7 +1193,7 @@ health_url() {
 
 wait_for_health() {
     local attempts="${1:-20}" db_path i
-    # Only the database path is needed by --healthcheck. Never execute .env or
+    # The application publishes its effective listener beside the DB. Never execute .env or
     # load deployment credentials into a shell; handle quoted path values too.
     db_path=$(unquote_env_value "$(read_env_value DB_PATH)")
     [ -n "$db_path" ] || db_path="${DATA_DIR}/meridian.db"
@@ -1350,12 +1350,42 @@ controller_healthy() (
     port=$(head -c 16 "$(dirname -- "$db_path")/panel-port") || exit 1
     case "$port" in ''|*[!0-9]*) exit 1 ;; esac
     [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || exit 1
+    health_file="$(dirname -- "$db_path")/panel-health"
+    set -- 127.0.0.1 '[::1]'
+    domain=''
+    if [ -f "$health_file" ] && [ ! -L "$health_file" ]; then
+        bind=$(head -c 512 "$health_file" | sed -n '1p')
+        case "$bind" in
+            ''|0.0.0.0|::) ;;
+            ::1) set -- '[::1]' ;;
+            127.*) case "$bind" in *[!0-9.]*) exit 1 ;; esac
+                set -- "$bind" ;;
+            *)
+                # The service owns the marker. Only accept a numeric local
+                # interface. The DNS name is for HTTP Host and TLS SNI only.
+                case "$bind" in *[!0-9a-fA-F:.]*) exit 1 ;; esac
+                ip -o addr show | awk -v ip="$bind" '{split($4,a,"/"); if (a[1]==ip) seen=1} END{exit !seen}' || exit 1
+                case "$bind" in *:*) set -- "[$bind]" ;; *) set -- "$bind" ;; esac
+                domain=$(head -c 512 "$health_file" | sed -n '2p')
+                if [ -n "$domain" ]; then
+                    [ "${#domain}" -le 253 ] || exit 1
+                    printf '%s\n' "$domain" | grep -Eq '^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\.[a-zA-Z][a-zA-Z0-9-]{0,61}[a-zA-Z0-9]$' || exit 1
+                fi
+                ;;
+        esac
+    fi
     for scheme in https http; do
-        for host in 127.0.0.1 '[::1]'; do
-            # Fixed loopback endpoint; do not follow redirects or use proxy env.
+        for host in "$@"; do
+            # No redirect following, proxy environment or external lookup.
+            if [ -n "$domain" ]; then
+                status=$(curl --noproxy '*' --proto '=http,https' --insecure -fsS \
+                    --resolve "$domain:$port:$host" --connect-to "::$host:$port" --connect-timeout 1 --max-time 2 --output /dev/null \
+                    --write-out '%{http_code}' "$scheme://$domain:$port/api/auth/check") || continue
+            else
             status=$(curl --noproxy '*' --proto '=http,https' --insecure -fsS \
                 --connect-timeout 1 --max-time 2 --output /dev/null \
                 --write-out '%{http_code}' "$scheme://$host:$port/api/auth/check") || continue
+            fi
             case "$status" in 2[0-9][0-9])
                 [ "$(systemctl show "$service" --property=MainPID --value)" = "$pid" ] || exit 1
                 actual=$(sha256sum "/proc/$pid/exe") || exit 1

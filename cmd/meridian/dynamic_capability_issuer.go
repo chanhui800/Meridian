@@ -140,10 +140,10 @@ func trustedCapabilityCacheKeyWithRequiredHeaders(source, kind string, depth int
 }
 
 func (i *dynamicCapabilityIssuer) mintValidatedResourceTracked(ctx context.Context, previous, validationTarget *url.URL, source, claimTarget string, template, templateFixed []string, kind string, depth int) (string, bool, *dynamicProxyError) {
-	return i.mintValidatedResourceWithRequiredHeadersTracked(ctx, previous, validationTarget, source, claimTarget, template, templateFixed, nil, kind, depth, "")
+	return i.mintValidatedResourceWithRequiredHeadersTracked(ctx, previous, validationTarget, source, claimTarget, template, templateFixed, nil, kind, depth, nil)
 }
 
-func (i *dynamicCapabilityIssuer) mintValidatedResourceWithRequiredHeadersTracked(ctx context.Context, previous, validationTarget *url.URL, source, claimTarget string, template, templateFixed []string, requiredHeaders []dynamicCapabilityHeaderClaim, kind string, depth int, vodScope string) (string, bool, *dynamicProxyError) {
+func (i *dynamicCapabilityIssuer) mintValidatedResourceWithRequiredHeadersTracked(ctx context.Context, previous, validationTarget *url.URL, source, claimTarget string, template, templateFixed []string, requiredHeaders []dynamicCapabilityHeaderClaim, kind string, depth int, playlist *staticHLSPlaylist) (string, bool, *dynamicProxyError) {
 	if i == nil || !i.policy.available || !i.policy.sourceEnabled(source) || i.state == nil || len(i.key) != sha256.Size {
 		return "", false, newDynamicProxyError(dynamicObservationReasonRuntimeUnavailable)
 	}
@@ -178,11 +178,13 @@ func (i *dynamicCapabilityIssuer) mintValidatedResourceWithRequiredHeadersTracke
 	if previous != nil && (strings.EqualFold(previous.Scheme, "http") || strings.EqualFold(previous.Scheme, "https")) {
 		previousScheme = strings.ToLower(previous.Scheme)
 	}
-	cacheKey := dynamicCapabilityCacheKeyWithRequiredHeaders(source, kind, depth, previousScheme, claimTarget, template, templateFixed, requiredHeaders) + vodScope
-	if token, exists := i.state.reuseCapability(cacheKey, time.Now()); exists {
-		reservation.rollback()
-		i.observe(source, dynamicObservationDecisionAllowed, dynamicObservationReasonCandidateAllowed, authority)
-		return i.clientRoute(dynamicRoutePrefix + token), true, nil
+	cacheKey := dynamicCapabilityCacheKeyWithRequiredHeaders(source, kind, depth, previousScheme, claimTarget, template, templateFixed, requiredHeaders)
+	if playlist == nil {
+		if token, exists := i.state.reuseCapability(cacheKey, now); exists {
+			reservation.rollback()
+			i.observe(source, dynamicObservationDecisionAllowed, dynamicObservationReasonCandidateAllowed, authority)
+			return i.clientRoute(dynamicRoutePrefix + token), true, nil
+		}
 	}
 	claims := dynamicCapabilityClaims{
 		Version:         dynamicCapabilityVersion,
@@ -201,11 +203,19 @@ func (i *dynamicCapabilityIssuer) mintValidatedResourceWithRequiredHeadersTracke
 	if previousScheme != "" {
 		claims.PreviousScheme = previousScheme
 	}
+	if playlist != nil {
+		claims.Playlist = playlist.id
+	}
 	token, err := sealDynamicCapability(i.key, claims)
 	if err != nil {
 		reservation.rollback()
 		i.observe(source, dynamicObservationDecisionDenied, dynamicObservationReasonResponseFailure, authority)
 		return "", false, newDynamicProxyError(dynamicObservationReasonResponseFailure)
+	}
+	if playlist != nil {
+		playlist.track(cacheKey, reservation)
+		i.observe(source, dynamicObservationDecisionAllowed, dynamicObservationReasonCandidateAllowed, authority)
+		return i.clientRoute(dynamicRoutePrefix + token), false, nil
 	}
 	registeredToken, registered := i.state.registerCapability(token, cacheKey, expiresAt, now, reservation)
 	if !registered {
@@ -221,10 +231,10 @@ func (i *dynamicCapabilityIssuer) mintValidatedResourceWithRequiredHeadersTracke
 }
 
 func (i *dynamicCapabilityIssuer) mintTrustedValidatedTracked(validationTarget *url.URL, claimTarget string, template, templateFixed []string, source, kind string, depth int) (string, bool, *dynamicProxyError) {
-	return i.mintTrustedValidatedWithRequiredHeadersTracked(validationTarget, claimTarget, template, templateFixed, nil, source, kind, depth, "")
+	return i.mintTrustedValidatedWithRequiredHeadersTracked(validationTarget, claimTarget, template, templateFixed, nil, source, kind, depth, nil)
 }
 
-func (i *dynamicCapabilityIssuer) mintTrustedValidatedWithRequiredHeadersTracked(validationTarget *url.URL, claimTarget string, template, templateFixed []string, requiredHeaders []dynamicCapabilityHeaderClaim, source, kind string, depth int, vodScope string) (string, bool, *dynamicProxyError) {
+func (i *dynamicCapabilityIssuer) mintTrustedValidatedWithRequiredHeadersTracked(validationTarget *url.URL, claimTarget string, template, templateFixed []string, requiredHeaders []dynamicCapabilityHeaderClaim, source, kind string, depth int, playlist *staticHLSPlaylist) (string, bool, *dynamicProxyError) {
 	if i == nil || !i.policy.available || !i.policy.sourceEnabled(source) || i.state == nil || len(i.key) != sha256.Size || i.configuredTransport == nil || !validDynamicCapabilityResource(source, kind, depth) {
 		return "", false, newDynamicProxyError(dynamicObservationReasonRuntimeUnavailable)
 	}
@@ -238,9 +248,11 @@ func (i *dynamicCapabilityIssuer) mintTrustedValidatedWithRequiredHeadersTracked
 	}
 	now := time.Now()
 	expiresAt := time.Unix(now.Unix()+i.policy.limits.AbsoluteLifetimeSeconds, 0)
-	cacheKey := trustedCapabilityCacheKeyWithRequiredHeaders(source, kind, depth, claimTarget, template, templateFixed, requiredHeaders) + vodScope
-	if token, exists := i.state.reuseCapability(cacheKey, now); exists {
-		return i.clientRoute(dynamicRoutePrefix + token), true, nil
+	cacheKey := trustedCapabilityCacheKeyWithRequiredHeaders(source, kind, depth, claimTarget, template, templateFixed, requiredHeaders)
+	if playlist == nil {
+		if token, exists := i.state.reuseCapability(cacheKey, now); exists {
+			return i.clientRoute(dynamicRoutePrefix + token), true, nil
+		}
 	}
 	claims := dynamicCapabilityClaims{
 		Version:         dynamicCapabilityVersion,
@@ -257,9 +269,16 @@ func (i *dynamicCapabilityIssuer) mintTrustedValidatedWithRequiredHeadersTracked
 		TemplateFixed:   append([]string(nil), templateFixed...),
 		RequiredHeaders: append([]dynamicCapabilityHeaderClaim(nil), requiredHeaders...),
 	}
+	if playlist != nil {
+		claims.Playlist = playlist.id
+	}
 	token, err := sealDynamicCapability(i.key, claims)
 	if err != nil {
 		return "", false, newDynamicProxyError(dynamicObservationReasonResponseFailure)
+	}
+	if playlist != nil {
+		playlist.track(cacheKey, nil)
+		return i.clientRoute(dynamicRoutePrefix + token), false, nil
 	}
 	registeredToken, registered := i.state.registerCapability(token, cacheKey, expiresAt, now, nil)
 	if !registered {

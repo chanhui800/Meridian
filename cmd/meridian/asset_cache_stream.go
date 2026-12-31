@@ -39,7 +39,7 @@ type assetCacheFillBody struct {
 
 func (c *assetCache) fillCurrentLocked(req *assetCacheRequest) bool {
 	active := c.activeNamespaces[assetCacheNamespacePrefix(req.namespace)]
-	return !c.clearing && req.epoch == c.epoch && (c.activeNamespaces == nil || active == req.namespace)
+	return !c.clearing && req.epoch == c.epoch && (c.activeNamespaces == nil || active != nil && active == req.generation && *active == req.namespace)
 }
 
 func (c *assetCache) newFillBody(site Site, req *assetCacheRequest, resp *http.Response, tracker *requestDiagnosticsTracker) (*assetCacheFillBody, string, error) {
@@ -56,16 +56,16 @@ func (c *assetCache) newFillBody(site Site, req *assetCacheRequest, resp *http.R
 	if err != nil {
 		return nil, "", err
 	}
-	if err := root.MkdirAll(filepath.Dir(req.bodyName), 0700); err != nil {
-		_ = root.Close()
-		return nil, "", err
-	}
 	tempName := req.bodyName + "." + rand.Text() + ".tmp"
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.fillCurrentLocked(req) {
 		_ = root.Close()
 		return nil, "generation_changed", nil
+	}
+	if err := root.MkdirAll(filepath.Dir(req.bodyName), 0700); err != nil {
+		_ = root.Close()
+		return nil, "", err
 	}
 	file, err := root.OpenFile(tempName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {

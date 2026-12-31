@@ -427,14 +427,16 @@ func rewriteHLSResponse(payload []byte, session *dynamicRewriteSession) ([]byte,
 	// A static media playlist can be fetched only once for a multi-hour film.
 	// Scope the reusable segment routes to that exact document and its base
 	// (including the playback query), not to the whole site or a shared intro.
-	if !session.pathTargetMode && session.base != nil {
+	if !session.pathTargetMode && session.base != nil && session.issuer.state != nil {
 		for _, line := range lines {
 			if line == "#EXT-X-ENDLIST" || line == "#EXT-X-PLAYLIST-TYPE:VOD" {
 				digest := sha256.New()
 				_, _ = io.WriteString(digest, session.base.String())
 				_, _ = digest.Write([]byte{0})
 				_, _ = digest.Write(payload)
-				session.vodScope = "\x00vod\x00" + string(digest.Sum(nil))
+				if err := session.beginVOD("vod\x00" + string(digest.Sum(nil))); err != nil {
+					return nil, err
+				}
 				break
 			}
 		}

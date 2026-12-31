@@ -214,9 +214,10 @@ func (d *DB) saveSystemSettingsLocked(settings SystemSettings) error {
 	if err := prepareClientAccessPolicySaveTx(tx, &settings); err != nil {
 		return err
 	}
-	var previousScheduleTimezone int
-	if err := tx.QueryRow("SELECT schedule_timezone_offset FROM system_settings WHERE id=1").Scan(&previousScheduleTimezone); err != nil {
+	var previousScheduleTimezone, previousResetDay int
+	if err := tx.QueryRow("SELECT schedule_timezone_offset, traffic_reset_day FROM system_settings WHERE id=1").Scan(&previousScheduleTimezone, &previousResetDay); err != nil {
 		previousScheduleTimezone = settings.ScheduleTimezone
+		previousResetDay = settings.TrafficResetDay
 	}
 	_, err = tx.Exec(`UPDATE system_settings SET ui_mode=?, ui_radius=?, traffic_billing_mode=?, traffic_reset_day=?, probe_timeout_ms=?, ping_cache_minutes=?, schedule_timezone_offset=?,
 		log_enabled=?, log_level=?, log_retention_days=?, log_write_delay_minutes=?, log_flush_threshold=?, log_batch_size=?,
@@ -235,9 +236,28 @@ func (d *DB) saveSystemSettingsLocked(settings SystemSettings) error {
 	if err != nil {
 		return err
 	}
+	now := time.Now()
 	if previousScheduleTimezone != settings.ScheduleTimezone {
-		if err := rebaseActiveNodeCyclesForTimezoneTx(tx, previousScheduleTimezone, settings.ScheduleTimezone, time.Now()); err != nil {
+		if err := rebaseActiveNodeCyclesForTimezoneTx(tx, previousScheduleTimezone, settings.ScheduleTimezone, now); err != nil {
 			return err
+		}
+	}
+	if previousResetDay != settings.TrafficResetDay {
+		if _, err := tx.Exec(`UPDATE system_settings SET site_alert_boundary_ms=NULL, site_alert_cycle_id=NULL WHERE id=1`); err != nil {
+			return err
+		}
+	} else if previousScheduleTimezone != settings.ScheduleTimezone && settings.TrafficResetDay > 0 {
+		oldLoc := timezoneLocation(previousScheduleTimezone)
+		newLoc := timezoneLocation(settings.ScheduleTimezone)
+		oldCycle := trafficCycleStart(now.In(oldLoc), settings.TrafficResetDay, oldLoc)
+		newCycle := trafficCycleStart(now.In(newLoc), settings.TrafficResetDay, newLoc)
+		if !oldCycle.IsZero() && !newCycle.IsZero() && oldCycle.UnixMilli() != newCycle.UnixMilli() {
+			oldMS, newMS := oldCycle.UnixMilli(), newCycle.UnixMilli()
+			if _, err := tx.Exec(`UPDATE system_settings SET
+				site_alert_cycle_id=CASE WHEN site_alert_boundary_ms=? THEN COALESCE(site_alert_cycle_id,?) ELSE ? END,
+				site_alert_boundary_ms=? WHERE id=1`, oldMS, oldMS, oldMS, newMS); err != nil {
+				return err
+			}
 		}
 	}
 	if err := tx.Commit(); err != nil {

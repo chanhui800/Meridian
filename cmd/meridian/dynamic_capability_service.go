@@ -597,6 +597,7 @@ func (i *dynamicCapabilityIssuer) serve(w http.ResponseWriter, r *http.Request) 
 		writeDynamicCapabilityUnavailable(w)
 		return
 	}
+	token = claims.registrationToken(token)
 	hasTemplateClaims := len(claims.Template) != 0 || len(claims.TemplateFixed) != 0
 	if claims.Kind == dynamicCapabilityKindManifest && hasTemplateClaims || hasTemplateClaims && claims.Source != dynamicDiscoverySourceDASH {
 		writeDynamicCapabilityUnavailable(w)
@@ -686,7 +687,16 @@ func (i *dynamicCapabilityIssuer) serve(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	defer rollback()
-	mainVideoDirect := i.site.MainVideoStreamMode == mainVideoStreamModeDirect && claims.Kind == dynamicCapabilityKindResource && claims.Source != dynamicDiscoverySourceHLS && claims.Source != dynamicDiscoverySourceDASH && len(claims.RequiredHeaders) == 0 && isMainVideoStreamURL(target)
+	targetBasePath := ""
+	if parsedSiteTarget, err := url.Parse(i.site.TargetURL); err == nil && parsedSiteTarget != nil {
+		targetBasePath = parsedSiteTarget.Path
+	}
+	mainVideoDirect := i.site.MainVideoStreamMode == mainVideoStreamModeDirect &&
+		claims.Kind == dynamicCapabilityKindResource &&
+		claims.Source != dynamicDiscoverySourceHLS &&
+		claims.Source != dynamicDiscoverySourceDASH &&
+		len(claims.RequiredHeaders) == 0 &&
+		isMainVideoStreamURLWithPrefixes(target, i.pathPrefix, targetBasePath)
 	if mainVideoDirect {
 		if !i.state.useCapability(token, time.Now()) {
 			writeDynamicCapabilityUnavailable(w)
@@ -803,6 +813,7 @@ func (i *dynamicCapabilityIssuer) serve(w http.ResponseWriter, r *http.Request) 
 			streamLeaseHeld:         true,
 			initialDynamicTransport: dynamicTransport,
 			capabilityRequest:       true,
+			pathPrefix:              i.pathPrefix,
 			mainVideoDirect:         i.site.MainVideoStreamMode == mainVideoStreamModeDirect,
 			database:                i.database,
 			siteID:                  i.siteID,

@@ -172,6 +172,7 @@ func billingInterfaceMatches(selected []string, label string) bool {
 // hostNICSample captures one monotonic snapshot from either the auto-discovered
 // physical NIC or an explicit administrator-selected set of NICs.
 type hostNICSample struct {
+	Counters            []nicDeviceCounter
 	InterfaceName       string
 	Interfaces          []string
 	CounterEpoch        string
@@ -186,11 +187,13 @@ func collectHostNICSample(selected []string) (hostNICSample, error) {
 	if err != nil {
 		return hostNICSample{}, err
 	}
-	label, activeIfaces, epoch, rx, tx, err := edgeCollectBillingCounters(normalized)
+	var counters []nicDeviceCounter
+	label, activeIfaces, epoch, rx, tx, err := edgeCollectBillingCounters(normalized, &counters)
 	if err != nil {
 		return hostNICSample{}, err
 	}
 	return hostNICSample{
+		Counters:      counters,
 		InterfaceName: label,
 		Interfaces:    activeIfaces,
 		CounterEpoch:  epoch,

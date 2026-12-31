@@ -86,3 +86,11 @@
 新增协议信息不改变 capability 的 URL 授权、数字地址拨号、动态连接池隔离、响应 MIME 白名单或浏览器安全响应头。媒体仍经过固定 CSP 沙箱、`nosniff` 和 `DENY`，正文按媒体契约传输；响应观察包装器仍只跟踪读取错误，不解释或放宽媒体内容。独立端口限连/TLS 顺序修复和 WebSocket 拒绝逻辑也不修改上述媒体边界。
 
 复核关联测试包括 `TestCapabilityResourceCannotRelaxBrowserIsolation`、`TestDynamicCapabilityPreservesMediaTransferFailure`、固定地址拨号与结构化响应超时测试，以及 `request_protocol_test.go` 的固定枚举、旧数据、末次失败、持久化与独立读写过滤。精确绑定新增协议测试与当前诊断源码；其余原始规则、指纹、安全理由和到期时间保持原范围。更新绑定不代表已运行或通过当前提交的 GitHub CodeQL，合并与正式发布仍需对应提交的独立扫描。
+
+## 2026-12-31 v1.11.27 源码复核
+
+本次对 `v1.11.27` 涉及已有 CodeQL 审阅记录的实现进行了逐项复核，不扩大规则例外范围，并保持既有精确指纹：
+
+- **#15 诊断 SSRF (`admin-diagnostic-egress`)**：`main.go` 仅在启动时写入规范化后的本机 `panel-health` 标记，不改变管理员诊断入口的认证、同源、DNS 全答案校验、数字地址固定拨号、云元数据拒绝与独立限流边界。
+- **#9 动态媒体响应 XSS (`isolated-dynamic-media-response`)**：`dynamic_vod.go`、`dynamic_capability_issuer.go`、`dynamic_capability_service.go`、`dynamic_rewrite_core.go`、`dynamic_runtime_state.go` 与 `dynamic_authority.go` 新增静态 HLS VOD 播放列表随机活跃时钟与共享分片预算（含临近过期自动轮换新 ID），以及直连模式下对已知站点前缀/上游挂载路径的 307 识别。所有能力资源写出仍强制重建 CSP 沙箱、`nosniff`、`DENY`，拒绝活跃 MIME 类型且隔离会话 Cookie。
+- **#10 本机健康检查 TLS 校验 (`fixed-loopback-healthcheck-tls`)**：`command_line.go` 在保留无凭据、禁重定向、固定 `/api/auth/check` 路径与独立业务 TLS 校验的前提下，支持当面板绑定到本机非回环接口并配置面板域名时，通过 `net.InterfaceAddrs()` 校验目标 IP 确属本机网卡后直连该数字 IP，仅将校验后的面板域名用于 HTTP `Host` 与 TLS `ServerName`（绝不对其发起 DNS 解析）。配套增加 `panel_health_target_test.go` 回归测试并绑定至审阅记录；原生安装器 `install.sh` 的更新助手同步收紧为严格 ASCII FQDN（字母开头 TLD）+ `--connect-to` 双重绑定。

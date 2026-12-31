@@ -43,8 +43,6 @@ function makeNodeFormHarness(node) {
     'node-port': String(node.port || 443),
     'node-address-v4': node.address_v4 || '',
     'node-address-v6': node.address_v6 || '',
-    'node-quota': String(node.traffic_quota || 0),
-    'node-reset': String(node.reset_day || 1),
     'node-priority': String(node.priority || 100),
     'node-address': node.address || '',
   };
@@ -57,6 +55,12 @@ function makeNodeFormHarness(node) {
     get() { return modalMarkup; },
     set(markup) {
       modalMarkup = String(markup);
+      for (const [, attrs] of modalMarkup.matchAll(/<input\b([^>]*)>/g)) {
+        const id = attrs.match(/\bid="([^"]+)"/)?.[1];
+        if (!['node-quota', 'node-offset', 'node-reset', 'node-calibrate-used'].includes(id)) continue;
+        element(id).value = attrs.match(/\bvalue="([^"]*)"/)?.[1] || '';
+        element(id).disabled = /\bdisabled\b/.test(attrs);
+      }
       for (const [, attrs, contents] of modalMarkup.matchAll(/<select\b([^>]*)>([\s\S]*?)<\/select>/g)) {
         const id = attrs.match(/\bid="([^"]+)"/)?.[1];
         if (!id) continue;
@@ -135,6 +139,65 @@ test('late uploads cannot apply a cancelled icon or close the replacement modal'
   assert.ok(s.isModalIntentCurrent(h.intent));
 });
 
+test('node billing preserves exact byte counters on rename and rejects an empty reset day, not zero', async () => {
+  const node = { id: 2, name: 'Sample', traffic_quota: 3 * 2 ** 30 + 21, traffic_manual_offset_bytes: -5 * 2 ** 20, reset_day: 10 };
+  const h = makeNodeFormHarness(node);
+  h.element('node-name').value = 'Renamed';
+  h.element('node-reset').value = '';
+  await h.element('node-form').onsubmit({ preventDefault() {} });
+  assert.equal(h.updates.length, 0);
+  assert.match(h.errors.at(-1), /重置日/);
+  h.element('node-reset').value = '0';
+  await h.element('node-form').onsubmit({ preventDefault() {} });
+  const { payload } = h.updates[0];
+  assert.equal(payload.reset_day, 0);
+  assert.equal(payload.traffic_quota, node.traffic_quota);
+  assert.equal(payload.traffic_manual_offset_bytes, node.traffic_manual_offset_bytes);
+});
+
+test('node updates retain the original billing cycle, including zero; old responses and new nodes omit it', async () => {
+  for (const cycle of [undefined, 0, 1800000000000]) {
+    const node = { id: 2, name: 'sample' };
+    if (cycle != null) node.cycle_started_at_ms = cycle;
+    const h = makeNodeFormHarness(node);
+    node.cycle_started_at_ms = 1800000100000;
+    await h.element('node-form').onsubmit({ preventDefault() {} });
+    const payload = h.updates[0].payload;
+    assert.equal(Object.hasOwn(payload, 'expected_cycle_start_ms'), cycle != null);
+    assert.equal(payload.expected_cycle_start_ms, cycle);
+  }
+  const h = makeNodeFormHarness({ id: 2, cycle_started_at_ms: 123 });
+  let created;
+  h.sandbox.API.createNode = async payload => { created = payload; };
+  h.sandbox.openNodeForm(null);
+  h.element('node-calibrate-used').value = '4';
+  await h.element('node-form').onsubmit({ preventDefault() {} });
+  assert.equal(Object.hasOwn(created, 'expected_cycle_start_ms'), false);
+  assert.equal(created.calibrated_used_bytes, 4 * 2 ** 30);
+});
+
+test('only previously reporting offline nodes must wait to calibrate; other fields remain editable', async () => {
+  const node = { id: 2, name: 'Sample', status: 'offline', enrolled_at_ms: 100, last_seen_at_ms: 200 };
+  const h = makeNodeFormHarness(node);
+  assert.equal(h.element('node-calibrate-used').disabled, true);
+  assert.match(h.element('modal-body').innerHTML, /恢复上报后再校准/);
+  h.element('node-calibrate-used').value = '70';
+  await h.element('node-form').onsubmit({ preventDefault() {} });
+  assert.equal(h.updates.length, 0);
+  h.element('node-calibrate-used').value = '';
+  h.element('node-quota').value = '600';
+  await h.element('node-form').onsubmit({ preventDefault() {} });
+  assert.equal(h.updates[0].payload.traffic_quota, 600 * 2 ** 30);
+  assert.equal(h.updates[0].payload.calibrated_used_bytes, undefined);
+  for (const state of [{ status: 'online' }, { last_seen_at_ms: 0 }, { enrolled_at_ms: 0, status: 'pending' }]) {
+    const current = makeNodeFormHarness({ ...node, ...state });
+    assert.equal(current.element('node-calibrate-used').disabled, false);
+    current.element('node-calibrate-used').value = '70';
+    await current.element('node-form').onsubmit({ preventDefault() {} });
+    assert.equal(current.updates[0].payload.calibrated_used_bytes, 70 * 2 ** 30);
+  }
+});
+
 test('a late icon save response cannot close a newer form', async () => {
   const h = makeIconModalHarness();
   const s = h.sandbox;
@@ -183,6 +246,32 @@ test('unavailable manual billing stays visible even when inventory loses the sel
   const form = h.element('modal-body').innerHTML;
   assert.match(form, /value="eth7" checked/);
   assert.match(form, /value="eth0"/);
+});
+
+test('route avatars preserve grapheme clusters and fall back to the same initial as the dashboard', () => {
+  let onError;
+  const fallback = { hidden: true };
+  const image = { parentElement: { querySelector: () => fallback }, addEventListener(type, fn) { if (type === 'error') onError = fn; } };
+  const list = { innerHTML: '', querySelectorAll: selector => selector === '.site-icon-image' ? [image] : [] };
+  const s = { window: {}, esc: String, document: { getElementById: id => id === 'node-site-list' ? list : null } };
+  vm.createContext(s);
+  for (const name of ['dashboard', 'sites', 'nodes']) {
+    vm.runInContext(fs.readFileSync(path.join(root, `web/static/js/pages/${name}.js`), 'utf8'), s);
+  }
+  for (const first of ['月', 'M', '🌙', '👩‍🚀', 'e\u0301', '🇨🇦']) {
+    const name = `  ${first} Theater`;
+    s.sample = { site_id: 7, site_name: name, enabled: false };
+    vm.runInContext('siteSchedulesSnapshot = { sites: [sample] }; renderSiteSchedules()', s);
+    const initial = `<span class="site-icon-fallback">${first}</span>`;
+    assert.ok(list.innerHTML.includes(initial));
+    assert.ok(s.dashboardSiteIconMarkup({ name }).includes(initial));
+  }
+  Object.assign(s.sample, { site_icon_name: 'Blue', site_icon_url: 'https://sample.invalid/blue.png' });
+  s.renderSiteSchedules();
+  assert.match(list.innerHTML, /route-site-icon.*blue\.png.*site-icon-fallback" hidden>🇨🇦/s);
+  onError();
+  assert.equal(image.hidden, true);
+  assert.equal(fallback.hidden, false);
 });
 
 test('node scheduling is a first-level page with refresh cleanup', () => {

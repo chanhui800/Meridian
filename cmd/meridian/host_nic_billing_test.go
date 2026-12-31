@@ -437,7 +437,7 @@ func TestControlNodesBillingModeConstraintMigrationPreservesChildRows(t *testing
 	}
 }
 
-func TestHostLocalProxyAttributionUsesUTCTimestamp(t *testing.T) {
+func TestHostLocalProxyAttributionUsesMillisAndLegacyLocalTime(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "host_tz.db")
 	db, err := openDB(dbPath)
 	if err != nil {
@@ -455,25 +455,28 @@ func TestHostLocalProxyAttributionUsesUTCTimestamp(t *testing.T) {
 	eventTime := cycleStart.Add(time.Hour)
 	if _, err := db.db.Exec(`INSERT INTO traffic_logs(site_id, bytes_in, bytes_out, cache_bytes_out, requests, recorded_at, recorded_at_ms)
 		VALUES(1, 1000, 50000, 5000, 10, ?, ?)`,
-		eventTime.UTC().Format("2006-01-02 15:04:05"), eventTime.UnixMilli()); err != nil {
+		trafficMinuteBucket(eventTime), eventTime.UnixMilli()); err != nil {
 		t.Fatalf("insert traffic_log: %v", err)
 	}
-	// Also test a legacy row with recorded_at_ms=0 written in UTC.
+	// The legacy writer stored server wall-clock text without a timezone.
 	legacyTime := cycleStart.Add(2 * time.Hour)
 	if _, err := db.db.Exec(`INSERT INTO traffic_logs(site_id, bytes_in, bytes_out, cache_bytes_out, requests, recorded_at, recorded_at_ms)
 		VALUES(1, 200, 10000, 0, 2, ?, 0)`,
-		legacyTime.UTC().Format("2006-01-02 15:04:05")); err != nil {
+		trafficMinuteBucket(legacyTime)); err != nil {
 		t.Fatalf("insert legacy traffic_log: %v", err)
 	}
 
-	// Pass cycleStart in UTC+8 zone so time.Local-dependent string comparison would fail.
+	// The query window uses scheduler time, independent of the server zone.
 	utcPlus8 := time.FixedZone("CST", 8*3600)
 	buckets, err := db.QueryNICMeridianProxyBuckets("host", cycleStart.In(utcPlus8).UnixMilli(), cycleStart.Add(3*time.Hour).UnixMilli(), 3600, nil)
 	if err != nil {
 		t.Fatalf("QueryNICMeridianProxyBuckets: %v", err)
 	}
-	if current, legacy := buckets[eventTime.UnixMilli()], buckets[legacyTime.UnixMilli()]; current.PayloadBytes != 51000 || current.BillableBytes != 97000 || legacy.PayloadBytes != 10200 || legacy.BillableBytes != 20400 {
-		t.Fatalf("unexpected proxy traffic around UTC+8 boundary: current=%+v legacy=%+v", current, legacy)
+	if current := buckets[eventTime.UnixMilli()]; current.PayloadBytes != 51000 || current.BillableBytes != 97000 {
+		t.Fatalf("millisecond timestamp attributed to the wrong bucket: %+v", current)
+	}
+	if legacy := buckets[legacyTime.UnixMilli()]; legacy.PayloadBytes != 10200 || legacy.BillableBytes != 20400 {
+		t.Fatalf("server wall-clock row attributed to the wrong bucket: %+v", legacy)
 	}
 }
 

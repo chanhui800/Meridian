@@ -187,6 +187,75 @@ test('NIC totals take the larger direction once per machine and retain older agg
   assert.equal(elements['dashboard-kpi-val-3'].textContent, '40 B / 60 B');
 });
 
+test('late HTTP can backfill samples but cannot drop a newly selected machine or replace its icon', async () => {
+  const { sandbox: s, elements } = makeDashboardSandbox();
+  const now = Date.now();
+  const node = { target: 'node:9', name: 'New', icon_url: '/icons/new.png' };
+  const host = { target: 'host', name: 'Host' };
+  let resolve;
+  s.API.dashboardTrends = () => new Promise(done => { resolve = done; });
+  vm.runInContext(`dashboardTrendState.scope = 'nic'; dashboardRealtimeEpoch = 'fleet'; dashboardRealtimeRevision = 8;
+    setupDashboardTrendControls()`, s);
+  const load = s.loadDashboardTrends();
+  const tick = revision => s.updateDashboardLive({
+    realtime_epoch: 'fleet', realtime_revision: revision, realtime_base_revision: revision - 1,
+    generated_at_ms: now, live_sites: [], realtime_trend: { timestamp_ms: now }, cluster_nic: { machines: [host, node] },
+  });
+  tick(9);
+  tick(10);
+  const select = elements['dashboard-trend-nic-target'];
+  select.value = node.target;
+  select.onchange();
+  resolve({ range: 'realtime', site_id: 'all', realtime_epoch: 'fleet', realtime_revision: 9,
+    realtime_points: [{ timestamp_ms: now - 2000 }], cluster_nic: { machines: [host] } });
+  await load;
+  assert.equal(select.value, node.target);
+  assert.equal(vm.runInContext('dashboardClusterNIC.machines[1].icon_url', s), node.icon_url);
+  assert.equal(s.dashboardTrendChartPoints()[0].timestamp_ms, now - 2000);
+  tick(11);
+  assert.equal(select.value, node.target);
+});
+
+test('the host icon button stays connected across saves and SSE updates refresh the accessible meter', async () => {
+  const { sandbox: s, elements } = makeDashboardSandbox();
+  const meter = makeEl('meter');
+  const name = makeEl('name');
+  const iface = makeEl('iface');
+  const card = makeEl('card', { dataset: { nicTarget: 'host' } });
+  const host = { kind: 'host', target: 'host', name: 'Sample', interface_name: 'eth0', traffic_quota: 100, traffic_used: 40, meridian_share_percent: 15 };
+  let icon, modal, writes = 0;
+  card.querySelector = selector => ({ '[data-nic-icon]': icon, '[data-nic-name]': name,
+    '.console-nic-iface': iface, '.console-nic-split-track': meter })[selector] || null;
+  elements['dashboard-nic-section'] = {
+    dataset: {},
+    set innerHTML(value) {
+      writes++;
+      if (icon) icon.isConnected = false;
+      icon = makeEl('icon', { isConnected: true, addEventListener(type, handler) { this[type] = handler; } });
+      meter.setAttribute('aria-label', value.match(/role="meter" aria-label="([^"]+)"/)[1]);
+    },
+    querySelector: selector => selector === '.console-nic-strip' ? {} : null,
+    querySelectorAll: selector => selector.includes('edit-host-icon') ? [icon] : [card],
+  };
+  s.openProviderIconQuickModal = options => { modal = options; };
+  s.isModalIntentCurrent = () => true;
+  s.API.updateHostTrafficIcon = async (icon_name, icon_url) => ({ icon_name, icon_url });
+  s.updateDashboardLive({ live_sites: [], cluster_nic: { machines: [host] } });
+  const trigger = icon;
+  trigger.click({ stopPropagation() {} });
+  await modal.onSave('Blue', '/icons/blue.png', {});
+  assert.equal(trigger.isConnected, true);
+  assert.match(trigger.innerHTML, /blue\.png/);
+  s.updateDashboardLive({ live_sites: [], cluster_nic: { machines: [{ ...host, interface_name: 'eth1', name: 'New',
+    traffic_used: 75, meridian_share_percent: 60, icon_name: 'Blue', icon_url: '/icons/blue.png' }] } });
+  assert.equal(writes, 1);
+  assert.equal(icon, trigger);
+  assert.equal(name.textContent, 'New');
+  assert.equal(iface.textContent, 'eth1');
+  assert.match(meter.getAttribute('aria-label'), /New.*60\.0%.*40\.0%/);
+  assert.equal(meter.getAttribute('aria-valuenow'), '75');
+});
+
 test('dashboard trend controls expose segmented range buttons and minute-precision custom inputs', () => {
   const source = fs.readFileSync(path.join(JS_ROOT, 'pages', 'dashboard.js'), 'utf8');
   assert.match(source, /data-trend-range=/);

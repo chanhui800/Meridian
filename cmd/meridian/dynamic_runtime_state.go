@@ -200,14 +200,14 @@ type dynamicAuthorityEntry struct {
 type dynamicCapabilityEntry struct {
 	expiresAt time.Time
 	lastUsed  time.Time
-	// Only entries published by the same static HLS playlist share this
-	// activity clock. It is protected by dynamicPlaybackState.mu.
-	playlistLastUsed *time.Time
-	token            string
-	cacheKey         string
-	pendingUses      int
-	published        bool
-	reservation      *dynamicAuthorityReservation
+	// Static playlists own one registered session and a compact list of the
+	// exact resource descriptors they reference. No per-segment URL is kept.
+	vodResources [][sha256.Size]byte
+	token        string
+	cacheKey     string
+	pendingUses  int
+	published    bool
+	reservation  *dynamicAuthorityReservation
 }
 
 type dynamicLearnedPlaybackPath struct {
@@ -315,6 +315,7 @@ type dynamicPlaybackState struct {
 	capabilities         map[[sha256.Size]byte]dynamicCapabilityEntry
 	capabilityByTarget   map[string]string
 	capabilityMemory     int64
+	vodReferences        map[[sha256.Size]byte]int
 	learnedPlaybackPaths map[string]dynamicLearnedPlaybackPath
 	newAuthorities       []time.Time
 	parseMemory          int64
@@ -510,6 +511,7 @@ type dynamicCapabilityClaims struct {
 	PreviousScheme  string                         `json:"p,omitempty"`
 	IssuedAt        int64                          `json:"i"`
 	ExpiresAt       int64                          `json:"e"`
+	Playlist        string                         `json:"p_id,omitempty"`
 	Template        []string                       `json:"x,omitempty"`
 	TemplateFixed   []string                       `json:"f,omitempty"`
 	RequiredHeaders []dynamicCapabilityHeaderClaim `json:"h,omitempty"`
@@ -731,11 +733,7 @@ func dynamicCapabilityEntryMemory(token, cacheKey string) int64 {
 }
 
 func dynamicCapabilityEntryValid(entry dynamicCapabilityEntry, now time.Time, idleExpiry time.Duration) bool {
-	lastUsed := entry.lastUsed
-	if entry.playlistLastUsed != nil && entry.playlistLastUsed.After(lastUsed) {
-		lastUsed = *entry.playlistLastUsed
-	}
-	return entry.token != "" && now.Before(entry.expiresAt) && idleExpiry > 0 && now.Before(lastUsed.Add(idleExpiry))
+	return entry.token != "" && now.Before(entry.expiresAt) && idleExpiry > 0 && now.Before(entry.lastUsed.Add(idleExpiry))
 }
 
 func (s *dynamicSiteState) deleteCapabilityLocked(key [sha256.Size]byte, entry dynamicCapabilityEntry) {
@@ -747,6 +745,7 @@ func (s *dynamicSiteState) deleteCapabilityLocked(key [sha256.Size]byte, entry d
 		delete(s.capabilityByTarget, entry.cacheKey)
 	}
 	memory := dynamicCapabilityEntryMemory(entry.token, entry.cacheKey)
+	memory += s.releaseVODResourcesLocked(entry.vodResources)
 	s.capabilityMemory -= memory
 	s.runtime.capabilityMemory -= memory
 	if s.capabilityMemory < 0 {
@@ -844,7 +843,7 @@ func (s *dynamicSiteState) registerCapability(token, cacheKey string, expiresAt,
 		delete(s.capabilityByTarget, cacheKey)
 	}
 	memory := dynamicCapabilityEntryMemory(token, cacheKey)
-	if len(s.capabilities) >= s.limits.MaxActiveCapabilities || runtime.activeCapabilities >= globalDynamicMaxActiveCapabilities || s.capabilityMemory+memory > globalDynamicMaxSiteCapabilityMemoryBytes || runtime.capabilityMemory+memory > globalDynamicMaxCapabilityMemoryBytes {
+	if len(s.capabilities)+len(s.vodReferences) >= s.limits.MaxActiveCapabilities || runtime.activeCapabilities >= globalDynamicMaxActiveCapabilities || s.capabilityMemory+memory > globalDynamicMaxSiteCapabilityMemoryBytes || runtime.capabilityMemory+memory > globalDynamicMaxCapabilityMemoryBytes {
 		return "", false
 	}
 	key := sha256.Sum256([]byte(token))
@@ -860,10 +859,10 @@ func (s *dynamicSiteState) registerCapability(token, cacheKey string, expiresAt,
 }
 
 func (s *dynamicSiteState) settleCapabilities(tokens []string, publish bool, now time.Time) bool {
-	return s.settlePlaybackCapabilities(tokens, publish, now, false)
+	return s.settlePlaybackCapabilities(tokens, publish, now, nil)
 }
 
-func (s *dynamicSiteState) settlePlaybackCapabilities(tokens []string, publish bool, now time.Time, staticPlaylist bool) bool {
+func (s *dynamicSiteState) settlePlaybackCapabilities(tokens []string, publish bool, now time.Time, vod *staticHLSPlaylist) bool {
 	if len(tokens) == 0 {
 		return true
 	}
@@ -890,11 +889,8 @@ func (s *dynamicSiteState) settlePlaybackCapabilities(tokens []string, publish b
 			valid = false
 		}
 	}
-	// Attach the clock only on a successful publication. Failed parses, rejected
-	// requests and rollbacks must never renew an existing playlist.
-	var playlistLastUsed *time.Time
-	if publish && valid && staticPlaylist {
-		playlistLastUsed = &now
+	if publish && valid && vod != nil {
+		valid = s.publishVODResourcesLocked(vod, now)
 	}
 	for key, count := range counts {
 		entry, exists := s.capabilities[key]
@@ -904,9 +900,6 @@ func (s *dynamicSiteState) settlePlaybackCapabilities(tokens []string, publish b
 		entry.pendingUses -= count
 		if publish && valid {
 			entry.published = true
-			if playlistLastUsed != nil {
-				entry.playlistLastUsed = playlistLastUsed
-			}
 			if entry.reservation != nil {
 				entry.reservation.finishLocked(true)
 				entry.reservation = nil
@@ -967,9 +960,6 @@ func (s *dynamicSiteState) useCapability(token string, now time.Time) bool {
 		return false
 	}
 	entry.lastUsed = now
-	if entry.playlistLastUsed != nil && now.After(*entry.playlistLastUsed) {
-		*entry.playlistLastUsed = now
-	}
 	s.capabilities[key] = entry
 	return true
 }

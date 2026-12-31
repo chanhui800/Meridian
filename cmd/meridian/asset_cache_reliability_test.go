@@ -335,8 +335,9 @@ func TestAssetCacheConcurrentReadWriteClearAndReconcile(t *testing.T) {
 			if i%2 != 0 {
 				body, tag = second, "b"
 			}
+			writeReq := cache.request(site, httptest.NewRequest(http.MethodGet, "https://proxy.example/file/poster.jpg", nil), target)
 			resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"image/jpeg"}, "Etag": {tag}}}
-			if err := cache.write(site, get, resp, body, time.Now()); err != nil {
+			if err := cache.write(site, writeReq, resp, body, time.Now()); err != nil {
 				return err
 			}
 		}
@@ -400,8 +401,9 @@ func TestAssetCacheConcurrentReadWriteClearAndReconcile(t *testing.T) {
 	if err := cache.clear(); err != nil {
 		t.Fatal(err)
 	}
+	finalWrite := cache.request(site, httptest.NewRequest(http.MethodGet, "https://proxy.example/file/poster.jpg", nil), target)
 	response := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"image/jpeg"}}}
-	if err := cache.write(site, get, response, first, time.Now()); err != nil {
+	if err := cache.write(site, finalWrite, response, first, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if err := cache.reconcileSizeIndex(); err != nil {

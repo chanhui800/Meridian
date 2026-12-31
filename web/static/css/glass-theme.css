@@ -3130,7 +3130,8 @@ body.console-shell .node-icon-quick-grid {
 body.console-shell .node-icon-field { display: flex; gap: 12px; align-items: center; margin: 12px 0; padding: 10px; border: 1px solid var(--console-line); border-radius: 14px; background: color-mix(in srgb, var(--console-bg) 78%, transparent); }
 body.console-shell .node-icon-preview { width: 36px; height: 36px; border-radius: 11px; display: grid; place-items: center; overflow: hidden; color: var(--console-accent); background: var(--console-card); border: 1px solid var(--console-line); }
 body.console-shell .node-icon-preview img { width: 100%; height: 100%; object-fit: cover; }
-body.console-shell :is(.node-icon-preview, .console-nic-identity, .console-nic-icon-btn, .host-traffic-icon-btn) > svg:not(.console-nic-host-placeholder) {
+body.console-shell .console-nic-identity > span[data-nic-icon]:not([hidden]) { display: inline-flex; }
+body.console-shell :is(.node-icon-preview, [data-nic-icon], .host-traffic-icon-btn) > svg:not(.console-nic-host-placeholder) {
   width: 18px;
   height: 18px;
   flex: 0 0 auto;

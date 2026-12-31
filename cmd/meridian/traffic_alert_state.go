@@ -121,7 +121,7 @@ func (d *DB) claimTelegramTrafficAlert(alert telegramTrafficAlert, now time.Time
 		WHERE EXISTS(SELECT 1 FROM control_nodes WHERE ?='node' AND id=?) OR
 			EXISTS(SELECT 1 FROM sites WHERE ?='site' AND id=?) OR
 			EXISTS(SELECT 1 FROM host_traffic_state WHERE ?='host' AND id=?)
-		ON CONFLICT(kind,resource_id,cycle_start_ms) DO NOTHING`, alert.kind, alert.id, alert.cycleStartMS, now.UnixMilli(),
+		ON CONFLICT(kind,resource_id,cycle_start_ms) DO NOTHING`, alert.kind, alert.id, alert.ledgerCycle(), now.UnixMilli(),
 		alert.kind, alert.id, alert.kind, alert.id, alert.kind, alert.id); err != nil {
 		return telegramTrafficAlertClaim{}, false, err
 	}
@@ -130,7 +130,7 @@ func (d *DB) claimTelegramTrafficAlert(alert telegramTrafficAlert, now time.Time
 		retry_attempts=MIN(retry_attempts+1,5),updated_at_ms=MAX(updated_at_ms,?)
 		WHERE kind=? AND resource_id=? AND cycle_start_ms=? AND highest_bucket<?
 			AND lease_until_ms<=? AND next_attempt_at_ms<=?`, claim.leaseID, now.Add(trafficAlertDeliveryLease).UnixMilli(),
-		now.UnixMilli(), alert.kind, alert.id, alert.cycleStartMS, alert.bucket, now.UnixMilli(), now.UnixMilli())
+		now.UnixMilli(), alert.kind, alert.id, alert.ledgerCycle(), alert.bucket, now.UnixMilli(), now.UnixMilli())
 	if err != nil {
 		return telegramTrafficAlertClaim{}, false, err
 	}
@@ -142,7 +142,7 @@ func (d *DB) claimTelegramTrafficAlert(alert telegramTrafficAlert, now time.Time
 		return telegramTrafficAlertClaim{}, false, err
 	}
 	if err := tx.QueryRow(`SELECT retry_attempts FROM telegram_traffic_alert_state
-		WHERE kind=? AND resource_id=? AND cycle_start_ms=? AND lease_id=?`, alert.kind, alert.id, alert.cycleStartMS, claim.leaseID).Scan(&claim.attempts); err != nil {
+		WHERE kind=? AND resource_id=? AND cycle_start_ms=? AND lease_id=?`, alert.kind, alert.id, alert.ledgerCycle(), claim.leaseID).Scan(&claim.attempts); err != nil {
 		if err == sql.ErrNoRows {
 			// An obsolete cycle cannot displace the actual configured cycle.
 			return telegramTrafficAlertClaim{}, false, nil
@@ -174,29 +174,52 @@ func (d *DB) retryTelegramTrafficAlert(alert telegramTrafficAlert, claim telegra
 		next_attempt_at_ms=?,updated_at_ms=MAX(updated_at_ms,?)
 		WHERE kind=? AND resource_id=? AND cycle_start_ms=? AND lease_id=?`,
 		now.Add(telegramTrafficAlertRetryDelay(claim.attempts)).UnixMilli(), now.UnixMilli(),
-		alert.kind, alert.id, alert.cycleStartMS, claim.leaseID)
+		alert.kind, alert.id, alert.ledgerCycle(), claim.leaseID)
 	return err
+}
+
+func resolveSiteAlertCycleIDFromColumns(boundaryMS int64, persistedBoundary, persistedCycle sql.NullInt64) int64 {
+	if boundaryMS > 0 && persistedBoundary.Valid && persistedBoundary.Int64 == boundaryMS && persistedCycle.Valid && persistedCycle.Int64 > 0 {
+		return persistedCycle.Int64
+	}
+	return 0
+}
+
+func (d *DB) resolveSiteAlertCycleID(boundaryMS int64) int64 {
+	if d == nil || boundaryMS <= 0 {
+		return 0
+	}
+	var persistedBoundary, persistedCycle sql.NullInt64
+	if err := d.db.QueryRow(`SELECT site_alert_boundary_ms, site_alert_cycle_id FROM system_settings WHERE id=1`).Scan(&persistedBoundary, &persistedCycle); err != nil {
+		return 0
+	}
+	return resolveSiteAlertCycleIDFromColumns(boundaryMS, persistedBoundary, persistedCycle)
 }
 
 func pruneTelegramTrafficAlertResourceTx(tx *sql.Tx, alert telegramTrafficAlert, now time.Time) error {
 	currentCycleMS := int64(0)
 	if alert.kind == "node" {
-		if err := tx.QueryRow(`SELECT COALESCE(cycle_started_at_ms,0) FROM control_nodes WHERE id=?`, alert.id).Scan(&currentCycleMS); err != nil {
+		if err := tx.QueryRow(`SELECT COALESCE(alert_cycle_id,cycle_started_at_ms,0) FROM control_nodes WHERE id=?`, alert.id).Scan(&currentCycleMS); err != nil {
 			return err
 		}
 	} else if alert.kind == "host" {
-		if err := tx.QueryRow(`SELECT COALESCE(cycle_started_at_ms,0) FROM host_traffic_state WHERE id=?`, alert.id).Scan(&currentCycleMS); err != nil {
+		if err := tx.QueryRow(`SELECT COALESCE(alert_cycle_id,cycle_started_at_ms,0) FROM host_traffic_state WHERE id=?`, alert.id).Scan(&currentCycleMS); err != nil {
 			return err
 		}
 	} else {
 		var resetDay, timezone int
-		if err := tx.QueryRow(`SELECT COALESCE(traffic_reset_day,0),COALESCE(schedule_timezone_offset,480)
-			FROM system_settings WHERE id=1`).Scan(&resetDay, &timezone); err != nil {
+		var persistedBoundary, persistedCycle sql.NullInt64
+		if err := tx.QueryRow(`SELECT COALESCE(traffic_reset_day,0),COALESCE(schedule_timezone_offset,480),
+			site_alert_boundary_ms, site_alert_cycle_id
+			FROM system_settings WHERE id=1`).Scan(&resetDay, &timezone, &persistedBoundary, &persistedCycle); err != nil {
 			return err
 		}
 		cycle := trafficCycleStart(now, resetDay, timezoneLocation(timezone))
 		if !cycle.IsZero() {
 			currentCycleMS = cycle.UnixMilli()
+			if pinned := resolveSiteAlertCycleIDFromColumns(currentCycleMS, persistedBoundary, persistedCycle); pinned > 0 {
+				currentCycleMS = pinned
+			}
 		}
 	}
 	// Pin the actual configured cycle even when reset is disabled (cycle zero),

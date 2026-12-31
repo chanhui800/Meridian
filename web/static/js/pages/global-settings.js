@@ -2,6 +2,8 @@
 let globalSettingsCache = null;
 let hostTrafficCache = null;
 let hostTrafficSaving = false;
+let hostTrafficReadGeneration = 0;
+let hostTrafficReadState = 'ready';
 let hostTrafficMutation = 0;
 let hostTrafficEditRevision = 0;
 const hostTrafficDraft = new Map();
@@ -406,6 +408,7 @@ function renderGlobalSettings() {
   if (!page) return;
   page.innerHTML = settingsPageFrame(globalSettingsSection, '全局设置', '调整统计口径、面板偏好和日志记录方式。', '<div class="console-panel settings-loading">正在读取设置…</div>');
   bindGlobalSettingsNav(page);
+  if (typeof API.getHostTraffic === 'function') hostTrafficReadState = 'loading';
   if (globalSettingsCache) paintGlobalSettings(page);
   loadGlobalSettings(page);
 }
@@ -421,21 +424,50 @@ function bindGlobalSettingsNav(root = document) {
   });
 }
 
+async function loadHostTrafficSettings(page) {
+  if (typeof API.getHostTraffic !== 'function') return;
+  const generation = ++hostTrafficReadGeneration;
+  const revision = hostTrafficMutation;
+  const host = await API.getHostTraffic().catch(() => null);
+  if (generation !== hostTrafficReadGeneration || Router.current !== 'global-settings') return;
+  if (!hostTrafficSaving && revision === hostTrafficMutation) {
+    if (host?.cycle_started_at_ms != null && hostTrafficCache?.cycle_started_at_ms != null
+      && host.cycle_started_at_ms !== hostTrafficCache.cycle_started_at_ms) {
+      // An edit to a previous period's usage cannot be rebased onto a new bill.
+      const offset = hostTrafficDraft.delete('host-traffic-offset');
+      const calibration = hostTrafficDraft.delete('host-traffic-calibrate');
+      if (offset || calibration) Toast.error('账期已更新，请重新核对本期已用量和偏移。其他修改已保留。');
+    }
+    if (host) hostTrafficCache = host;
+    hostTrafficReadState = host ? 'ready' : 'error';
+  } else if (hostTrafficReadState === 'loading') {
+    hostTrafficReadState = 'ready';
+  }
+  // The host panel has its own read generation. Saving unrelated preferences
+  // cannot cancel this read. Reapply drafts over the fresh server snapshot.
+  if (globalSettingsSection === 'system-ui' && globalSettingsCache) {
+    const panel = page.querySelector('#host-traffic-section');
+    if (!panel) paintGlobalSettings(page);
+    else {
+      const focused = document.activeElement;
+      const restoreID = focused?.closest?.('#host-traffic-section') ? focused.id : '';
+      panel.outerHTML = renderHostTrafficPanel(hostTrafficCache);
+      bindHostTrafficPanel(page);
+      if (restoreID) document.getElementById(restoreID)?.focus?.({ preventScroll: true });
+    }
+  }
+}
+
 async function loadGlobalSettings(page = document.getElementById('page-global-settings')) {
   const generation = ++globalSettingsLoadGeneration;
   const revision = globalSettingsModificationRevision;
   const editRevision = globalSettingsEditRevision;
-  const hostRevision = hostTrafficMutation;
   const hostEditRevision = hostTrafficEditRevision;
   try {
-    const [settings, hostTraffic] = await Promise.all([
-      API.getSystemSettings(),
-      typeof API.getHostTraffic === 'function' ? API.getHostTraffic().catch(() => null) : Promise.resolve(null),
-    ]);
+    const [settings] = await Promise.all([API.getSystemSettings(), loadHostTrafficSettings(page)]);
     if (generation !== globalSettingsLoadGeneration || revision !== globalSettingsModificationRevision || Router.current !== 'global-settings' || !settings || !page) return;
     captureGlobalSettingsDraft();
     globalSettingsCache = settings;
-    if (hostTraffic && !hostTrafficSaving && hostRevision === hostTrafficMutation) hostTrafficCache = hostTraffic;
     applySystemUISettings(globalSettingsCache);
     if (editRevision === globalSettingsEditRevision && hostEditRevision === hostTrafficEditRevision) paintGlobalSettings(page);
   } catch (error) {
@@ -511,6 +543,10 @@ function paintGlobalSettings(page = document.getElementById('page-global-setting
 }
 
 function renderHostTrafficPanel(h) {
+  if (hostTrafficReadState === 'error') {
+    return `<section class="console-panel settings-panel host-traffic-panel" id="host-traffic-section"><header><h2>主控本机物理网卡</h2></header>
+      <p role="alert">未能同步网卡设置。请重新读取后再保存。</p><button type="button" class="console-button" id="host-traffic-retry">重新读取</button></section>`;
+  }
   if (!h) return '';
   const used = Math.max(0, Number(h.traffic_used || 0));
   const quota = Math.max(0, Number(h.traffic_quota || 0));
@@ -521,7 +557,7 @@ function renderHostTrafficPanel(h) {
   const otherPct = used > 0 ? Math.max(0, 100 - meridianPct) : 0;
   const barMeridian = quota > 0 ? (meridianPct * (ratio / 100)) : (used > 0 ? meridianPct : 0);
   const barOther = quota > 0 ? (otherPct * (ratio / 100)) : 0;
-  const fmtBytes = typeof formatBytes === 'function' ? formatBytes : v => `${(Number(v || 0) / 1073741824).toFixed(2)} GB`;
+  const fmtBytes = typeof nodeBytes === 'function' ? nodeBytes : v => `${(Number(v || 0) / 1073741824).toFixed(2)} GiB`;
   const fmtRate = typeof formatRate === 'function' ? formatRate : v => `${fmtBytes(v)}/s`;
   const scopeLabel = h.network_scope === 'container' ? '容器' : (h.network_scope === 'host' ? '宿主机' : '自动');
   const selectedIfaces = Array.isArray(h.billing_interfaces) ? h.billing_interfaces.filter(Boolean) : [];
@@ -567,15 +603,15 @@ function renderHostTrafficPanel(h) {
     </div>
     <div class="settings-grid">
       <label class="settings-field" for="host-traffic-billing-mode"><span>计费方式</span><div><select class="form-input" id="host-traffic-billing-mode">${modeOptions.map(([v, label]) => `<option value="${v}"${mode === v ? ' selected' : ''}>${label}</option>`).join('')}</select></div><small>与 VPS 商家计费口径保持一致。</small></label>
-      <label class="settings-field" for="host-traffic-quota"><span>月度流量上限（GiB）</span><div><input class="form-input" id="host-traffic-quota" type="number" min="0" step="0.01" value="${(quota / 1073741824).toFixed(2)}"></div><small>0 为不限，超阈值自动发送通知预警。</small></label>
-      <label class="settings-field" for="host-traffic-reset-day"><span>账单重置日</span><div><input class="form-input" id="host-traffic-reset-day" type="number" min="0" max="31" value="${Number(h.reset_day == null ? 1 : h.reset_day)}"></div><small>0 为不重置，与商家出账日一致。</small></label>
-      <label class="settings-field" for="host-traffic-calibrate"><span>已用量校准（GiB）</span><div><input class="form-input" id="host-traffic-calibrate" type="number" min="0" step="0.01" placeholder="留空不改（当前 ${(used / 1073741824).toFixed(2)}）"></div><small>填商家后台已用量，保存时自动反算偏移。</small></label>
+      <label class="settings-field" for="host-traffic-quota"><span>月度流量上限（GiB）</span><div><input class="form-input" id="host-traffic-quota" type="number" min="0" step="any" value="${quota / 1073741824}"></div><small>0 为不限，超阈值自动发送通知预警。</small></label>
+      <label class="settings-field" for="host-traffic-reset-day"><span>账单重置日</span><div><input class="form-input" id="host-traffic-reset-day" type="number" required min="0" max="31" value="${Number(h.reset_day == null ? 1 : h.reset_day)}"></div><small>0 为不自动重置。更改重置日会清零本期收发和代理累计。</small></label>
+      <label class="settings-field" for="host-traffic-calibrate"><span>已用量校准（GiB）</span><div><input class="form-input" id="host-traffic-calibrate" type="number" min="0" step="any" placeholder="留空不改（当前 ${(used / 1073741824).toFixed(2)}）"></div><small>按商家用量反算偏移。十进制 GB ÷ 1.073741824 = GiB。</small></label>
     </div>
     <details class="settings-disclosure host-traffic-advanced"${selectedIfaces.length ? ' open' : ''}>
       <summary><strong>计费网卡与偏移校正</strong><span>${selectedIfaces.length ? `已选 ${esc(selectedIfaces.join(', '))}` : '自动识别物理网卡'}</span></summary>
       <div class="settings-grid">
         <label class="settings-field" for="host-traffic-iface-mode"><span>计费网卡</span><div><select class="form-input" id="host-traffic-iface-mode"><option value="auto"${selectedIfaces.length ? '' : ' selected'}>自动识别</option><option value="manual"${selectedIfaces.length ? ' selected' : ''}>手动指定</option></select></div><small>自动排除 TUN / WARP / Docker 虚拟口。</small></label>
-        <label class="settings-field" for="host-traffic-offset"><span>手动偏移（GiB）</span><div><input class="form-input" id="host-traffic-offset" type="number" step="0.01" value="${(Number(h.traffic_manual_offset_bytes || 0) / 1073741824).toFixed(2)}"></div><small>可正负；未填校准值时保留此偏移。</small></label>
+        <label class="settings-field" for="host-traffic-offset"><span>手动偏移（GiB）</span><div><input class="form-input" id="host-traffic-offset" type="number" step="any" value="${Number(h.traffic_manual_offset_bytes || 0) / 1073741824}"></div><small>可正负；未填校准值时保留此偏移。</small></label>
       </div>
       <div id="host-traffic-iface-manual" class="host-traffic-iface-box" ${selectedIfaces.length ? '' : 'hidden'}>
         <div class="nic-iface-chips">${ifaceChips}</div>
@@ -584,7 +620,7 @@ function renderHostTrafficPanel(h) {
     </details>
     <div class="settings-save-bar">
       <span class="console-muted" id="host-traffic-status" role="status" aria-live="polite">${paused ? '网卡不可用，计费暂停。请检查计费网卡。' : '独立保存 · 实时采样不影响代理连接'}</span>
-      <button type="button" class="console-button is-primary" id="host-traffic-save"${hostTrafficSaving ? ' disabled' : ''}>${hostTrafficSaving ? '保存中…' : '保存网卡设置'}</button>
+      <button type="button" class="console-button is-primary" id="host-traffic-save"${hostTrafficSaving || hostTrafficReadState !== 'ready' ? ' disabled' : ''}>${hostTrafficSaving ? '保存中…' : hostTrafficReadState === 'loading' ? '同步中…' : '保存网卡设置'}</button>
     </div>
   </section>`;
 }
@@ -592,6 +628,15 @@ function renderHostTrafficPanel(h) {
 function bindHostTrafficPanel(page) {
   const section = page?.querySelector('#host-traffic-section');
   if (!section) return;
+  const retry = section.querySelector('#host-traffic-retry');
+  if (hostTrafficReadState === 'error' && retry) {
+    retry.onclick = () => {
+      retry.disabled = true;
+      hostTrafficReadState = 'loading';
+      return loadHostTrafficSettings(page);
+    };
+    return;
+  }
   if (typeof bindNodeIconImageFallbacks === 'function') bindNodeIconImageFallbacks(section);
   // Billing is saved independently from system preferences. Reapply only keys
   // the operator edited; untouched controls can follow fresh server state.
@@ -612,6 +657,7 @@ function bindHostTrafficPanel(page) {
   });
   const iconBtn = section.querySelector('#host-traffic-icon-btn');
   if (iconBtn) {
+    iconBtn.disabled = hostTrafficReadState !== 'ready';
     iconBtn.onclick = () => {
       if (typeof openProviderIconQuickModal !== 'function') return;
       openProviderIconQuickModal({
@@ -645,18 +691,20 @@ function bindHostTrafficPanel(page) {
   const saveBtn = section.querySelector('#host-traffic-save');
   if (saveBtn) {
     saveBtn.onclick = async () => {
-      if (hostTrafficSaving || typeof API.saveHostTraffic !== 'function') return;
+      if (hostTrafficSaving || hostTrafficReadState !== 'ready' || saveBtn.isConnected === false || typeof API.saveHostTraffic !== 'function') return;
       let billingIfaces = [];
       if (modeSelect?.value === 'manual') {
         const checked = Array.from(section.querySelectorAll('input[name="host-billing-iface"]:checked')).map(el => el.value.trim()).filter(Boolean);
         const custom = String(section.querySelector('#host-traffic-iface-custom')?.value || '').split(',').map(v => v.trim()).filter(Boolean);
         billingIfaces = Array.from(new Set([...checked, ...custom]));
       }
-      const resetDayVal = Number(section.querySelector('#host-traffic-reset-day')?.value);
+      const resetDay = section.querySelector('#host-traffic-reset-day');
+      const resetDayVal = Number(resetDay.value);
       const quotaGiB = Number(section.querySelector('#host-traffic-quota')?.value || 0);
       const offsetGiB = Number(section.querySelector('#host-traffic-offset')?.value || 0);
-      if (!Number.isInteger(resetDayVal) || resetDayVal < 0 || resetDayVal > 31) {
+      if (!resetDay.value.trim() || !Number.isInteger(resetDayVal) || resetDayVal < 0 || resetDayVal > 31) {
         Toast.error('账单重置日必须为 0～31 之间的整数');
+        resetDay.focus?.();
         return;
       }
       if (!Number.isFinite(quotaGiB) || quotaGiB < 0) {
@@ -670,10 +718,13 @@ function bindHostTrafficPanel(page) {
       const payload = {
         billing_mode: section.querySelector('#host-traffic-billing-mode')?.value || 'bidirectional',
         reset_day: resetDayVal,
-        traffic_quota: Math.round(quotaGiB * 1073741824),
-        traffic_manual_offset_bytes: Math.round(offsetGiB * 1073741824),
+        traffic_quota: hostTrafficDraft.has('host-traffic-quota') ? Math.round(quotaGiB * 1073741824) : Number(hostTrafficCache.traffic_quota || 0),
+        traffic_manual_offset_bytes: hostTrafficDraft.has('host-traffic-offset') ? Math.round(offsetGiB * 1073741824) : Number(hostTrafficCache.traffic_manual_offset_bytes || 0),
         billing_interfaces: billingIfaces,
       };
+      if (hostTrafficCache.cycle_started_at_ms != null) {
+        payload.expected_cycle_start_ms = hostTrafficCache.cycle_started_at_ms;
+      }
       const calRaw = String(section.querySelector('#host-traffic-calibrate')?.value || '').trim();
       if (calRaw !== '') {
         const calGiB = Number(calRaw);
@@ -707,7 +758,7 @@ function bindHostTrafficPanel(page) {
       } finally {
         hostTrafficSaving = false;
         const activeBtn = document.getElementById('host-traffic-save');
-        if (activeBtn) { activeBtn.disabled = false; activeBtn.textContent = '保存网卡设置'; }
+        if (activeBtn && hostTrafficReadState === 'ready') { activeBtn.disabled = false; activeBtn.textContent = '保存网卡设置'; }
       }
     };
   }
