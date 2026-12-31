@@ -101,11 +101,12 @@ func TestManualBillingMissingAndPartiallyAvailableInterfaces(t *testing.T) {
 		}
 		return 0, errors.New("missing counter")
 	}
-	label, active, missingEpoch, rx, tx, err := edgeReadBillingCounters([]string{"renamed", "eth2"}, read)
+	var counters []nicDeviceCounter
+	label, active, missingEpoch, rx, tx, err := edgeReadBillingCounters([]string{"renamed", "eth2"}, read, &counters)
 	if err != nil || label != nicUnavailable || len(active) != 0 || rx != 0 || tx != 0 {
 		t.Fatalf("missing selection: label=%q active=%v rx=%d tx=%d err=%v", label, active, rx, tx, err)
 	}
-	label, active, epoch, rx, tx, err := edgeReadBillingCounters([]string{"eth1", "eth2", "renamed"}, read)
+	label, active, epoch, rx, tx, err := edgeReadBillingCounters([]string{"eth1", "eth2", "renamed"}, read, &counters)
 	if err != nil || label != "eth1" || len(active) != 1 || active[0] != "eth1" || rx != 30 || tx != 30 || epoch == missingEpoch {
 		t.Fatalf("partial selection: label=%q active=%v rx=%d tx=%d err=%v", label, active, rx, tx, err)
 	}

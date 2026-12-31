@@ -133,11 +133,6 @@ func main() {
 	if err := db.MigrateControlNodesToSinglePort(port, time.Now()); err != nil {
 		log.Fatalf("migrate node ports: %v", err)
 	}
-	if marker := panelPortMarkerPath(dbPath); marker != "" {
-		if err := writePrivateFileAtomic(marker, []byte(strconv.Itoa(port)+"\n")); err != nil {
-			log.Fatalf("write panel port marker: %v", err)
-		}
-	}
 	addr, err := panelListenAddress(os.Getenv("PANEL_BIND_ADDR"), port)
 	if err != nil {
 		log.Fatalf("invalid panel listen address: %v", err)
@@ -389,6 +384,9 @@ func main() {
 		log.Printf("panel %s listener unavailable on %s: %v", failure.spec.network, failure.spec.address, failure.err)
 	}
 	panelListeners = limitListeners(panelListeners, maxIngressConnections)
+	if err := writePanelHealthMarkers(dbPath, panelBindHost, panelHost, port); err != nil {
+		log.Fatalf("write panel health markers: %v", err)
+	}
 	if panelTLSEnabled {
 		for i, listener := range panelListeners {
 			panelListeners[i] = tls.NewListener(listener, panelTLSConfig)

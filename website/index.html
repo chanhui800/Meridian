@@ -333,7 +333,7 @@ curl -fsSL https://github.com/chanhui800/Meridian/releases/latest/download/insta
             <h3>四项核心 KPI 口径</h3>
             <ul>
               <li><strong>运行站点</strong>：已启用并处于活跃监听状态的站点比例。</li>
-              <li><strong>已用流量</strong>：支持在<strong>代理流量</strong>与<strong>整机网卡</strong>双口径间切换，按配置的计费方向与重置日汇总本周期用量。</li>
+              <li><strong>已用流量</strong>：按全局计费方向与重置日汇总本周期的站点代理用量。切换趋势图口径不会改变这个数值，整机用量请看「物理网卡账单」。</li>
               <li><strong>本月请求</strong>：按调度时区自然月统计 Controller 与 Agent 总请求，不随图表范围变化。</li>
               <li><strong>当前下载 / 上传</strong>：2 秒轻量采样通过 SSE 就地刷新，实时反映瞬时带宽；页面切至后台或打开弹窗编辑时自动暂停轮询，恢复可见后立即同步。</li>
             </ul>
@@ -413,7 +413,7 @@ curl -fsSL https://github.com/chanhui800/Meridian/releases/latest/download/insta
             <h3>主视频流与播放改写</h3>
             <ul>
               <li>普通 API、PlaybackInfo、HLS / DASH、字幕、图片与 WebSocket 默认经 Meridian 反代并自动改写。</li>
-              <li>主视频流可选<strong>反代</strong>或<strong>直连（307）</strong>：选择直连时仅在上游返回合法公网 30x（如网盘 / CDN 地址）时交给播放器直连，始终拒绝私网与回环目标。</li>
+              <li>主视频流可选<strong>反代</strong>或<strong>直连（307）</strong>。直连优先使用上游返回的有效跳转地址，新发现的目标须通过公网校验。源站直接返回视频、普通错误或连接失败时，播放器会收到原播放线路地址。被策略拒绝的跳转仍可能报错。若播放器无法访问原播放线路，请选择反代。</li>
               <li>客户端 UA <strong>默认原样透传</strong>，不内置任何伪装 UA；需要固定 UA 时可在高级策略中选择“自定义”。</li>
             </ul>
           </article>
@@ -421,7 +421,7 @@ curl -fsSL https://github.com/chanhui800/Meridian/releases/latest/download/insta
             <h3>缓存、限速、额度与保号</h3>
             <ul>
               <li><strong>静态资源缓存</strong>：仅缓存图片、CSS、JS、字体与 WASM；视频、音频、Range 与私有响应永不缓存。</li>
-              <li><strong>额度与限速</strong>：支持按 GB 设置周期流量上限及单连接下行限速（Mbps，不影响上传）。</li>
+              <li><strong>额度与限速</strong>：支持按 GiB 设置周期流量上限及单连接下行限速（Mbps，不影响上传）。</li>
               <li><strong>保号周期与固定请求头</strong>：支持 1–3650 天保号倒计时与到期前 7 天提醒；主回源固定请求头使用 <code>UPSTREAM_HEADER_KEY</code> 加密存储且绝不回显。</li>
             </ul>
           </article>
@@ -629,7 +629,7 @@ curl -fsSL https://github.com/chanhui800/Meridian/releases/latest/download/insta
             <h4>多网卡指定与一键校准</h4>
             <ul>
               <li><strong>手动多网卡</strong>：每个节点（及主控本机）默认自动探测物理主网卡，也可手动指定最多 8 张物理网卡（自动过滤免费内网回环、隧道与虚拟网桥），并通过固定长度摘要维护 <code>CounterEpoch</code>。</li>
-              <li><strong>商家后台一键校准</strong>：在编辑节点或主控本机设置中填入 VPS 商家面板显示的当前已用 GB，系统自动反算校准偏移，无需重置网卡硬件计数器，立即对齐账单。</li>
+              <li><strong>商家后台一键校准</strong>：在编辑节点或主控本机设置中按 GiB 填入当前已用量，系统会反算偏移，无需重置网卡硬件计数器。商家使用十进制 GB 时，先除以 1.073741824。例如，100 GB 约为 93.13 GiB。</li>
               <li><strong>整机归因拆分</strong>：同步对比物理网卡总量与 Meridian 代理流量，清晰区分 Meridian 与服务器上其他代理/业务的流量占比。</li>
             </ul>
           </article>

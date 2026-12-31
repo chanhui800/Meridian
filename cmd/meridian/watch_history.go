@@ -2087,6 +2087,17 @@ func (d *DB) writeWatchHistoryBatch(batch []watchHistoryEvent) (int, error) {
 		}
 		completed := sqliteBool(watchHistoryCompleted(event.PositionTicks, event.RunTimeTicks))
 		startedAtMS := event.ObservedAtMS
+		ownLastSeenMS := existingLastSeenMS
+		var legacyRows []watchMergeRow
+		if event.PlaySessionID != "" {
+			legacyRows, err = activeWatchAliases(tx, mediaItemID, event)
+			if err != nil {
+				return 0, err
+			}
+			for _, alias := range legacyRows {
+				existingLastSeenMS = max(existingLastSeenMS, alias.last)
+			}
+		}
 		steps := timelines[key]
 		if len(steps) > 1 {
 			sort.SliceStable(steps, func(i, j int) bool {
@@ -2096,12 +2107,17 @@ func (d *DB) writeWatchHistoryBatch(batch []watchHistoryEvent) (int, error) {
 		batchWatchedDelta := int64(0)
 		var cutoffs []watchDayCutoff
 		loc := timezoneLocation(d.currentSystemSettings().ScheduleTimezone)
+		if existingRow && ownLastSeenMS > 0 && existingLastSeenMS > ownLastSeenMS {
+			if cut, ok := watchCutoff(ownLastSeenMS, existingLastSeenMS, 0, max(int64(0), existingWatchedMS), loc); ok {
+				cutoffs = append(cutoffs, cut)
+			}
+		}
 		allPaused := len(steps) > 0
 		advanced := false
 		if len(steps) > 0 {
 			runningLastSeen := existingLastSeenMS
 			startIdx := 0
-			if !existingRow {
+			if !existingRow && len(legacyRows)==0 {
 				runningLastSeen = steps[0].ObservedAtMS
 				if !steps[0].IsPaused {
 					allPaused = false
@@ -2131,44 +2147,11 @@ func (d *DB) writeWatchHistoryBatch(batch []watchHistoryEvent) (int, error) {
 		if event.firstObservedAtMS > 0 && event.firstObservedAtMS < startedAtMS {
 			startedAtMS = event.firstObservedAtMS
 		}
-		if event.PlaySessionID != "" {
-			// A prior Agent binary (before stable watch-history digest keys or
-			// Controller canonicalization) may have inserted an active row for
-			// the exact same (site_id, media_item_id, play_session_id) under a
-			// different session_hash. Carry over its earliest started_at_ms and
-			// remove the stale duplicate active rows within the live window so
-			// upgrading an Agent mid-playback never leaves two concurrent
-			// "now watching" cards, while never resurrecting a pending stop or
-			// destroying old historical rows.
-			activeFloorMS := event.ObservedAtMS - watchHistoryActiveWindow.Milliseconds()
-			if activeFloorMS < 0 {
-				activeFloorMS = 0
-			}
-			var legacyStarted, legacyWatched sql.NullInt64
-			if err := tx.QueryRow(`SELECT MIN(started_at_ms), SUM(CASE WHEN watched_ms>0 THEN watched_ms ELSE 0 END) FROM watch_sessions
-				WHERE site_id=? AND media_item_id=? AND play_session_id=? AND session_hash<>?
-					AND stopped_at_ms=0 AND completed=0
-					AND (client_stop_requested_at_ms=0 OR client_stop_requested_at_ms<?)
-					AND last_seen_at_ms>=? AND last_seen_at_ms<=?`,
-				event.SiteID, mediaItemID, event.PlaySessionID, event.SessionHash,
-				event.ObservedAtMS, activeFloorMS, event.ObservedAtMS).Scan(&legacyStarted, &legacyWatched); err != nil {
-				return 0, err
-			}
-			if legacyStarted.Valid && legacyStarted.Int64 > 0 && legacyStarted.Int64 < startedAtMS {
-				startedAtMS = legacyStarted.Int64
-			}
-			if legacyWatched.Valid && legacyWatched.Int64 > 0 {
-				initialWatchedMS += legacyWatched.Int64
-			}
-			if _, err := tx.Exec(`DELETE FROM watch_sessions
-				WHERE site_id=? AND media_item_id=? AND play_session_id=? AND session_hash<>?
-					AND stopped_at_ms=0 AND completed=0
-					AND (client_stop_requested_at_ms=0 OR client_stop_requested_at_ms<?)
-					AND last_seen_at_ms>=? AND last_seen_at_ms<=?`,
-				event.SiteID, mediaItemID, event.PlaySessionID, event.SessionHash,
-				event.ObservedAtMS, activeFloorMS, event.ObservedAtMS); err != nil {
-				return 0, err
-			}
+		for _, row := range legacyRows {
+				if row.start > 0 && row.start < startedAtMS {
+					startedAtMS = row.start
+				}
+				initialWatchedMS = saturatingAddInt64(initialWatchedMS, row.total)
 		}
 		insertWatchedMS := initialWatchedMS
 		// Zero is reserved for pre-incremental legacy rows. A new session
@@ -2216,14 +2199,20 @@ func (d *DB) writeWatchHistoryBatch(batch []watchHistoryEvent) (int, error) {
 		if err != nil {
 			return 0, err
 		}
-		if len(cutoffs) > 0 {
+		if len(cutoffs) > 0 || len(legacyRows) > 0 {
 			var sessionID int64
 			if err := tx.QueryRow(`SELECT id FROM watch_sessions WHERE site_id=? AND session_hash=?`, event.SiteID, event.SessionHash).Scan(&sessionID); err != nil {
 				return 0, err
 			}
 			for _, cut := range cutoffs {
-				cut.beforeMS += initialWatchedMS - batchWatchedDelta
+
 				if err := storeWatchCutoff(tx, sessionID, cut); err != nil {
+					return 0, err
+				}
+			}
+			if len(legacyRows) > 0 {
+				own := watchMergeRow{id: sessionID, total: max(int64(0), existingWatchedMS) + batchWatchedDelta, last: max(existingLastSeenMS, event.ObservedAtMS)}
+				if err := mergeWatchAliases(tx, own, legacyRows, loc); err != nil {
 					return 0, err
 				}
 			}

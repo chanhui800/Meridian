@@ -145,7 +145,7 @@ func edgeCounterEpoch(interfaceName string) string {
 	return windowsBootTimestampID() + ":" + interfaceName
 }
 
-func edgeCollectBillingCounters(selected []string) (label string, active []string, epoch string, rxBytes, txBytes int64, err error) {
+func edgeCollectBillingCounters(selected []string, _ *[]nicDeviceCounter) (label string, active []string, epoch string, rxBytes, txBytes int64, err error) {
 	// The Windows source exposes an aggregate only. Never treat it as a
 	// reading of an explicitly selected subset of adapters.
 	if len(selected) != 0 {

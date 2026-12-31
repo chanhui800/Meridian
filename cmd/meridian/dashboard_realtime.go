@@ -596,12 +596,10 @@ func (pm *ProxyManager) applyRealtimeNICOverlay(point *dashboardTrendPoint, snap
 			cursor := dashboardNICCursor{sample: cur, advancedAtMS: point.TimestampMS, mode: m.BillingMode}
 			last, known := prev[m.Target]
 			old := last.sample
-			if known && old.InterfaceName == cur.InterfaceName && old.CounterEpoch == cur.CounterEpoch && old.SessionID == cur.SessionID {
+			if known && old.SessionID == cur.SessionID {
 				if !newerNICSample(cur, old) {
 					cursor = last
-				} else {
-					rx := max(int64(0), cur.RXBytes-old.RXBytes)
-					tx := max(int64(0), cur.TXBytes-old.TXBytes)
+				} else if rx, tx, comparable := cur.reading().delta(old.reading()); comparable {
 					// Divide short gaps over exactly the ticks observed since the previous advance.
 					var prior []*dashboardTrendPoint
 					if (rx > 0 || tx > 0) && last.mode == m.BillingMode && point.TimestampMS-last.advancedAtMS <= hostNICRateStaleWindow.Milliseconds() {

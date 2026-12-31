@@ -125,3 +125,67 @@ func TestNodeIconBackupRestoreAndCleanup(t *testing.T) {
 		t.Fatal("rollback deleted pre-existing icon", err)
 	}
 }
+
+func TestLegacyMissingIconFallsBackAndBackupCanBeExported(t *testing.T) {
+	app := newTestApp(t)
+	app.dbPath = app.db.dbPath
+	if _, err := app.db.db.Exec(`INSERT INTO users(username,password_hash) VALUES('fixture','synthetic')`); err != nil {
+		t.Fatal(err)
+	}
+	src := uploadTestNodeIcon(t, app, "fixture")
+	if _, err := app.db.UpdateHostTrafficIcon("sample", src, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	const phrase = "synthetic-legacy-input"
+	if _, err := app.db.db.Exec(`PRAGMA user_version=69`); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := app.buildBackup(phrase, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := openBackup(raw, phrase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest, entries, err := parseBackupArchive(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest.DatabaseSchemaVersion = 69
+	entry := backupIconPrefix + filepath.Base(src)
+	delete(entries, entry)
+	manifest.Files = []string{backupDatabaseEntry}
+	target := filepath.Join(t.TempDir(), "target.db")
+	dest, err := openDB(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	panel, err := readBackupPanelSettings(dest.db)
+	dest.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writeRestorePending(target, manifest, entries, jwtSecret, app.pm.upstreamHeaderKey, panel, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := applyPendingRestore(target); err != nil {
+		t.Fatal(err)
+	}
+	newDB, err := openDB(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer newDB.Close()
+	if err := finalizeAppliedRestore(target); err != nil {
+		t.Fatal(err)
+	}
+	state, err := newDB.GetHostTrafficState(time.Now())
+	if err != nil || state.IconURL != "" || state.IconName != "" {
+		t.Fatal("dangling legacy reference", err)
+	}
+	after := &App{db: newDB, dbPath: target, pm: NewProxyManager(newDB, bytes.Repeat([]byte{1}, 32))}
+	if _, err := after.buildBackup(phrase, false); err != nil {
+		t.Fatal("re-export failed", err)
+	}
+}

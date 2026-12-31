@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -220,18 +221,30 @@ func TestStaticHLSPlaybackActivityAndExpiry(t *testing.T) {
 		t.Fatal("missing playback route")
 	}
 	state := rt.bundle.manager.proxies[local].dynamicState
+	registration := func(path string) string {
+		t.Helper()
+		token := strings.TrimPrefix(path, dynamicRoutePrefix)
+		claims, err := openDynamicCapability(rt.bundle.manager.dynamicRouteKey, token)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return claims.registrationToken(token)
+	}
 	start := time.Now()
 	for n, path := range active {
 		now := start.Add(time.Duration(n) * 10 * time.Second)
-		token := strings.TrimPrefix(path, dynamicRoutePrefix)
+		token := registration(path)
 		if !state.hasCapability(token, now) || !state.useCapability(token, now) {
 			t.Fatalf("segment %d failed at %v during continuous playback", n, now.Sub(start))
 		}
 	}
-	if state.hasCapability(strings.TrimPrefix(idle[segments-1], dynamicRoutePrefix), start.Add(8000*time.Second)) {
+	if state.hasCapability(registration(idle[segments-1]), start.Add(8000*time.Second)) {
 		t.Fatal("playing a different session refreshed the idle playlist")
 	}
-	first := strings.TrimPrefix(active[0], dynamicRoutePrefix)
+	if got := fetch(idle[0]); got.Code != http.StatusNotFound {
+		t.Fatalf("idle playlist still served after pruning: %d", got.Code)
+	}
+	first := registration(active[0])
 	for hour := 3; hour < 24; hour++ {
 		if !state.useCapability(first, start.Add(time.Duration(hour)*time.Hour)) {
 			t.Fatalf("active playlist expired after %d hours", hour)
@@ -239,5 +252,122 @@ func TestStaticHLSPlaybackActivityAndExpiry(t *testing.T) {
 	}
 	if state.hasCapability(first, start.Add(24*time.Hour)) {
 		t.Fatal("playback activity extended the absolute expiry")
+	}
+	if state.runtime.activeCapabilities != 0 || state.runtime.capabilityMemory != 0 || len(state.vodReferences) != 0 {
+		t.Fatal("expired VOD playlists retained resources")
+	}
+}
+
+func TestStaticHLSRepeatedStartsShareResourceBudget(t *testing.T) {
+	const segments, sessions = 800, 21
+	rt, _, fetch := newPlaybackReloadFixture(t, vodOrigin(segments))
+	var first []string
+	for i := range sessions {
+		paths := vodSegmentRoutes(t, fetch(fmt.Sprintf("/Videos/1/stream.m3u8?PlaySessionId=run-%d", i)), segments)
+		if i == 0 {
+			first = paths
+		}
+		if got := fetch(paths[i]); got.Code != http.StatusOK || got.Body.String() != "clip" {
+			t.Fatalf("start %d: segment status=%d", i+1, got.Code)
+		}
+	}
+	if got := fetch(first[segments-1]); got.Code != http.StatusOK {
+		t.Fatalf("later starts evicted the first playlist: status=%d", got.Code)
+	}
+	budget := rt.bundle.manager.dynamicRuntime
+	if budget.activeCapabilities != segments+sessions {
+		t.Fatalf("got %d slots for %d distinct segments and %d sessions", budget.activeCapabilities, segments, sessions)
+	}
+}
+
+func TestStaticHLSResourceLimitRollsBackWholePlaylist(t *testing.T) {
+	rt, _, fetch := newPlaybackReloadFixture(t, vodOrigin(4))
+	local, _ := rt.bundle.localSiteIDForCentral(101)
+	state := rt.bundle.manager.proxies[local].dynamicState
+	state.limits.MaxActiveCapabilities = 5
+	old := vodSegmentRoutes(t, fetch("/Videos/1/stream.m3u8"), 4)
+	memory := state.runtime.capabilityMemory
+	// Expanding the budget by one allows a new provisional registration,
+	// but not four more distinct resources.
+	state.limits.MaxActiveCapabilities++
+	if got := fetch("/Videos/2/stream.m3u8"); got.Code != http.StatusServiceUnavailable {
+		t.Fatalf("distinct resources passed the site limit: %d", got.Code)
+	}
+	if state.runtime.activeCapabilities != 5 || state.runtime.capabilityMemory != memory {
+		t.Fatal("capacity failure left a partial playlist")
+	}
+	if got := fetch(old[3]); got.Code != http.StatusOK {
+		t.Fatalf("admission failure damaged existing playback: %d", got.Code)
+	}
+}
+
+func TestAgentFailoverAndCacheAcrossRouteChanges(t *testing.T) {
+	var primaryWrites, backupWrites atomic.Int32
+	rt, config, get := newPlaybackReloadFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			primaryWrites.Add(1)
+		}
+		w.WriteHeader(http.StatusBadGateway)
+	})
+	backup := func(label string) string {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				backupWrites.Add(1)
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			w.Header().Set("Content-Type", "image/jpeg")
+			_, _ = io.WriteString(w, label)
+		}))
+		t.Cleanup(srv.Close)
+		return srv.URL
+	}
+	configure := func(url string) {
+		t.Helper()
+		encoded, err := json.Marshal([]string{url})
+		if err != nil {
+			t.Fatal(err)
+		}
+		config.Routes[0].FailoverTargets = string(encoded)
+		config.Routes[0].Site.FailoverTargetList = []string{url}
+		applyPlaybackRoutes(t, rt, config)
+		rt.drainWG.Wait()
+	}
+	progress := func() int {
+		w := httptest.NewRecorder()
+		rt.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "https://"+playbackReloadHost+"/Sessions/Playing/Progress", strings.NewReader(`{"PositionTicks":12345}`)))
+		return w.Code
+	}
+	configure(backup("original"))
+	if get("/System/Info").Code != http.StatusOK || progress() != http.StatusNoContent {
+		t.Fatal("failed to establish the initial backup route")
+	}
+	const poster = "/web/poster.jpg"
+	if got := get(poster); got.Body.String() != "original" || got.Header().Get("X-Meridian-Cache") != "MISS" {
+		t.Fatal("initial poster was not filled through the backup")
+	}
+	sibling := reviewRoute(202, "sibling.example.test", config.Routes[0].TargetURL)
+	sibling.Site.ListenPort = -202
+	config.Routes = append(config.Routes, sibling)
+	applyPlaybackRoutes(t, rt, config)
+	rt.drainWG.Wait()
+	if code := progress(); code != http.StatusNoContent || primaryWrites.Load() != 0 || backupWrites.Load() != 2 {
+		t.Fatalf("progress after sibling update: status=%d primary=%d backup=%d", code, primaryWrites.Load(), backupWrites.Load())
+	}
+	if got := get(poster); got.Header().Get("X-Meridian-Cache") != "HIT" {
+		t.Fatal("unrelated update dropped a valid cached poster")
+	}
+	config.Routes[0].Site.AssetCacheTTLSec++
+	applyPlaybackRoutes(t, rt, config)
+	rt.drainWG.Wait()
+	if code := progress(); code != http.StatusNoContent || primaryWrites.Load() != 0 || backupWrites.Load() != 3 {
+		t.Fatalf("cache settings reset the active line: status=%d primary=%d backup=%d", code, primaryWrites.Load(), backupWrites.Load())
+	}
+	if got := get(poster); got.Body.String() != "original" || got.Header().Get("X-Meridian-Cache") != "MISS" {
+		t.Fatal("TTL update did not refill the cache")
+	}
+	configure(backup("replacement"))
+	if got := get(poster); got.Body.String() != "replacement" || got.Header().Get("X-Meridian-Cache") != "MISS" {
+		t.Fatal("backup change did not replace the cached poster")
 	}
 }

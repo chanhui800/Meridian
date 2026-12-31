@@ -55,11 +55,15 @@ test('ingress payload clears stale host for port mode and preserves it otherwise
 });
 
 test('new-site ingress defaults follow backend host-only capability', () => {
-  const { defaultIngressMode } = loadHelpers();
+  const { defaultIngressMode, normalizeSiteCapabilities } = loadHelpers();
   assert.equal(defaultIngressMode({ host_only_available: true, domain_prefix_available: true, panel_tls_enabled: true }), 'host');
   assert.equal(defaultIngressMode({ host_only_available: false }), 'port');
 	assert.equal(defaultIngressMode({ host_only_available: true, domain_prefix_available: true, panel_tls_enabled: false }), 'port');
 	assert.equal(defaultIngressMode({ host_only_available: true, domain_prefix_available: false, panel_tls_enabled: true }), 'port');
+  assert.equal(defaultIngressMode(normalizeSiteCapabilities({ host_only_available: true, domain_prefix_available: true, panel_tls_enabled: false, trusted_proxy_configured: true })), 'host');
+  assert.equal(defaultIngressMode(normalizeSiteCapabilities({ host_only_available: true, domain_prefix_available: false, panel_tls_enabled: false, trusted_proxy_configured: true })), 'host');
+  assert.equal(defaultIngressMode(normalizeSiteCapabilities({ host_only_available: true, domain_prefix_available: false, panel_tls_enabled: false, panel_bind_loopback: true })), 'host');
+  assert.equal(defaultIngressMode(normalizeSiteCapabilities({ host_only_available: false, domain_prefix_available: true, panel_tls_enabled: false, trusted_proxy_configured: true })), 'port');
   assert.equal(defaultIngressMode(undefined), 'host');
 });
 
@@ -431,8 +435,181 @@ test('site modal always loads deployment capabilities for create and edit flows'
 	assert.doesNotMatch(modalSource, /id="m-port"[^>]*\srequired(?:\s|>)/);
 	assert.match(modalSource, /portInput\.required = state\.requireListenPort/);
 	assert.match(modalSource, /panelTLSReady = siteCapabilities\.panel_tls_enabled === true/);
+	assert.match(modalSource, /externalProxyReady = siteCapabilities\.trusted_proxy_configured === true/);
 	assert.match(modalSource, /PANEL_ROUTE_DOMAIN/);
 	assert.match(modalSource, /TLS .*\u8bc1\u4e66/);
+});
+
+test('external-proxy mode with tls_enabled=0 enables host ingress in site modal (Issue #111)', async () => {
+	const sandbox = loadHelpers();
+	const elements = new Map();
+	const makeEl = (id, initial = {}) => {
+		const el = {
+			id,
+			value: '',
+			checked: false,
+			disabled: false,
+			hidden: false,
+			required: false,
+			textContent: '',
+			innerHTML: '',
+			dataset: {},
+			style: {},
+			classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+			addEventListener() {},
+			querySelector() { return null; },
+			querySelectorAll() { return []; },
+			focus() {},
+			...initial,
+		};
+		elements.set(id, el);
+		return el;
+	};
+	const parseModalMarkup = html => {
+		const hostOptionMatch = html.match(/<option value="host"([^>]*)>/);
+		const publicHostMatch = html.match(/<input[^>]*id="m-public-host"[^>]*>/);
+		const routePrefixMatch = html.match(/<input[^>]*id="m-route-prefix"[^>]*>/);
+		return {
+			hostDisabled: Boolean(hostOptionMatch && /\bdisabled\b/.test(hostOptionMatch[1])),
+			publicHostType: publicHostMatch ? (publicHostMatch[0].match(/type="([^"]+)"/) || [])[1] : '',
+			routePrefixType: routePrefixMatch ? (routePrefixMatch[0].match(/type="([^"]+)"/) || [])[1] : '',
+		};
+	};
+	const modalBody = makeEl('modal-body');
+	const modalTitle = makeEl('modal-title');
+	const modalFooter = makeEl('modal-footer');
+	const modal = makeEl('modal');
+	const modalOverlay = makeEl('modal-overlay');
+	const registerFormControls = () => {
+		for (const id of [
+			'm-name', 'm-upstream-mode', 'm-upstream-mode-help', 'm-fixed-upstream-fields',
+			'm-primary-line-name', 'm-target-address', 'm-target-port', 'm-target',
+			'm-failover-lines', 'm-add-failover-line', 'm-test-all-lines',
+			'm-ingress-mode', 'm-ingress-path-option', 'm-ingress-warning',
+			'm-port-group', 'm-port', 'm-port-label', 'm-port-help',
+			'm-public-host-group', 'm-public-host', 'm-route-prefix',
+			'm-path-prefix-group', 'm-path-prefix',
+			'm-ua', 'm-custom-ua-group', 'm-custom-ua', 'm-custom-client', 'm-custom-version',
+			'm-client-ip-mode', 'm-main-video-mode', 'm-watch-history',
+			'm-fixed-video-policy', 'm-fixed-cache-policy', 'm-fixed-retention-policy', 'm-fixed-upstream-headers',
+			'm-asset-cache', 'm-cache-ttl', 'm-cache-max', 'm-cache-rules',
+			'm-account-retention-days', 'm-add-upstream-header', 'm-upstream-headers',
+			'm-quota', 'm-speed', 'm-submit', 'm-site-form-columns',
+		]) {
+			makeEl(id);
+		}
+	};
+	sandbox.document = {
+		getElementById(id) { return elements.get(id) || makeEl(id); },
+		querySelectorAll() { return []; },
+	};
+	sandbox.beginModalIntent = () => ({ generation: 1 });
+	sandbox.isModalIntentCurrent = () => true;
+	sandbox.openModal = () => {};
+	sandbox.closeModal = () => {};
+	sandbox.Toast = { error() {}, success() {} };
+	sandbox.API = {
+		async ingressCapabilities() {
+			return {
+				host_only_available: true,
+				domain_prefix_available: false,
+				route_domain: '',
+				panel_tls_enabled: false,
+				trusted_proxy_configured: true,
+				upstream_headers_available: true,
+				max_playback_addresses: 128,
+			};
+		},
+	};
+	registerFormControls();
+	await sandbox.showSiteModal(null);
+	const withoutRouteDomain = parseModalMarkup(modalBody.innerHTML);
+	assert.equal(withoutRouteDomain.hostDisabled, false, 'external-proxy mode without TLS must enable host ingress');
+	assert.equal(withoutRouteDomain.publicHostType, 'text', 'without route_domain, user can enter full site.example.com');
+	assert.equal(withoutRouteDomain.routePrefixType, 'hidden');
+	assert.equal(elements.get('m-ingress-mode').value, 'host');
+
+	sandbox.API.ingressCapabilities = async () => ({
+		host_only_available: true,
+		domain_prefix_available: true,
+		route_domain: 'example.com',
+		panel_tls_enabled: false,
+		trusted_proxy_configured: true,
+		upstream_headers_available: true,
+		max_playback_addresses: 128,
+	});
+	registerFormControls();
+	await sandbox.showSiteModal(null);
+	const withRouteDomain = parseModalMarkup(modalBody.innerHTML);
+	assert.equal(withRouteDomain.hostDisabled, false, 'external-proxy mode with route_domain must enable host ingress');
+	assert.equal(withRouteDomain.routePrefixType, 'text');
+	assert.equal(withRouteDomain.publicHostType, 'hidden');
+	assert.equal(elements.get('m-ingress-mode').value, 'host');
+
+	sandbox.API.ingressCapabilities = async () => ({
+		host_only_available: true,
+		domain_prefix_available: false,
+		route_domain: '',
+		panel_tls_enabled: false,
+		panel_bind_loopback: true,
+		trusted_proxy_configured: false,
+		upstream_headers_available: true,
+		max_playback_addresses: 128,
+	});
+	registerFormControls();
+	await sandbox.showSiteModal(null);
+	const loopbackProxy = parseModalMarkup(modalBody.innerHTML);
+	assert.equal(loopbackProxy.hostDisabled, false, 'loopback-bound panel behind local reverse proxy must enable host ingress');
+	assert.equal(loopbackProxy.publicHostType, 'text');
+	assert.equal(elements.get('m-ingress-mode').value, 'host');
+
+	// Editing a host site with route_domain: clearing #m-route-prefix must not silently submit stale hidden #m-public-host.
+	let submittedPayload = null;
+	let toastErrorMsg = '';
+	sandbox.Toast = { error(msg) { toastErrorMsg = msg; }, success() {} };
+	sandbox.API.ingressCapabilities = async () => ({
+		host_only_available: true,
+		domain_prefix_available: true,
+		route_domain: 'example.com',
+		panel_tls_enabled: true,
+		trusted_proxy_configured: false,
+		upstream_headers_available: true,
+		max_playback_addresses: 128,
+	});
+	sandbox.API.updateSite = async (_id, payload) => { submittedPayload = payload; return {}; };
+	registerFormControls();
+	await sandbox.showSiteModal({
+		id: 5,
+		name: 'demo',
+		ingress_mode: 'host',
+		public_host: 'old.example.com',
+		target_url: 'https://origin.example.com',
+		ua_mode: 'passthrough',
+	});
+	elements.get('m-name').value = 'demo';
+	elements.get('m-target-address').value = 'https://origin.example.com';
+	elements.get('m-target-port').value = '443';
+	elements.get('m-ingress-mode').value = 'host';
+	elements.get('m-route-prefix').value = '';
+	elements.get('m-public-host').value = 'old.example.com';
+	await elements.get('m-submit').onclick();
+	assert.equal(submittedPayload, null, 'clearing route_prefix must block submission instead of falling back to stale hidden public_host');
+	assert.match(toastErrorMsg, /必填/);
+
+	sandbox.API.ingressCapabilities = async () => ({
+		host_only_available: true,
+		domain_prefix_available: true,
+		route_domain: 'example.com',
+		panel_tls_enabled: false,
+		trusted_proxy_configured: false,
+		upstream_headers_available: true,
+		max_playback_addresses: 128,
+	});
+	registerFormControls();
+	await sandbox.showSiteModal(null);
+	const withoutExternalProxyOrTLS = parseModalMarkup(modalBody.innerHTML);
+	assert.equal(withoutExternalProxyOrTLS.hostDisabled, true, 'without TLS or trusted external proxy, host ingress remains disabled');
+	assert.equal(elements.get('m-ingress-mode').value, 'port');
 });
 
 test('stream host normalization accepts the array API and legacy JSON strings', () => {

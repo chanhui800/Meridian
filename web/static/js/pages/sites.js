@@ -39,9 +39,20 @@ function siteIconFor(site) {
   return name && /^https:\/\//i.test(url) ? { name, url } : null;
 }
 
+const siteInitialSegmenter = typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
+  ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null;
+
+function siteIconInitial(name) {
+  const text = String(name || '').trim();
+  if (!text) return '?';
+  if (siteInitialSegmenter) return siteInitialSegmenter.segment(text)[Symbol.iterator]().next().value.segment;
+  // Keep surrogate pairs and combining marks intact on older browsers.
+  return text.match(/^\p{Regional_Indicator}{2}|^.\p{Mark}*(?:\u200d.\p{Mark}*)*/u)?.[0] || '?';
+}
+
 function renderSiteIcon(site, sizeClass = '') {
   const icon = siteIconFor(site);
-  const fallback = esc(String(site && site.name || '?').trim().slice(0, 1) || '?');
+  const fallback = esc(siteIconInitial(site?.name));
   if (!icon) return `<span class="site-icon ${sizeClass}" aria-hidden="true"><span class="site-icon-fallback">${fallback}</span></span>`;
   return `<span class="site-icon ${sizeClass}" title="${esc(icon.name)}"><img class="site-icon-image" src="${esc(icon.url)}" alt="" loading="lazy" referrerpolicy="no-referrer"><span class="site-icon-fallback" hidden>${fallback}</span></span>`;
 }
@@ -812,6 +823,8 @@ function normalizeSiteCapabilities(value) {
 		domain_prefix_available: { value: capabilities.domain_prefix_available === undefined ? undefined : capabilities.domain_prefix_available === true, enumerable: false },
 		route_domain: { value: String(capabilities.route_domain || '').trim().toLowerCase(), enumerable: false },
 		panel_tls_enabled: { value: capabilities.panel_tls_enabled === undefined ? undefined : capabilities.panel_tls_enabled === true, enumerable: false },
+		panel_bind_loopback: { value: capabilities.panel_bind_loopback === true, enumerable: false },
+		trusted_proxy_configured: { value: capabilities.trusted_proxy_configured === true, enumerable: false },
 		path_ingress_available: { value: capabilities.path_ingress_available !== false, enumerable: false },
 		panel_access_url: { value: String(capabilities.panel_access_url || '').replace(/\/$/, ''), enumerable: false },
 	});
@@ -892,6 +905,7 @@ function buildIngressPayload(mode, port, publicHost, routePrefix, routeDomain, p
 function defaultIngressMode(capabilities) {
 	if (!capabilities) return 'host';
 	if (capabilities.host_only_available === false) return 'port';
+	if (capabilities.trusted_proxy_configured === true || capabilities.panel_bind_loopback === true) return 'host';
 	if (capabilities.domain_prefix_available !== true) return 'port';
 	if (capabilities.panel_tls_enabled !== true) return 'port';
 	return 'host';
@@ -1783,6 +1797,8 @@ async function showSiteIconManager(site) {
 async function showSiteModal(site) {
   const modalIntent = beginModalIntent('sites');
   const isEdit = !!site;
+  const initialQuotaBytes = Number(site?.traffic_quota || 0);
+  const initialQuotaGiB = String(initialQuotaBytes / 1073741824);
   const title = isEdit ? '编辑站点' : '添加站点';
 	const initialUpstreamMode = isEdit && String(site.upstream_mode || '').trim().toLowerCase() === 'path_target' ? 'path_target' : 'fixed';
 	let siteCapabilities;
@@ -1799,7 +1815,14 @@ async function showSiteModal(site) {
 	const upstreamHeadersAvailable = siteCapabilities.upstream_headers_available;
 	const domainPrefixAvailable = siteCapabilities.domain_prefix_available === true;
 	const panelTLSReady = siteCapabilities.panel_tls_enabled === true;
-	const canUseHostIngress = hostOnlyAvailable && domainPrefixAvailable && (panelTLSReady || (isEdit && String(site.public_host || '').trim() !== ''));
+	const externalProxyReady = siteCapabilities.trusted_proxy_configured === true || siteCapabilities.panel_bind_loopback === true;
+	const canUseHostIngress = hostOnlyAvailable && (
+		externalProxyReady ||
+		(domainPrefixAvailable && panelTLSReady) ||
+		(isEdit && String(site.public_host || '').trim() !== '')
+	);
+	const existingRoutePrefix = isEdit ? routePrefixForSite(site, siteCapabilities.route_domain) : '';
+	const useRoutePrefixInput = domainPrefixAvailable && (!isEdit || !String(site.public_host || '').trim() || existingRoutePrefix !== '');
 	const splitTargetAddress = value => {
 		const raw = String(value || '').trim();
 		if (!raw) return { address: '', port: '' };
@@ -1833,12 +1856,21 @@ async function showSiteModal(site) {
 	};
 	const primaryTargetParts = splitTargetAddress(isEdit ? site.target_url : '');
 	const hostIngressBlockedHint = !hostOnlyAvailable
-		? '当前面板未满足安全的域名前缀转发条件，请先设置 PANEL_BIND_ADDR 或 TRUSTED_PROXY_CIDRS 并重启。'
-		: !domainPrefixAvailable
-			? '域名前缀通过面板端口转发，不会绑定站点端口，例如 https://123.example.com:9090。请配置 PANEL_ROUTE_DOMAIN。'
-			: !panelTLSReady
-				? '请先在 TLS 页配置面板域名、泛域名并申请证书，完成后才能启用域名前缀。'
+		? '当前面板未满足安全的域名前缀转发条件，请先启用内置 TLS，或设置 PANEL_EXTERNAL_PROXY_ENABLED=true 与 TRUSTED_PROXY_CIDRS（或 PANEL_BIND_ADDR）并重启。'
+		: !canUseHostIngress && !domainPrefixAvailable
+			? '域名前缀通过面板端口转发，不会绑定站点端口，例如 https://123.example.com:9090。请配置 PANEL_ROUTE_DOMAIN，或在外部反代模式下配置可信代理。'
+			: !canUseHostIngress && !panelTLSReady
+				? '请先在 TLS 页配置面板域名、泛域名并申请证书，或在外部反代模式下配置 PANEL_EXTERNAL_PROXY_ENABLED=true 与 TRUSTED_PROXY_CIDRS 后启用。'
 				: '';
+	const hostIngressDisabledReason = !hostOnlyAvailable
+		? '，需先配置 TLS 或可信外部反代'
+		: !domainPrefixAvailable
+			? '，需先配置域名或可信外部反代'
+			: '，需先配置 TLS 或可信外部反代';
+	const hostPreviewProtocol = panelTLSReady
+		? 'https'
+		: (String((typeof window !== 'undefined' && window.location && window.location.protocol) || 'https:').replace(':', '') || 'https');
+	const hostPreviewPort = String((typeof window !== 'undefined' && window.location && window.location.port) || (hostPreviewProtocol === 'https' ? '443' : '9090'));
   document.getElementById('modal-title').textContent = title;
   document.getElementById('modal-body').innerHTML = `
     <div class="site-config-form">
@@ -1887,7 +1919,7 @@ async function showSiteModal(site) {
             <select class="form-select modal-select" id="m-ingress-mode">
               ${isEdit && normalizedIngressMode(site) === 'unset' ? '<option value="unset" disabled>未配置（请选择）</option>' : ''}
               ${isEdit && normalizedIngressMode(site) === 'both' ? '<option value="both">域名前缀 + 独立端口（兼容旧配置）</option>' : ''}
-              <option value="host" ${canUseHostIngress ? '' : 'disabled'}>域名前缀（推荐${canUseHostIngress ? '' : '，需先配置 TLS 和域名'}）</option>
+              <option value="host" ${canUseHostIngress ? '' : 'disabled'}>域名前缀（推荐${canUseHostIngress ? '' : hostIngressDisabledReason}）</option>
               <option value="path" id="m-ingress-path-option">路径</option><option value="port">独立端口</option>
             </select>
             <div class="form-help" id="m-ingress-warning"></div>
@@ -1899,10 +1931,17 @@ async function showSiteModal(site) {
             <div class="form-help" id="m-port-help"></div>
           </div>
           <div class="form-group" id="m-public-host-group">
+            ${useRoutePrefixInput ? `
             <label for="m-route-prefix">域名前缀</label>
-            <input type="text" class="form-input" id="m-route-prefix" value="${isEdit ? esc(routePrefixForSite(site, siteCapabilities.route_domain)) : ''}" placeholder="如：123" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="63">
-            <input type="hidden" id="m-public-host" value="${isEdit ? esc(site.public_host || '') : ''}">
-            <div class="form-help">https://前缀.${esc(siteCapabilities.route_domain || 'example.com')}:${esc(String((typeof window !== 'undefined' && window.location && window.location.port) || '9090'))}，通过面板端口访问。</div>
+            <input type="text" class="form-input" id="m-route-prefix" value="${esc(existingRoutePrefix)}" placeholder="如：123" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="63">
+            <input type="hidden" id="m-public-host" value="">
+            <div class="form-help">${esc(hostPreviewProtocol)}://前缀.${esc(siteCapabilities.route_domain || 'example.com')}:${esc(hostPreviewPort)}，通过面板端口访问。</div>
+            ` : `
+            <label for="m-public-host">站点域名</label>
+            <input type="text" class="form-input" id="m-public-host" value="${isEdit ? esc(site.public_host || '') : ''}" placeholder="如：site.example.com" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="253">
+            <input type="hidden" id="m-route-prefix" value="">
+            <div class="form-help">填写经外部反代转发到本面板的完整站点域名（如 site.example.com），不能与面板域名相同。</div>
+            `}
           </div>
           <div class="form-group" id="m-path-prefix-group" hidden>
             <label for="m-path-prefix">路径前缀</label>
@@ -1935,7 +1974,7 @@ async function showSiteModal(site) {
                 <div class="form-group site-field-video" id="m-fixed-video-policy">
                   <label for="m-main-video-mode">主视频流策略</label>
                   <select class="form-select modal-select" id="m-main-video-mode"><option value="proxy" ${!isEdit || site.main_video_stream_mode !== 'direct' ? 'selected' : ''}>反代</option><option value="direct" ${isEdit && site.main_video_stream_mode === 'direct' ? 'selected' : ''}>直连</option></select>
-                  <details class="site-field-help"><summary>直连范围与限制</summary><p>主视频通过 307 交给播放器。优先使用网盘或 CDN 的 302 等有效跳转地址，新发现的目标须通过公网校验。源站直接返回视频、普通错误或连接失败时，播放器会收到原播放线路地址。如果播放器无法直接访问该线路，请选“反代”。面板、API、PlaybackInfo、HLS / DASH、字幕、图片和必要静态资源仍由 Meridian 反代。</p></details>
+                  <details class="site-field-help"><summary>直连范围与限制</summary><p>主视频通过 307 交给播放器。优先使用网盘或 CDN 的 302 等有效跳转地址，新发现的目标须通过公网校验。源站直接返回视频、普通错误或连接失败时，播放器会收到原播放线路地址。被策略拒绝的跳转仍可能报错。如果播放器无法直接访问该线路，请选“反代”。面板、API、PlaybackInfo、HLS / DASH、字幕、图片和必要静态资源仍由 Meridian 反代。</p></details>
                 </div>
                 <div class="form-group site-field-history" id="m-fixed-history-policy">
                   <label for="m-watch-history">观看历史记录</label>
@@ -1957,7 +1996,7 @@ async function showSiteModal(site) {
               <div class="site-form-column site-form-column-limits">
                 <h4 class="site-policy-heading">额度与保号</h4>
                 <div class="site-config-fields">
-                  <div class="form-group site-field-quota"><label for="m-quota">流量额度（GB）</label><input type="number" class="form-input" id="m-quota" value="${isEdit ? Math.round((site.traffic_quota || 0) / 1073741824) : 0}" placeholder="0" min="0" inputmode="numeric"><div class="form-help">0 为不限。达到额度后拒绝后续新请求；已经开始的媒体传输不会中途截断，少量并发请求可能使最终用量略高于额度。</div></div>
+                  <div class="form-group site-field-quota"><label for="m-quota">流量额度（GiB）</label><input type="number" class="form-input" id="m-quota" value="${initialQuotaGiB}" placeholder="0" min="0" step="any" inputmode="decimal"><div class="form-help">0 为不限。达到额度后拒绝后续新请求；已经开始的媒体传输不会中途截断，少量并发请求可能使最终用量略高于额度。</div></div>
                   <div class="form-group site-field-speed"><label for="m-speed">单连接限速（Mbps）</label><input type="number" class="form-input" id="m-speed" value="${isEdit ? (site.speed_limit || 0) : 0}" placeholder="0" min="0" max="1000000" step="1" inputmode="numeric"><div class="form-help">0 为不限。仅限制 HTTP 响应与 WebSocket 下行，上传不受影响。</div></div>
                   <div class="form-group site-field-retention" id="m-fixed-retention-policy"><label for="m-account-retention-days">保号周期（天）</label><input type="number" class="form-input" id="m-account-retention-days" value="${isEdit && Number(site.account_retention_days) > 0 ? Number(site.account_retention_days) : ''}" placeholder="留空关闭，如：30" min="1" max="3650" step="1" inputmode="numeric"><div class="form-help">1–3650 天，留空关闭。同一播放身份完成 5 次有效播放状态同步后重置倒计时；剩余不多于 7 天显示提醒，Telegram 日报同步结果。</div></div>
                 </div>
@@ -2115,8 +2154,9 @@ async function showSiteModal(site) {
 	function updateIngressFields() {
 		const state = ingressFormState(ingressSelect.value);
 		publicHostGroup.hidden = !state.showPublicHost;
-		publicHostInput.required = state.requirePublicHost;
-		routePrefixInput.required = state.requirePublicHost && domainPrefixAvailable;
+		publicHostInput.required = state.requirePublicHost && !useRoutePrefixInput;
+		publicHostInput.disabled = !state.showPublicHost && !useRoutePrefixInput;
+		routePrefixInput.required = state.requirePublicHost && useRoutePrefixInput;
 		routePrefixInput.disabled = !state.showPublicHost;
 		pathPrefixGroup.hidden = !state.showPathPrefix;
 		pathPrefixInput.required = state.requirePathPrefix;
@@ -2127,7 +2167,9 @@ async function showSiteModal(site) {
 		portHelp.textContent = state.requireListenPort
 			? '独立端口模式需要填写未被占用的监听端口。'
 			: '共享入口不会另外开放站点端口。';
-		ingressWarning.textContent = state.warning;
+		ingressWarning.textContent = state.mode === 'host' && externalProxyReady && !panelTLSReady
+			? '域名前缀通过外部反代与面板端口转发，不会绑定站点端口，请确保前置反代将对应 Host 转发至当前面板。'
+			: state.warning;
 	}
 	function updateUpstreamMode() {
 		const usesPathTarget = usesPathTargetMode();
@@ -2242,7 +2284,7 @@ async function showSiteModal(site) {
 		const ingressPayload = buildIngressPayload(
 		  ingressSelect.value,
 		  document.getElementById('m-port').value,
-		  publicHostInput.value,
+		  useRoutePrefixInput ? '' : publicHostInput.value,
 		  routePrefixInput.value,
 		  siteCapabilities.route_domain,
 		  pathPrefixInput.value,
@@ -2254,6 +2296,12 @@ async function showSiteModal(site) {
 		document.getElementById('m-target').value = primaryTargetURL;
 		const accountRetentionRaw = String(accountRetentionDaysInput.value || '').trim();
 		const accountRetentionDays = accountRetentionRaw === '' ? 0 : Number(accountRetentionRaw);
+		const quotaInput = document.getElementById('m-quota');
+		const quotaGiB = Number(quotaInput.value || 0);
+		if (!Number.isFinite(quotaGiB) || quotaGiB < 0) {
+			Toast.error('流量额度必须为非负数字');
+			return;
+		}
 		const data = {
 	      name: document.getElementById('m-name').value.trim(),
 	      upstream_mode: usesPathTargetMode() ? 'path_target' : 'fixed',
@@ -2282,7 +2330,7 @@ async function showSiteModal(site) {
       asset_cache_max_bytes: parseInt(document.getElementById('m-cache-max').value || 512) * 1048576,
       asset_cache_rules: document.getElementById('m-cache-rules').value.trim(),
 	  account_retention_days: usesPathTargetMode() ? 0 : accountRetentionDays,
-      traffic_quota: parseInt(document.getElementById('m-quota').value || 0) * 1073741824,
+      traffic_quota: quotaInput.value === initialQuotaGiB ? initialQuotaBytes : Math.round(quotaGiB * 1073741824),
       speed_limit: parseInt(document.getElementById('m-speed').value || 0),
     };
 

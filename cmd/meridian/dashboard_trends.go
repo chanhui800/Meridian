@@ -807,14 +807,7 @@ func (pm *ProxyManager) overlayDashboardTrendsNIC(base *dashboardTrendsResponse,
 		out.ClusterNIC = &clusterNIC
 	}
 
-	machineModes := make(map[int64]string)
-	if clusterErr == nil {
-		for _, m := range clusterNIC.Machines {
-			if strings.TrimSpace(m.BillingMode) != "" {
-				machineModes[m.NodeID] = m.BillingMode
-			}
-		}
-	}
+	machineModes := clusterNIC.historyModes
 
 	for i := range out.RealtimePoints {
 		out.RealtimePoints[i] = projectRealtimePointForNICTarget(out.RealtimePoints[i], normalizedTarget)

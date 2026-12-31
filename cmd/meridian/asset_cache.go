@@ -72,7 +72,7 @@ type assetCache struct {
 	sizeByNamespace    map[string]int64
 	entriesByNamespace map[string]map[string]struct{}
 	epoch              uint64
-	activeNamespaces   map[string]string
+	activeNamespaces   map[string]*string
 	fills              map[*assetCacheFillBody]struct{}
 	clearing           bool
 	totalBytes         int64
@@ -112,6 +112,9 @@ type assetCacheRequest struct {
 	method    string
 	epoch     uint64
 	namespace string
+	// A remove/re-add can select the identical on-disk namespace. The live
+	// registration must still be the same object when this miss finishes.
+	generation *string
 }
 
 func newAssetCache(dir string) *assetCache {
@@ -150,7 +153,14 @@ func assetCacheRequestReason(site Site, r *http.Request, target *url.URL) string
 	if r.Header.Get("Range") != "" {
 		return "range"
 	}
-	if hasUpgradeIntent(r) || isReservedDynamicRoute(r.URL.Path) || isPlaybackRedirectEndpoint(r.URL.Path) || isPlaybackInfoRequest(r.URL.Path) || dynamicStructuredRequestSource(r.URL.Path) != "" {
+	targetBasePath := ""
+	if parsedTarget, err := url.Parse(site.TargetURL); err == nil && parsedTarget != nil {
+		targetBasePath = parsedTarget.Path
+	}
+	if hasUpgradeIntent(r) || isReservedDynamicRoute(r.URL.Path) ||
+		isPlaybackRedirectEndpointWithPrefixes(r.URL.Path, site.PathPrefix, targetBasePath) ||
+		isPlaybackInfoRequestWithPrefixes(r.URL.Path, site.PathPrefix, targetBasePath) ||
+		dynamicStructuredRequestSourceWithPrefixes(r.URL.Path, site.PathPrefix, targetBasePath) != "" {
 		return "dynamic"
 	}
 	ext := strings.ToLower(filepath.Ext(target.Path))
@@ -269,6 +279,7 @@ func (c *assetCache) request(site Site, r *http.Request, target *url.URL) *asset
 	bodyName := filepath.Join(relDir, key+".body")
 	c.mu.Lock()
 	epoch := c.epoch
+	generation := c.activeNamespaces[assetCacheNamespacePrefix(namespace)]
 	c.mu.Unlock()
 	return &assetCacheRequest{
 		key:       key,
@@ -279,6 +290,7 @@ func (c *assetCache) request(site Site, r *http.Request, target *url.URL) *asset
 		bodyPath:  filepath.Join(c.dir, bodyName),
 		epoch:     epoch,
 		namespace: namespace,
+		generation: generation,
 	}
 }
 
@@ -553,10 +565,14 @@ func (c *assetCache) clear() error {
 	return nil
 }
 
+// Both historical Agent and current shared generation names are eligible for
+// removal. Do not infer ownership merely from a directory's site prefix.
+var agentCacheDirectory = regexp.MustCompile(`^site-[1-9][0-9]*-config-([0-9a-f]{16}|[0-9a-f]{32})$`)
+
 // activateAgentNamespaces publishes the complete immutable set of central site
 // generations. One directory walk suffices for a whole bundle, and a rejected
 // candidate must not disable fills from the still-serving generation.
-func (c *assetCache) activateAgentNamespaces(next map[string]string) (err error) {
+func (c *assetCache) activateAgentNamespaces(next map[string]string, revoked ...int64) (err error) {
 	if c == nil || next == nil {
 		return nil
 	}
@@ -564,7 +580,30 @@ func (c *assetCache) activateAgentNamespaces(next map[string]string) (err error)
 	defer c.maintenanceMu.Unlock()
 	c.mu.Lock()
 	previous := c.activeNamespaces
-	c.activeNamespaces = next
+	active := make(map[string]*string, len(next))
+	retired := make(map[string]bool)
+	for prefix, prior := range previous {
+		if _, ok := next[prefix]; !ok {
+			retired[prefix] = true
+		} else if *prior == next[prefix] {
+			active[prefix] = prior
+		}
+	}
+	// Explicit revocations can arrive after a restart, when there is no
+	// in-memory owner. A route still in the DNS grace set remains active.
+	for _, id := range revoked {
+		prefix := "site-" + strconv.FormatInt(id, 10)
+		if _, ok := next[prefix]; id > 0 && !ok {
+			retired[prefix] = true
+		}
+	}
+	changed := len(retired) > 0 || len(active) != len(next)
+	for prefix, namespace := range next {
+		if active[prefix] == nil {
+			active[prefix] = &namespace
+		}
+	}
+	c.activeNamespaces = active
 	fills := make([]*assetCacheFillBody, 0)
 	for fill := range c.fills {
 		if !c.fillCurrentLocked(fill.request) {
@@ -583,13 +622,6 @@ func (c *assetCache) activateAgentNamespaces(next map[string]string) (err error)
 			c.sizeLoaded = false
 		}
 	}()
-	changed := false
-	for prefix, namespace := range next {
-		if previous[prefix] != namespace {
-			changed = true
-			break
-		}
-	}
 	if !changed {
 		return nil
 	}
@@ -611,8 +643,8 @@ func (c *assetCache) activateAgentNamespaces(next map[string]string) (err error)
 	removed := false
 	for _, entry := range entries {
 		prefix := assetCacheNamespacePrefix(entry.Name())
-		keep, active := next[prefix]
-		if !entry.IsDir() || !active || prefix == entry.Name() || entry.Name() == keep {
+		keep, assigned := next[prefix]
+		if !entry.IsDir() || !assigned && !retired[prefix] || entry.Name() == keep || !agentCacheDirectory.MatchString(entry.Name()) {
 			continue
 		}
 		if err := root.RemoveAll(entry.Name()); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -707,6 +739,15 @@ func (c *assetCache) read(req *assetCacheRequest, now time.Time) (*assetCacheHit
 func (c *assetCache) openReadSnapshot(req *assetCacheRequest, now time.Time) (*assetCacheReadSnapshot, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.clearing {
+		return nil, nil
+	}
+	if c.activeNamespaces != nil {
+		active := c.activeNamespaces[assetCacheNamespacePrefix(req.namespace)]
+		if active == nil || active != req.generation || *active != req.namespace {
+			return nil, nil
+		}
+	}
 	if err := c.ensureSizeIndexLocked(); err != nil {
 		return nil, err
 	}
@@ -887,6 +928,9 @@ func (c *assetCache) writeStored(site Site, req *assetCacheRequest, resp *http.R
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if !c.fillCurrentLocked(req) {
+		return false, nil
+	}
 	if err := c.ensureSizeIndexLocked(); err != nil {
 		return false, err
 	}

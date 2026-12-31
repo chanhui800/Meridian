@@ -24,6 +24,7 @@ const (
 )
 
 type HostTrafficState struct {
+	alertCycleID             int64
 	Enabled                  bool                   `json:"enabled"`
 	BillingInterfaces        []string               `json:"billing_interfaces"`
 	BillingMode              string                 `json:"billing_mode"`
@@ -61,9 +62,13 @@ type HostTrafficUpdateInput struct {
 	TrafficQuota             int64    `json:"traffic_quota"`
 	TrafficManualOffsetBytes int64    `json:"traffic_manual_offset_bytes"`
 	CalibratedUsedBytes      *int64   `json:"calibrated_used_bytes,omitempty"`
+	ExpectedCycleStartMS     *int64   `json:"expected_cycle_start_ms,omitempty"`
 }
 
+var errStaleBillingCycle = hostTrafficValidationError{message:"计费周期已变更，请刷新后重新保存"}
+
 type nodeLiveNICState struct {
+	Counters          []nicDeviceCounter
 	NodeID            int64
 	SessionID         string
 	CounterEpoch      string
@@ -134,6 +139,9 @@ type ClusterNICMachineSummary struct {
 }
 
 type ClusterNICSummary struct {
+	// History includes pending removals until their underlying logs are
+	// deleted. Their modes must survive exclusion from the visible fleet.
+	historyModes         map[int64]string
 	TotalUsedBytes       int64                      `json:"total_used_bytes"`
 	TotalMeridianBytes   int64                      `json:"total_meridian_bytes"`
 	TotalOtherBytes      int64                      `json:"total_other_bytes"`
@@ -184,13 +192,24 @@ func ensureHostTrafficSchema(ctx context.Context, conn *sql.Conn) error {
 	)`); err != nil {
 		return err
 	}
-	for _, col := range []string{"icon_name", "icon_url"} {
+	// Preserve the original alert identity through timezone-only rebases;
+	// reset it only when the counters actually enter a new billing cycle.
+	for _, col := range []struct{ table, name, ddl string }{
+		{"host_traffic_state", "icon_name", "ALTER TABLE host_traffic_state ADD COLUMN icon_name TEXT NOT NULL DEFAULT ''"},
+		{"host_traffic_state", "icon_url", "ALTER TABLE host_traffic_state ADD COLUMN icon_url TEXT NOT NULL DEFAULT ''"},
+		{"host_traffic_state", "last_nic_counters", "ALTER TABLE host_traffic_state ADD COLUMN last_nic_counters TEXT NOT NULL DEFAULT ''"},
+		{"control_nodes", "last_nic_counters", "ALTER TABLE control_nodes ADD COLUMN last_nic_counters TEXT NOT NULL DEFAULT ''"},
+		{"host_traffic_state", "alert_cycle_id", "ALTER TABLE host_traffic_state ADD COLUMN alert_cycle_id INTEGER"},
+		{"control_nodes", "alert_cycle_id", "ALTER TABLE control_nodes ADD COLUMN alert_cycle_id INTEGER"},
+		{"system_settings", "site_alert_boundary_ms", "ALTER TABLE system_settings ADD COLUMN site_alert_boundary_ms INTEGER"},
+		{"system_settings", "site_alert_cycle_id", "ALTER TABLE system_settings ADD COLUMN site_alert_cycle_id INTEGER"},
+	} {
 		var exists int
-		if err := conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM pragma_table_info('host_traffic_state') WHERE name=?", col).Scan(&exists); err != nil {
+		if err := conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM pragma_table_info(?) WHERE name=?", col.table, col.name).Scan(&exists); err != nil {
 			return err
 		}
 		if exists == 0 {
-			if _, err := conn.ExecContext(ctx, fmt.Sprintf("ALTER TABLE host_traffic_state ADD COLUMN %s TEXT NOT NULL DEFAULT ''", col)); err != nil {
+			if _, err := conn.ExecContext(ctx, col.ddl); err != nil {
 				return err
 			}
 		}
@@ -424,17 +443,19 @@ func (d *DB) RecordLiveNICTelemetry(nodeID int64, iface string, rx, tx int64, rx
 }
 
 func (d *DB) RecordLiveNICTelemetryOrdered(nodeID int64, sessionID string, telemetrySeq int64, iface string, rx, tx int64, rxBPS, txBPS float64, valid bool, sampledAtMS int64, now time.Time, epoch ...string) {
+	reading := nicReading{rx: rx, tx: tx}
+	if len(epoch) > 0 {
+		reading.epoch = epoch[0]
+	}
+	d.recordLiveNICReading(nodeID, sessionID, telemetrySeq, iface, reading, rxBPS, txBPS, valid, sampledAtMS, now)
+}
+
+func (d *DB) recordLiveNICReading(nodeID int64, sessionID string, telemetrySeq int64, iface string, reading nicReading, rxBPS, txBPS float64, valid bool, sampledAtMS int64, now time.Time) {
 	if d == nil {
 		return
 	}
 	rxBPS = sanitizeNICRateBPS(rxBPS)
 	txBPS = sanitizeNICRateBPS(txBPS)
-	if rx < 0 {
-		rx = 0
-	}
-	if tx < 0 {
-		tx = 0
-	}
 	if sampledAtMS <= 0 {
 		sampledAtMS = now.UnixMilli()
 	}
@@ -456,18 +477,15 @@ func (d *DB) RecordLiveNICTelemetryOrdered(nodeID int64, sessionID string, telem
 			return
 		}
 	}
-	var counterEpoch string
-	if len(epoch) != 0 {
-		counterEpoch = epoch[0]
-	}
 	d.agentLiveNIC[nodeID] = nodeLiveNICState{
-		CounterEpoch:      counterEpoch,
+		CounterEpoch:      reading.epoch,
+		Counters:          append([]nicDeviceCounter(nil), reading.devices...),
 		NodeID:            nodeID,
 		SessionID:         sessionID,
 		TelemetrySequence: telemetrySeq,
 		InterfaceName:     iface,
-		RXBytes:           rx,
-		TXBytes:           tx,
+		RXBytes:           max(0, reading.rx),
+		TXBytes:           max(0, reading.tx),
 		DownloadBPS:       rxBPS,
 		UploadBPS:         txBPS,
 		RateValid:         valid,
@@ -558,25 +576,15 @@ func (d *DB) recordHostNICSampleLocked(sample hostNICSample, now time.Time) erro
 func recordHostNICSampleTx(tx *sql.Tx, sample hostNICSample, now time.Time) error {
 	nowMS := now.UnixMilli()
 	var lastRX, lastTX, cycleStartedAtMS, lastSeenAtMS int64
-	var lastBootID, selected string
-	err := tx.QueryRow(`SELECT last_raw_rx_bytes, last_raw_tx_bytes, last_boot_id, cycle_started_at_ms, last_seen_at_ms, billing_interfaces
-		FROM host_traffic_state WHERE id=1`).Scan(&lastRX, &lastTX, &lastBootID, &cycleStartedAtMS, &lastSeenAtMS, &selected)
+	var lastBootID, selected, lastCounters string
+	err := tx.QueryRow(`SELECT last_raw_rx_bytes, last_raw_tx_bytes, last_boot_id, cycle_started_at_ms, last_seen_at_ms, billing_interfaces, last_nic_counters
+		FROM host_traffic_state WHERE id=1`).Scan(&lastRX, &lastTX, &lastBootID, &cycleStartedAtMS, &lastSeenAtMS, &selected, &lastCounters)
 	if err != nil {
 		return err
 	}
-	if !billingInterfaceMatches(parseBillingInterfacesCSV(selected), sample.InterfaceName) {
-		sample.InterfaceName, sample.CounterEpoch, sample.RXBytes, sample.TXBytes = nicUnavailable, "", 0, 0
-	}
-
-	deltaRX, deltaTX := int64(0), int64(0)
-	if sample.CounterEpoch != "" && sample.CounterEpoch == lastBootID {
-		if sample.RXBytes >= lastRX {
-			deltaRX = sample.RXBytes - lastRX
-		}
-		if sample.TXBytes >= lastTX {
-			deltaTX = sample.TXBytes - lastTX
-		}
-	}
+	reading, label, _ := sample.reading().selected(sample.InterfaceName,parseBillingInterfacesCSV(selected))
+	sample.InterfaceName, sample.CounterEpoch, sample.RXBytes, sample.TXBytes, sample.Counters = label, reading.epoch, reading.rx, reading.tx, reading.devices
+	deltaRX, deltaTX, _ := reading.delta(storedNICReading(lastBootID, lastRX, lastTX, lastCounters))
 	periodDeltaRX, periodDeltaTX := deltaRX, deltaTX
 	if cycleStartedAtMS > 0 && lastSeenAtMS > 0 && lastSeenAtMS < cycleStartedAtMS {
 		periodDeltaRX = prorateCrossCycleBytes(deltaRX, lastSeenAtMS, cycleStartedAtMS, nowMS)
@@ -589,13 +597,13 @@ func recordHostNICSampleTx(tx *sql.Tx, sample hostNICSample, now time.Time) erro
 		period_tx_bytes = CASE WHEN period_tx_bytes > 9223372036854775807 - ? THEN 9223372036854775807 ELSE period_tx_bytes + ? END,
 		lifetime_rx_bytes = CASE WHEN lifetime_rx_bytes > 9223372036854775807 - ? THEN 9223372036854775807 ELSE lifetime_rx_bytes + ? END,
 		lifetime_tx_bytes = CASE WHEN lifetime_tx_bytes > 9223372036854775807 - ? THEN 9223372036854775807 ELSE lifetime_tx_bytes + ? END,
-		last_raw_rx_bytes = ?, last_raw_tx_bytes = ?, last_boot_id = ?,
+		last_raw_rx_bytes = ?, last_raw_tx_bytes = ?, last_boot_id = ?, last_nic_counters = ?,
 		interface_name = ?, network_scope = ?, reported_interfaces = ?,
 		last_seen_at_ms = ?, updated_at_ms = ?
 		WHERE id=1`,
 		periodDeltaRX, periodDeltaRX, periodDeltaTX, periodDeltaTX,
 		deltaRX, deltaRX, deltaTX, deltaTX,
-		sample.RXBytes, sample.TXBytes, sample.CounterEpoch,
+		sample.RXBytes, sample.TXBytes, sample.CounterEpoch, encodeNICCounters(sample.Counters),
 		strings.TrimSpace(sample.InterfaceName), strings.TrimSpace(sample.NetworkScope), string(interfacesJSON),
 		nowMS, nowMS); err != nil {
 		return err
@@ -621,12 +629,12 @@ func (d *DB) hostTrafficState(now time.Time, liveMap map[int64]nodeLiveNICState)
 	err := d.db.QueryRow(`SELECT enabled, billing_interfaces, billing_mode, reset_day, traffic_quota,
 		traffic_manual_offset_bytes, cycle_started_at_ms, period_rx_bytes, period_tx_bytes,
 		lifetime_rx_bytes, lifetime_tx_bytes, interface_name, icon_name, icon_url, network_scope, reported_interfaces,
-		last_seen_at_ms, updated_at_ms, period_proxy_rx, period_proxy_tx
+		last_seen_at_ms, updated_at_ms, period_proxy_rx, period_proxy_tx, COALESCE(alert_cycle_id,cycle_started_at_ms)
 		FROM host_traffic_state WHERE id=1`).Scan(
 		&enabled, &billingCSV, &state.BillingMode, &state.ResetDay, &state.TrafficQuota,
 		&state.TrafficManualOffsetBytes, &state.CycleStartedAtMS, &state.PeriodRXBytes, &state.PeriodTXBytes,
 		&state.LifetimeRXBytes, &state.LifetimeTXBytes, &state.InterfaceName, &state.IconName, &state.IconURL, &state.NetworkScope, &interfacesJSON,
-		&state.LastSeenAtMS, &state.UpdatedAtMS, &proxyRX, &proxyTX)
+		&state.LastSeenAtMS, &state.UpdatedAtMS, &proxyRX, &proxyTX, &state.alertCycleID)
 	if err != nil {
 		return HostTrafficState{}, err
 	}
@@ -715,6 +723,20 @@ func (d *DB) UpdateHostTrafficSettings(input HostTrafficUpdateInput, now time.Ti
 	if err := resetHostTrafficCycleTx(tx, now, scheduleTimezone); err != nil {
 		return HostTrafficState{}, err
 	}
+	if input.ExpectedCycleStartMS != nil {
+		var currentCycleMS int64
+		if err := tx.QueryRow(`SELECT cycle_started_at_ms FROM host_traffic_state WHERE id=1`).Scan(&currentCycleMS); err != nil {
+			return HostTrafficState{}, err
+		}
+		if *input.ExpectedCycleStartMS != currentCycleMS {
+			// Commit only the due rollover; no values from the stale form
+			// (in particular the previous offset) have been applied yet.
+			if err := tx.Commit(); err != nil {
+				return HostTrafficState{}, err
+			}
+			return HostTrafficState{}, errStaleBillingCycle
+		}
+	}
 	// Capture any outstanding delta before deriving the vendor offset. A
 	// different interface epoch starts at zero, preserving prior cycle bytes.
 	if _, err := tx.Exec(`UPDATE host_traffic_state SET billing_interfaces=? WHERE id=1`, ifacesCSV); err != nil {
@@ -745,7 +767,7 @@ func (d *DB) UpdateHostTrafficSettings(input HostTrafficUpdateInput, now time.Ti
 		cycleStart := nodeCycleStart(now, input.ResetDay, scheduleTimezone)
 		_, err = tx.Exec(`UPDATE host_traffic_state SET
 			billing_mode=?, reset_day=?, traffic_quota=?, traffic_manual_offset_bytes=?,
-			cycle_started_at_ms=?, period_rx_bytes=0, period_tx_bytes=0, period_proxy_rx=0, period_proxy_tx=0, updated_at_ms=? WHERE id=1`,
+			cycle_started_at_ms=?, alert_cycle_id=NULL, period_rx_bytes=0, period_tx_bytes=0, period_proxy_rx=0, period_proxy_tx=0, updated_at_ms=? WHERE id=1`,
 			mode, input.ResetDay, input.TrafficQuota, manualOffset, cycleStart, nowMS)
 	} else {
 		_, err = tx.Exec(`UPDATE host_traffic_state SET
@@ -766,29 +788,30 @@ func (d *DB) UpdateHostTrafficSettings(input HostTrafficUpdateInput, now time.Ti
 // yet supply a rate. Keep availability of the rate independent of the sample.
 func hostLiveNIC(state HostTrafficState, live map[int64]nodeLiveNICState) (nodeLiveNICState, bool) {
 	sample, ok := live[0]
-	if !ok || !billingInterfaceMatches(state.BillingInterfaces, sample.InterfaceName) {
+	if !ok {
 		return nodeLiveNICState{}, false
 	}
-	return sample, true
+	return sample.selected(state.BillingInterfaces)
 }
 
 func nodeLiveNIC(node ControlNode, live map[int64]nodeLiveNICState) (nodeLiveNICState, bool) {
 	sample, ok := live[node.ID]
-	if !ok || node.Status != "online" || !billingInterfaceMatches(node.BillingInterfaces, sample.InterfaceName) ||
+	if !ok || node.Status != "online" ||
 		(sample.SessionID != "" && node.activeAgentSessionID != "" && sample.SessionID != node.activeAgentSessionID) {
 		return nodeLiveNICState{}, false
 	}
-	return sample, true
+	return sample.selected(node.BillingInterfaces)
 }
 
 func (d *DB) ClusterNICSummary(now time.Time) (ClusterNICSummary, error) {
-	summary := ClusterNICSummary{Machines: make([]ClusterNICMachineSummary, 0)}
+	summary := ClusterNICSummary{Machines: make([]ClusterNICMachineSummary, 0), historyModes: make(map[int64]string)}
 	if d == nil {
 		return summary, nil
 	}
 	live := d.LiveNICTelemetrySnapshot(now)
 	hostState, err := d.hostTrafficState(now, live)
 	if err == nil {
+		summary.historyModes[0] = hostState.BillingMode
 		sample, _ := hostLiveNIC(hostState, live)
 		summary.Machines = append(summary.Machines, ClusterNICMachineSummary{
 			nicSample:            sample,
@@ -829,6 +852,7 @@ func (d *DB) ClusterNICSummary(now time.Time) (ClusterNICSummary, error) {
 	nodes, nodeErr := d.listControlNodes(now)
 	if nodeErr == nil {
 		for _, node := range nodes {
+			summary.historyModes[node.ID] = node.BillingMode
 			if node.DeletionPending || node.UninstallPending {
 				continue
 			}
@@ -1174,8 +1198,7 @@ func (d *DB) startHostNICCollector(ctx context.Context) {
 		return
 	}
 	go func() {
-		var prevEpoch string
-		var prevRX, prevTX, prevMS int64
+		var rates nicRateSampler
 		var lastPersist time.Time
 		var lastPrune time.Time
 
@@ -1188,21 +1211,8 @@ func (d *DB) startHostNICCollector(ctx context.Context) {
 			if err != nil {
 				return
 			}
-			var rxBPS, txBPS float64
-			rateValid := false
-			if sample.InterfaceName != nicUnavailable && prevEpoch == sample.CounterEpoch && prevMS > 0 && nowMS > prevMS && sample.RXBytes >= prevRX && sample.TXBytes >= prevTX {
-				elapsedSec := float64(nowMS-prevMS) / 1000.0
-				if elapsedSec > 0 && elapsedSec <= 30 {
-					rxBPS = float64(sample.RXBytes-prevRX) / elapsedSec
-					txBPS = float64(sample.TXBytes-prevTX) / elapsedSec
-					rateValid = true
-				}
-			}
-			prevEpoch = sample.CounterEpoch
-			prevRX = sample.RXBytes
-			prevTX = sample.TXBytes
-			prevMS = nowMS
-			d.RecordLiveNICTelemetry(0, sample.InterfaceName, sample.RXBytes, sample.TXBytes, rxBPS, txBPS, rateValid, nowMS, now, sample.CounterEpoch)
+			rxBPS, txBPS, rateValid := rates.observe(sample, nowMS)
+			d.recordLiveNICReading(0, "", 0, sample.InterfaceName, sample.reading(), rxBPS, txBPS, rateValid, nowMS, now)
 
 			if forcePersist || lastPersist.IsZero() || now.Sub(lastPersist) >= hostNICPersistInterval {
 				if err := d.recordHostNICSampleLocked(sample, now); err != nil {

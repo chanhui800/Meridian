@@ -106,6 +106,106 @@ function settingsHarness() {
 
 const flush = async () => { for (let index = 0; index < 5; index++) await Promise.resolve(); };
 
+test('reopening the host form merges changed fields over the latest server values before enabling save', async () => {
+  const h = settingsHarness();
+  const original = { traffic_quota: 100 * 2 ** 30, traffic_manual_offset_bytes: 5 * 2 ** 20, billing_mode: 'max', reset_day: 12 };
+  const saved = [];
+  h.sandbox.API.getHostTraffic = async () => original;
+  h.sandbox.API.saveHostTraffic = async payload => { saved.push(payload); return payload; };
+  await h.sandbox.loadAppliedSystemSettings();
+  h.sandbox.renderGlobalSettings();
+  await flush();
+  const latest = deferred();
+  h.sandbox.API.getHostTraffic = () => latest.promise;
+  h.sandbox.renderGlobalSettings();
+  h.edit('host-traffic-quota', 120);
+  assert.equal(h.input('host-traffic-save').disabled, true);
+  await h.input('host-traffic-save').onclick();
+  assert.equal(saved.length, 0);
+  latest.resolve({ ...original, reset_day: 18, billing_mode: 'inbound', traffic_manual_offset_bytes: -321321 });
+  await flush();
+  assert.equal(h.input('host-traffic-save').disabled, false);
+  assert.equal(h.input('host-traffic-reset-day').value, '18');
+  assert.equal(h.input('host-traffic-billing-mode').value, 'inbound');
+  assert.equal(h.input('host-traffic-quota').value, '120');
+  await h.input('host-traffic-save').onclick();
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].traffic_quota, 120 * 2 ** 30);
+  assert.equal(saved[0].reset_day, 18);
+  assert.equal(saved[0].billing_mode, 'inbound');
+  assert.equal(saved[0].traffic_manual_offset_bytes, -321321);
+});
+
+test('host PUT uses the latest billing cycle and carries only non-usage drafts across a rollover', async () => {
+  const h = settingsHarness();
+  const api = h.sandbox.API;
+  const saved = [];
+  let state = { billing_mode: 'max', reset_day: 1, traffic_quota: 2 ** 30, traffic_manual_offset_bytes: 5 * 2 ** 20 };
+  api.getHostTraffic = async () => state;
+  api.saveHostTraffic = async payload => { saved.push(payload); return state; };
+  h.sandbox.renderGlobalSettings();
+  await flush();
+  await h.input('host-traffic-save').onclick();
+  assert.equal(Object.hasOwn(saved[0], 'expected_cycle_start_ms'), false);
+  state = { ...state, cycle_started_at_ms: 0 };
+  h.sandbox.renderGlobalSettings();
+  await flush();
+  await h.input('host-traffic-save').onclick();
+  assert.equal(saved[1].expected_cycle_start_ms, 0);
+  h.edit('host-traffic-offset', '1.5');
+  h.edit('host-traffic-calibrate', '20');
+  h.edit('host-traffic-quota', '120');
+  state = { ...state, cycle_started_at_ms: 1800000000000, traffic_manual_offset_bytes: 0 };
+  h.sandbox.renderGlobalSettings();
+  await flush();
+  assert.match(h.messages.at(-1), /账期已更新/);
+  await h.input('host-traffic-save').onclick();
+  assert.equal(saved[2].expected_cycle_start_ms, state.cycle_started_at_ms);
+  assert.equal(saved[2].traffic_quota, 120 * 2 ** 30);
+  assert.equal(saved[2].traffic_manual_offset_bytes, 0);
+  assert.equal(Object.hasOwn(saved[2], 'calibrated_used_bytes'), false);
+});
+
+test('a failed host reload cannot submit the cached billing form and a retry restores the draft', async () => {
+  const h = settingsHarness();
+  const original = { billing_mode: 'outbound', reset_day: 12, traffic_quota: 2 ** 30 };
+  h.sandbox.API.getHostTraffic = async () => original;
+  h.sandbox.renderGlobalSettings();
+  await flush();
+  h.edit('host-traffic-quota', 3);
+  h.sandbox.API.getHostTraffic = async () => { throw Error('temporary'); };
+  h.sandbox.renderGlobalSettings();
+  await flush();
+  assert.ok(h.input('host-traffic-retry'));
+  h.sandbox.API.getHostTraffic = async () => ({ ...original, reset_day: 21 });
+  await h.input('host-traffic-retry').onclick();
+  assert.equal(h.input('host-traffic-reset-day').value, '21');
+  assert.equal(h.input('host-traffic-quota').value, '3');
+  assert.equal(h.input('host-traffic-save').disabled, false);
+});
+
+test('host reset day requires an explicit zero and unrelated settings retain byte-precise quota and offset', async () => {
+  const h = settingsHarness();
+  const original = { traffic_quota: 100 * 2 ** 30 + 357, traffic_manual_offset_bytes: 5 * 2 ** 20, billing_mode: 'max', reset_day: 12 };
+  const saved = [];
+  h.sandbox.API.getHostTraffic = async () => original;
+  h.sandbox.API.saveHostTraffic = async payload => { saved.push(payload); return payload; };
+  h.sandbox.renderGlobalSettings();
+  await flush();
+  h.edit('host-traffic-reset-day', '');
+  await h.input('host-traffic-save').onclick();
+  assert.equal(saved.length, 0);
+  assert.match(h.messages.at(-1), /重置日/);
+  h.edit('host-traffic-reset-day', '0');
+  await h.input('host-traffic-save').onclick();
+  assert.equal(saved[0].reset_day, 0);
+  assert.equal(saved[0].traffic_quota, original.traffic_quota);
+  assert.equal(saved[0].traffic_manual_offset_bytes, original.traffic_manual_offset_bytes);
+  h.edit('host-traffic-offset', '-1.25');
+  await h.input('host-traffic-save').onclick();
+  assert.equal(saved[1].traffic_manual_offset_bytes, -1.25 * 2 ** 30);
+});
+
 test('host billing preserves drafts across unrelated saves and ignores stale reads after a billing save', async () => {
   const h = settingsHarness();
   const api = h.sandbox.API;

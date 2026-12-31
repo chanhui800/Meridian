@@ -153,21 +153,43 @@ type redirectFollowTransport struct {
 	// Capability serving has already classified a bodyless resource/manifest;
 	// its backend path may no longer resemble the original playback endpoint.
 	capabilityRequest bool
+	pathPrefix        string
 	mainVideoDirect   bool
 	database          *DB
 	siteID            int64
 }
 
+func configuredUpstreamBasePath(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if upstream, _ := ctx.Value(configuredUpstreamContextKey{}).(*url.URL); upstream != nil {
+		return upstream.Path
+	}
+	return ""
+}
+
 func shouldInternallyFollowDynamicRedirect(r *http.Request) bool {
+	return shouldInternallyFollowDynamicRedirectWithPrefixes(r)
+}
+
+func shouldInternallyFollowDynamicRedirectWithPrefixes(r *http.Request, prefixes ...string) bool {
 	if r == nil || r.URL == nil || r.Method != http.MethodGet && r.Method != http.MethodHead {
 		return false
 	}
 	path := r.URL.Path
-	return isPlaybackRequest(path) ||
-		isPlaybackRedirectEndpoint(path) ||
-		isPlaybackInfoRequest(path) ||
-		dynamicStructuredRequestSource(path) != "" ||
+	return isPlaybackRequestWithPrefixes(path, prefixes...) ||
+		isPlaybackRedirectEndpointWithPrefixes(path, prefixes...) ||
+		isPlaybackInfoRequestWithPrefixes(path, prefixes...) ||
+		dynamicStructuredRequestSourceWithPrefixes(path, prefixes...) != "" ||
 		isReservedDynamicRoute(path)
+}
+
+func (t *redirectFollowTransport) shouldInternallyFollowDynamicRedirect(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	return shouldInternallyFollowDynamicRedirectWithPrefixes(r, t.pathPrefix, configuredUpstreamBasePath(r.Context()))
 }
 
 func (t *redirectFollowTransport) newDynamicTransport(target *url.URL, pinnedIPs []net.IP, selfTargets *dynamicSelfTargetPolicy) (*http.Transport, error) {
@@ -386,6 +408,9 @@ func (t *redirectFollowTransport) roundTripDynamic(req *http.Request, resp *http
 		selfTargets = t.dynamicState.runtime.selfTargets.Load()
 	}
 	dynamicActive := t.initialDynamicTransport != nil
+	internallyFollow := t.capabilityRequest || t.shouldInternallyFollowDynamicRedirect(req)
+	initialMainVideoDirect := mainVideoDirectFallbackTarget(req.Context()) != nil ||
+		isMainVideoStreamRequestWithPrefixes(req, t.pathPrefix, configuredUpstreamBasePath(req.Context()))
 	redirectsFollowed := 0
 	visited := map[string]struct{}{dynamicRedirectURLKey(req.URL): struct{}{}}
 	currentTransport := t.initialDynamicTransport
@@ -477,7 +502,13 @@ func (t *redirectFollowTransport) roundTripDynamic(req *http.Request, resp *http
 		manualAuthority := redirectHostKey(locationURL)
 		sameAuthority := sameRedirectAuthority(req.URL, locationURL)
 		unknownAuthority := !sameAuthority && !t.configuredAuthorities[manualAuthority]
-		directMainVideo := t.mainVideoDirect && expectedStructuredSource != dynamicDiscoverySourceHLS && expectedStructuredSource != dynamicDiscoverySourceDASH && (isMainVideoStreamRequest(req) || isMainVideoStreamURL(locationURL))
+		upstreamBase := configuredUpstreamBasePath(req.Context())
+		directMainVideo := t.mainVideoDirect &&
+			expectedStructuredSource != dynamicDiscoverySourceHLS &&
+			expectedStructuredSource != dynamicDiscoverySourceDASH &&
+			(initialMainVideoDirect ||
+				isMainVideoStreamRequestWithPrefixes(req, t.pathPrefix, upstreamBase) ||
+				isMainVideoStreamURLWithPrefixes(locationURL, t.pathPrefix, upstreamBase))
 		if directMainVideo && !unknownAuthority && locationURL.User == nil && (locationURL.Scheme == "http" || locationURL.Scheme == "https") {
 			if tracker := backendAddressTrackerFromContext(req.Context()); tracker != nil {
 				tracker.SetURL(locationURL)
@@ -600,7 +631,7 @@ func (t *redirectFollowTransport) roundTripDynamic(req *http.Request, resp *http
 			releaseDynamicHops()
 			return replaceResponseWithMainVideoRedirect(resp, normalized), nil
 		}
-		if t.followUnknownRedirects && (t.capabilityRequest || shouldInternallyFollowDynamicRedirect(req)) {
+		if t.followUnknownRedirects && (internallyFollow || t.shouldInternallyFollowDynamicRedirect(req)) {
 			if reasonCode := t.dynamicPolicy.validateTarget(req.URL, normalized, selfTargets); reasonCode != "" {
 				return fail(reasonCode, authority)
 			}

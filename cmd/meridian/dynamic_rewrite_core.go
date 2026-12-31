@@ -37,7 +37,7 @@ type dynamicRewriteSession struct {
 	inheritedHeaders         []dynamicCapabilityHeaderClaim
 	seen                     map[string]string
 	minted                   []string
-	vodScope                 string
+	vod                      *staticHLSPlaylist
 	urlCount                 int
 	learnedPlaybackPaths     []string
 	validation               *dynamicRewriteValidation
@@ -940,6 +940,10 @@ func (s *dynamicRewriteSession) rewriteAgainstSourceKindDepthWithRequiredHeaders
 		requiredHeaders = s.inheritedHeaders
 	}
 	headerKey := dynamicCapabilityRequiredHeadersCacheKey(requiredHeaders)
+	var playlist *staticHLSPlaylist
+	if source == dynamicDiscoverySourceHLS && kind == dynamicCapabilityKindResource {
+		playlist = s.vod
+	}
 	configuredStructuredTarget := s.issuer.configuredAuthorities[redirectHostKey(resolved)] && (source == dynamicDiscoverySourceHLS || source == dynamicDiscoverySourceDASH || source == dynamicDiscoverySourcePlaybackInfo && (reference.IsAbs() || reference.Host != "") || len(requiredHeaders) > 0)
 	if configuredStructuredTarget {
 		target, err := normalizeTrustedCapabilityURL(resolved.String())
@@ -958,7 +962,7 @@ func (s *dynamicRewriteSession) rewriteAgainstSourceKindDepthWithRequiredHeaders
 		if !resourceDepthValid {
 			return "", fmt.Errorf("manifest nesting exceeds its depth limit")
 		}
-		route, acquired, discoveryErr := s.issuer.mintTrustedValidatedWithRequiredHeadersTracked(target, target.String(), nil, nil, requiredHeaders, source, kind, depth, s.vodScope)
+		route, acquired, discoveryErr := s.issuer.mintTrustedValidatedWithRequiredHeadersTracked(target, target.String(), nil, nil, requiredHeaders, source, kind, depth, playlist)
 		if discoveryErr != nil {
 			return "", discoveryErr
 		}
@@ -995,7 +999,7 @@ func (s *dynamicRewriteSession) rewriteAgainstSourceKindDepthWithRequiredHeaders
 	if !resourceDepthValid {
 		return "", fmt.Errorf("manifest nesting exceeds its depth limit")
 	}
-	route, acquired, discoveryErr := s.issuer.mintValidatedResourceWithRequiredHeadersTracked(s.validationContext(), base, target, source, target.String(), nil, nil, requiredHeaders, kind, depth, s.vodScope)
+	route, acquired, discoveryErr := s.issuer.mintValidatedResourceWithRequiredHeadersTracked(s.validationContext(), base, target, source, target.String(), nil, nil, requiredHeaders, kind, depth, playlist)
 	if discoveryErr != nil {
 		return "", discoveryErr
 	}
@@ -1015,7 +1019,9 @@ func (s *dynamicRewriteSession) commit() bool {
 	}
 	tokens := s.minted
 	s.minted = nil
-	return s.issuer.state.settlePlaybackCapabilities(tokens, true, time.Now(), s.vodScope != "")
+	published := s.issuer.state.settlePlaybackCapabilities(tokens, true, time.Now(), s.vod)
+	s.vod.finish(published)
+	return published
 }
 
 func (s *dynamicRewriteSession) rollback() {
@@ -1026,6 +1032,7 @@ func (s *dynamicRewriteSession) rollback() {
 	s.minted = nil
 	s.learnedPlaybackPaths = nil
 	_ = s.issuer.state.settleCapabilities(tokens, false, time.Now())
+	s.vod.finish(false)
 }
 
 func dynamicResponseMediaType(resp *http.Response) string {

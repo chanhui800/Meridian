@@ -695,6 +695,13 @@ function bindNodeIconImageFallbacks(root = document) {
 function openNodeForm(node) {
   const modalIntent = beginModalIntent('nodes');
   const editing = !!node;
+  const calibrationPaused = node?.status === 'offline' && Number(node.enrolled_at_ms) > 0 && Number(node.last_seen_at_ms) > 0;
+  const calibrationHint = calibrationPaused ? '节点已离线，请等待 Agent 恢复上报后再校准已用量。' : '商家使用十进制 GB 时，请先除以 1.073741824，换算成 GiB。';
+  const quotaBytes = Number(node?.traffic_quota || 0);
+  const offsetBytes = Number(node?.traffic_manual_offset_bytes || 0);
+  const initialCycleStart = node?.cycle_started_at_ms;
+  const initialQuota = String(quotaBytes / 1073741824);
+  const initialOffset = String(offsetBytes / 1073741824);
   const initialDNSPublish = node ? (node.dns_publish || 'auto') : 'auto';
   const initialAddressV4 = reportedNodeAddress(node, 'v4');
   const initialAddressV6 = reportedNodeAddress(node, 'v6');
@@ -717,13 +724,14 @@ function openNodeForm(node) {
     <div class="form-help">Agent 仅提供 TLS/HTTPS，所有调度站点共用此端口并按域名区分。</div>
     ${editing ? '<label class="fleet-form-check"><input id="node-enabled" type="checkbox" checked> 启用节点</label>' : '<label>控制器地址<input class="form-input" id="node-controller" type="url" required></label>'}
     </fieldset>
-    <fieldset><legend>流量额度与网卡</legend><div class="fleet-form-grid"><label>流量上限（GiB，0 不限）<input class="form-input" id="node-quota" type="number" min="0" step="0.01" value="${node ? (Number(node.traffic_quota || 0) / 1073741824).toFixed(2) : '0'}"></label><label>计费方式<select class="form-input" id="node-billing"><option value="outbound">单向出站 (TX)</option><option value="bidirectional">双向 (RX+TX)</option><option value="inbound">单向入站 (RX)</option><option value="max">取大 max(RX,TX)</option></select></label></div>
+    <fieldset><legend>流量额度与网卡</legend><div class="fleet-form-grid"><label>流量上限（GiB，0 不限）<input class="form-input" id="node-quota" type="number" min="0" step="any" value="${initialQuota}"></label><label>计费方式<select class="form-input" id="node-billing"><option value="outbound">单向出站 (TX)</option><option value="bidirectional">双向 (RX+TX)</option><option value="inbound">单向入站 (RX)</option><option value="max">取大 max(RX,TX)</option></select></label></div>
     <div class="fleet-nic-selector"><label>计费网卡<select class="form-input" id="node-billing-iface-mode"><option value="auto">自动识别物理网卡</option><option value="manual">手动指定网卡</option></select></label>
     <div id="node-billing-iface-manual" class="fleet-nic-manual-box" ${initialBillingIfaces.length ? '' : 'hidden'}>${ifaceChecksHTML}<label>补充网卡名（可选）<input class="form-input console-mono" id="node-billing-iface-custom" maxlength="128" autocomplete="off" spellcheck="false" placeholder="逗号分隔，如 eth0,eth1" value=""></label></div></div></fieldset>
     <details><summary>重置周期与账单校准</summary><div>
-      <div class="fleet-form-grid"><label>重置日（0 不重置）<input class="form-input" id="node-reset" type="number" min="0" max="31" value="${node ? node.reset_day : 1}"></label><label>节点优先级<input class="form-input" id="node-priority" type="number" min="0" max="1000" value="${node ? node.priority : 100}"></label></div>
-      <div class="form-help">重置日 0 为不重置；切换计费网卡不中断连接。</div>
-      ${editing ? `<div class="fleet-form-grid"><label>已用量校准（GiB）<input class="form-input" id="node-calibrate-used" type="number" min="0" step="0.01" placeholder="当前 ${(Number(node.traffic_used || 0) / 1073741824).toFixed(2)}"></label><label>手动偏移（GiB）<input class="form-input" id="node-offset" type="number" step="0.01" value="${(Number(node.traffic_manual_offset_bytes || 0) / 1073741824).toFixed(2)}"></label></div>` : ''}
+      <div class="fleet-form-grid"><label>重置日（0 不重置）<input class="form-input" id="node-reset" type="number" required min="0" max="31" value="${node?.reset_day ?? 1}"></label><label>节点优先级<input class="form-input" id="node-priority" type="number" min="0" max="1000" value="${node ? node.priority : 100}"></label></div>
+      <div class="form-help">更改重置日会清零本期收发和代理累计。切换计费网卡不中断连接。</div>
+      <div class="fleet-form-grid"><label>已用量校准（GiB）<input class="form-input" id="node-calibrate-used" type="number" min="0" step="any" aria-describedby="node-calibration-hint" placeholder="当前 ${(Number(node?.traffic_used || 0) / 1073741824).toFixed(2)}"${calibrationPaused ? ' disabled' : ''}></label>${editing ? `<label>手动偏移（GiB）<input class="form-input" id="node-offset" type="number" step="any" value="${initialOffset}"></label>` : ''}</div>
+      <div id="node-calibration-hint" class="form-help">${calibrationHint}</div>
       <label>兼容地址<input class="form-input" id="node-address" maxlength="255" value="${esc(node ? node.address : '')}" placeholder="可留空"></label>
       <div class="form-help">Agent 仅补全空白地址，不覆盖手动填写值。</div>
     </div></details>
@@ -808,8 +816,17 @@ function openNodeForm(node) {
       const customRaw = String(document.getElementById('node-billing-iface-custom')?.value || '').split(',').map(v => v.trim()).filter(Boolean);
       selectedBillingIfaces = Array.from(new Set([...checked, ...customRaw]));
     }
-    const quotaGiB = Number(document.getElementById('node-quota').value || 0);
-    const offsetGiB = Number(document.getElementById('node-offset')?.value || 0);
+    const resetInput = document.getElementById('node-reset');
+    const resetDay = Number(resetInput.value);
+    if (!resetInput.value.trim() || !Number.isInteger(resetDay) || resetDay < 0 || resetDay > 31) {
+      Toast.error('账单重置日必须为 0～31 之间的整数');
+      resetInput.focus?.();
+      return;
+    }
+    const quotaValue = document.getElementById('node-quota').value;
+    const offsetValue = document.getElementById('node-offset')?.value;
+    const quotaGiB = Number(quotaValue || 0);
+    const offsetGiB = Number(offsetValue || 0);
     if (!Number.isFinite(quotaGiB) || quotaGiB < 0) {
       Toast.error('流量上限必须为非负数字');
       return;
@@ -827,15 +844,19 @@ function openNodeForm(node) {
       address_v6: nextV6,
       dns_publish: document.getElementById('node-dns-publish').value,
       port: Number(document.getElementById('node-port').value),
-      traffic_quota: Math.round(quotaGiB * 1073741824),
-      reset_day: Number(document.getElementById('node-reset').value),
+      traffic_quota: quotaValue === initialQuota ? quotaBytes : Math.round(quotaGiB * 1073741824),
+      reset_day: resetDay,
       billing_mode: document.getElementById('node-billing').value,
       billing_interfaces: selectedBillingIfaces,
       priority: Number(document.getElementById('node-priority').value),
-      traffic_manual_offset_bytes: Math.round(offsetGiB * 1073741824),
+      traffic_manual_offset_bytes: offsetValue === initialOffset ? offsetBytes : Math.round(offsetGiB * 1073741824),
     };
     const calibrateInput = document.getElementById('node-calibrate-used');
     if (calibrateInput && String(calibrateInput.value || '').trim() !== '') {
+      if (calibrationPaused) {
+        Toast.error(calibrationHint);
+        return;
+      }
       const calGiB = Number(calibrateInput.value);
       if (!Number.isFinite(calGiB) || calGiB < 0) {
         Toast.error('校准已用量必须为非负数字');
@@ -851,6 +872,7 @@ function openNodeForm(node) {
     button.textContent = '保存中…';
     try {
       if (editing) {
+        if (initialCycleStart != null) payload.expected_cycle_start_ms = initialCycleStart;
         payload.enabled = document.getElementById('node-enabled').checked;
         const result = await API.updateNode(node.id, payload);
         if (!result) return;
@@ -1052,7 +1074,7 @@ function renderSiteSchedules() {
           : site.site_enabled === false ? '站点已停用 · 节点调度未启用' : '主控模式 · 节点调度未启用';
     const siteAvatarHTML = typeof renderSiteIcon === 'function'
       ? renderSiteIcon({ name: site.site_name, icon_name: site.site_icon_name, icon_url: site.site_icon_url }, 'route-site-icon')
-      : `<span class="site-icon route-site-icon" aria-hidden="true"><span class="site-icon-fallback">${esc(String(site.site_name || '?').trim().slice(0, 1) || '?')}</span></span>`;
+      : `<span class="site-icon route-site-icon" aria-hidden="true"><span class="site-icon-fallback">${esc(Array.from(String(site.site_name || '').trim())[0] || '?')}</span></span>`;
     return `<article class="node-site-row route-row" data-site-id="${id}">
       <div class="route-summary"><div class="route-identity">${siteAvatarHTML}<div class="route-identity-text"><strong>${esc(site.site_name)}</strong><span class="console-mono">${esc(site.public_host || '未配置域名')}</span></div></div><div class="route-destination"><strong>${routeDestination}</strong>${!cleanupPending && savedEnabled && site.site_enabled !== false && Number(site.desired_node_id) !== Number(site.applied_node_id) ? `<small>正在切换至 ${esc(site.desired_node_name || nodeName(site.desired_node_id))}</small>` : ''}</div><span class="route-policy">${routePolicy}</span><span class="console-status route-state is-${tone}" data-role="site-state" aria-label="${esc(stateLabel)}">${compactStatus}</span><button type="button" class="console-button route-edit-button" data-action="edit-site" aria-expanded="${open}" aria-controls="site-editor-${id}">${open ? '收起' : '调整'}</button></div>
       <div class="route-editor" id="site-editor-${id}" ${open ? '' : 'hidden'}>

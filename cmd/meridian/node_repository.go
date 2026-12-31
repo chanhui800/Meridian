@@ -36,6 +36,7 @@ var (
 	errInvalidAgentToken     = errors.New("invalid agent token")
 	errStaleAgentSession     = errors.New("stale agent session; fetch a fresh agent configuration")
 	errManualNodeUnavailable = errors.New("manual node is unavailable")
+	errOfflineCalibration    = errors.New("节点已离线，请等待 Agent 恢复上报后再校准已用量")
 	errPersistentJWTRequired = errors.New("Agent nodes require a persistent JWT_SECRET")
 )
 
@@ -167,6 +168,7 @@ type NodeCreateInput struct {
 	ResetDay                 int
 	TrafficManualOffsetBytes int64
 	CalibratedUsedBytes      *int64
+	ExpectedCycleStartMS     *int64 `json:"expected_cycle_start_ms,omitempty"`
 }
 
 type NodeReport struct {
@@ -182,6 +184,7 @@ type NodeReport struct {
 	TelemetrySequence             int64                    `json:"telemetry_sequence,omitempty"`
 	SampledAtMS                   int64                    `json:"sampled_at_ms,omitempty"`
 	InterfaceName                 string                   `json:"interface_name"`
+	NICCounters                   []nicDeviceCounter       `json:"nic_counters,omitempty"`
 	NetAddresses                  []NodeNetAddress         `json:"net_addresses,omitempty"`
 	NetworkInterfaces             []NodeNetworkInterface   `json:"network_interfaces,omitempty"`
 	RXBytes                       int64                    `json:"rx_bytes"`
@@ -238,6 +241,7 @@ type NodeLiveReport struct {
 	TelemetrySequence int64                 `json:"telemetry_sequence,omitempty"`
 	SampledAtMS       int64                 `json:"sampled_at_ms"`
 	InterfaceName     string                `json:"interface_name,omitempty"`
+	NICCounters       []nicDeviceCounter    `json:"nic_counters,omitempty"`
 	RXBytes           int64                 `json:"rx_bytes,omitempty"`
 	TXBytes           int64                 `json:"tx_bytes,omitempty"`
 	NICDownloadBPS    float64               `json:"nic_download_bps,omitempty"`
@@ -647,7 +651,7 @@ func rebaseActiveNodeCyclesForTimezoneTx(tx *sql.Tx, oldOffsetMinutes, newOffset
 	}
 	nowMS := now.UnixMilli()
 	for _, target := range targets {
-		if _, err := tx.Exec(`UPDATE control_nodes SET cycle_started_at_ms=?, updated_at_ms=? WHERE id=?`,
+		if _, err := tx.Exec(`UPDATE control_nodes SET alert_cycle_id=COALESCE(alert_cycle_id,cycle_started_at_ms), cycle_started_at_ms=?, updated_at_ms=? WHERE id=?`,
 			target.newStart, nowMS, target.id); err != nil {
 			return err
 		}
@@ -658,7 +662,7 @@ func rebaseActiveNodeCyclesForTimezoneTx(tx *sql.Tx, oldOffsetMinutes, newOffset
 		oldStart := nodeCycleStart(now, hostResetDay, oldOffsetMinutes)
 		newStart := nodeCycleStart(now, hostResetDay, newOffsetMinutes)
 		if hostStarted >= oldStart && hostStarted != newStart {
-			if _, err := tx.Exec(`UPDATE host_traffic_state SET cycle_started_at_ms=?, updated_at_ms=? WHERE id=1`, newStart, nowMS); err != nil {
+			if _, err := tx.Exec(`UPDATE host_traffic_state SET alert_cycle_id=COALESCE(alert_cycle_id,cycle_started_at_ms), cycle_started_at_ms=?, updated_at_ms=? WHERE id=1`, newStart, nowMS); err != nil {
 				return err
 			}
 		}
@@ -694,7 +698,7 @@ func (d *DB) resetDueNodeCycles(now time.Time) error {
 		return err
 	}
 	for _, cycle := range due {
-		if _, err := d.db.Exec(`UPDATE control_nodes SET period_rx_bytes=0, period_tx_bytes=0, period_proxy_rx=0, period_proxy_tx=0, traffic_manual_offset_bytes=0,
+		if _, err := d.db.Exec(`UPDATE control_nodes SET alert_cycle_id=NULL, period_rx_bytes=0, period_tx_bytes=0, period_proxy_rx=0, period_proxy_tx=0, traffic_manual_offset_bytes=0,
 			cycle_started_at_ms=?, updated_at_ms=? WHERE id=? AND cycle_started_at_ms < ?`, cycle.start, now.UnixMilli(), cycle.id, cycle.start); err != nil {
 			return err
 		}
@@ -1538,17 +1542,23 @@ func (d *DB) UpdateControlNode(id int64, input NodeCreateInput, enabled bool, no
 		return ControlNode{}, err
 	}
 	defer tx.Rollback()
-	var currentAddress, currentDNSPublish, currentAddressV4, currentAddressV6, currentBillingInterfaces, uninstallRequestID string
+	var currentAddress, currentDNSPublish, currentAddressV4, currentAddressV6, uninstallRequestID string
 	var deletionPending int
 	var currentPort, currentResetDay, currentEnabled int
-	var currentPeriodRX, currentPeriodTX int64
-	if err := tx.QueryRow("SELECT address,dns_publish,address_v4,address_v6,billing_interfaces,https_port,reset_day,enabled,uninstall_request_id,deletion_pending,period_rx_bytes,period_tx_bytes FROM control_nodes WHERE id=?", id).Scan(&currentAddress, &currentDNSPublish, &currentAddressV4, &currentAddressV6, &currentBillingInterfaces, &currentPort, &currentResetDay, &currentEnabled, &uninstallRequestID, &deletionPending, &currentPeriodRX, &currentPeriodTX); errors.Is(err, sql.ErrNoRows) {
+	var currentPeriodRX, currentPeriodTX, enrolledMS, lastSeenMS, currentCycleMS int64
+	if err := tx.QueryRow(`SELECT address,dns_publish,address_v4,address_v6,https_port,reset_day,enabled,uninstall_request_id,
+		deletion_pending,period_rx_bytes,period_tx_bytes,enrolled_at_ms,last_seen_at_ms,cycle_started_at_ms FROM control_nodes WHERE id=?`, id).Scan(
+		&currentAddress, &currentDNSPublish, &currentAddressV4, &currentAddressV6, &currentPort, &currentResetDay, &currentEnabled,
+		&uninstallRequestID, &deletionPending, &currentPeriodRX, &currentPeriodTX, &enrolledMS, &lastSeenMS, &currentCycleMS); errors.Is(err, sql.ErrNoRows) {
 		return ControlNode{}, errNodeNotFound
 	} else if err != nil {
 		return ControlNode{}, err
 	}
 	if uninstallRequestID != "" || deletionPending != 0 {
 		return ControlNode{}, errors.New("node deletion is already pending")
+	}
+	if input.ExpectedCycleStartMS != nil && *input.ExpectedCycleStartMS != currentCycleMS {
+		return ControlNode{}, errStaleBillingCycle
 	}
 	portChanged := currentPort != input.Port
 	currentListenerNode := ControlNode{Address: currentAddress, AddressV4: currentAddressV4, AddressV6: currentAddressV6, DNSPublish: currentDNSPublish}
@@ -1560,6 +1570,12 @@ func (d *DB) UpdateControlNode(id int64, input NodeCreateInput, enabled bool, no
 	enabledChanged := currentEnabled != sqliteBool(enabled)
 	manualOffset := input.TrafficManualOffsetBytes
 	if input.CalibratedUsedBytes != nil {
+		// A reconnect can still deliver all bytes since this baseline. A
+		// vendor reading taken while offline would include those bytes twice.
+		// Initial calibration before the first report has no such baseline.
+		if enrolledMS > 0 && lastSeenMS > 0 && now.Sub(time.UnixMilli(lastSeenMS)) > nodeOnlineWindow {
+			return ControlNode{}, errOfflineCalibration
+		}
 		effectiveRX, effectiveTX := currentPeriodRX, currentPeriodTX
 		if currentResetDay != input.ResetDay {
 			effectiveRX, effectiveTX = 0, 0
@@ -1575,7 +1591,7 @@ func (d *DB) UpdateControlNode(id int64, input NodeCreateInput, enabled bool, no
 	if currentResetDay != input.ResetDay {
 		cycleStart := nodeCycleStart(now, input.ResetDay, scheduleTimezone)
 		result, err = tx.Exec(`UPDATE control_nodes SET name=?,icon_name=?,icon_url=?,address=?,address_v4=?,address_v6=?,dns_publish=?,address_source='manual',address_v6_source='manual',entry_mode='direct',http_port=0,https_port=?,enabled=?,priority=?,traffic_quota=?,billing_mode=?,billing_interfaces=?,reset_day=?,traffic_manual_offset_bytes=?,
-			cycle_started_at_ms=?,period_rx_bytes=0,period_tx_bytes=0,period_proxy_rx=0,period_proxy_tx=0,updated_at_ms=? WHERE id=?`,
+			cycle_started_at_ms=?,alert_cycle_id=NULL,period_rx_bytes=0,period_tx_bytes=0,period_proxy_rx=0,period_proxy_tx=0,updated_at_ms=? WHERE id=?`,
 			input.Name, input.IconName, input.IconURL, input.Address, input.AddressV4, input.AddressV6, input.DNSPublish, input.Port, sqliteBool(enabled), input.Priority, input.TrafficQuota, input.BillingMode, billingInterfacesCSV, input.ResetDay, manualOffset, cycleStart, now.UnixMilli(), id)
 	} else {
 		result, err = tx.Exec(`UPDATE control_nodes SET name=?,icon_name=?,icon_url=?,address=?,address_v4=?,address_v6=?,dns_publish=?,address_source='manual',address_v6_source='manual',entry_mode='direct',http_port=0,https_port=?,enabled=?,priority=?,traffic_quota=?,billing_mode=?,billing_interfaces=?,traffic_manual_offset_bytes=?,updated_at_ms=? WHERE id=?`,
@@ -2067,7 +2083,7 @@ func (d *DB) EnrollControlNodeFromSource(token string, now time.Time, sourceIP s
 	result, err := tx.Exec(`UPDATE control_nodes SET enrollment_token_hash='',enrollment_expires_at_ms=0,
 		agent_token_hash=?,probe_secret_ciphertext=?,
 		active_agent_session_id='',agent_session_epoch=0,agent_lease_id='',agent_lease_expires_at_ms=0,
-		last_boot_id='',last_raw_rx_bytes=0,last_raw_tx_bytes=0,last_report_session_id='',last_sequence=0,
+		last_boot_id='',last_raw_rx_bytes=0,last_raw_tx_bytes=0,last_nic_counters='',last_report_session_id='',last_sequence=0,
 		applied_config_hash='',applied_config_revision=0,desired_config_hash='',desired_config_revision=0,
 		config_dirty=1,config_revision=config_revision+1,
 		agent_apply_error='',agent_apply_error_at_ms=0,agent_apply_failures=0,agent_listener_error='',
@@ -2114,6 +2130,9 @@ func validateNodeReport(report NodeReport) error {
 	}
 	if report.Sequence <= 0 || report.TelemetrySequence < 0 || report.RXBytes < 0 || report.TXBytes < 0 || report.CacheClearGeneration < 0 {
 		return errors.New("invalid traffic counters")
+	}
+	if err := validateNICCounters(report.NICCounters, report.InterfaceName, report.RXBytes, report.TXBytes); err != nil {
+		return err
 	}
 	if report.InterfaceName == "" || len(report.InterfaceName) > 160 || len(report.AgentVersion) > 128 || len(report.AppliedConfigHash) > 128 || len(report.ApplyError) > 1024 || len(report.ListenerError) > 1024 || len(report.EventSpoolError) > 1024 || report.EventQueueDepth < 0 || report.EventQueueDepth > edgeEventQueueLimit || report.EventDropped < 0 {
 		return errors.New("invalid agent metadata")
@@ -2707,8 +2726,9 @@ func (d *DB) recordNodeReportCommit(agentToken string, report NodeReport, now ti
 	var legacyAddress, addressSource, nodeDNSPublish, nodeAddressV4, nodeAddressV6, nodeAddressV6Source, selectedInterfaces string
 	var activeSessionEpoch int64
 	var configDirty, configRevision, desiredConfigRevision, appliedConfigRevision int64
-	err = tx.QueryRow(`SELECT id,last_sequence,last_raw_rx_bytes,last_raw_tx_bytes,cycle_started_at_ms,last_seen_at_ms,last_boot_id,last_report_session_id,active_agent_session_id,agent_session_epoch,agent_lease_id,cache_clear_generation,desired_config_hash,config_dirty,agent_apply_error,agent_apply_failures,config_revision,desired_config_revision,applied_config_revision,agent_version,address,address_source,reported_interfaces,dns_publish,address_v4,address_v6,address_v6_source,reported_net_addresses,billing_interfaces FROM control_nodes WHERE agent_token_hash=?`, hashNodeToken(agentToken)).Scan(
-		&id, &lastSequence, &lastRX, &lastTX, &cycleStartedAtMS, &lastSeenAtMS, &lastBootID, &lastSessionID, &activeSessionID, &activeSessionEpoch, &agentLeaseID, &cacheClearGeneration, &desiredConfigHash, &configDirty, &previousApplyError, &previousApplyFailures, &configRevision, &desiredConfigRevision, &appliedConfigRevision, &previousAgentVersion, &legacyAddress, &addressSource, &previousInterfacesJSON, &nodeDNSPublish, &nodeAddressV4, &nodeAddressV6, &nodeAddressV6Source, &previousAddressesJSON, &selectedInterfaces)
+	var lastCounters string
+	err = tx.QueryRow(`SELECT id,last_sequence,last_raw_rx_bytes,last_raw_tx_bytes,cycle_started_at_ms,last_seen_at_ms,last_boot_id,last_report_session_id,active_agent_session_id,agent_session_epoch,agent_lease_id,cache_clear_generation,desired_config_hash,config_dirty,agent_apply_error,agent_apply_failures,config_revision,desired_config_revision,applied_config_revision,agent_version,address,address_source,reported_interfaces,dns_publish,address_v4,address_v6,address_v6_source,reported_net_addresses,billing_interfaces,last_nic_counters FROM control_nodes WHERE agent_token_hash=?`, hashNodeToken(agentToken)).Scan(
+		&id, &lastSequence, &lastRX, &lastTX, &cycleStartedAtMS, &lastSeenAtMS, &lastBootID, &lastSessionID, &activeSessionID, &activeSessionEpoch, &agentLeaseID, &cacheClearGeneration, &desiredConfigHash, &configDirty, &previousApplyError, &previousApplyFailures, &configRevision, &desiredConfigRevision, &appliedConfigRevision, &previousAgentVersion, &legacyAddress, &addressSource, &previousInterfacesJSON, &nodeDNSPublish, &nodeAddressV4, &nodeAddressV6, &nodeAddressV6Source, &previousAddressesJSON, &selectedInterfaces, &lastCounters)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nodeReportCommitResult{}, errInvalidAgentToken
 	}
@@ -2772,17 +2792,11 @@ func (d *DB) recordNodeReportCommit(agentToken string, report NodeReport, now ti
 		}
 	}
 	deltaRX, deltaTX := int64(0), int64(0)
-	if !billingInterfaceMatches(parseBillingInterfacesCSV(selectedInterfaces), strings.TrimSpace(report.InterfaceName)) {
-		// Preserve the site's separate report epoch and the 5s heartbeat.
-		// Empty the NIC baseline so recovery cannot charge the missing interval.
-		report.InterfaceName, counterEpoch, report.RXBytes, report.TXBytes = nicUnavailable, "", 0, 0
-	} else if counterEpoch == lastBootID && (sessionID != lastSessionID || report.Sequence > lastSequence) {
-		if report.RXBytes >= lastRX {
-			deltaRX = report.RXBytes - lastRX
-		}
-		if report.TXBytes >= lastTX {
-			deltaTX = report.TXBytes - lastTX
-		}
+	reading := nicReading{counterEpoch, report.RXBytes, report.TXBytes, report.NICCounters}
+	current, label, _ := reading.selected(strings.TrimSpace(report.InterfaceName),parseBillingInterfacesCSV(selectedInterfaces))
+	report.InterfaceName, counterEpoch, report.RXBytes, report.TXBytes, report.NICCounters = label, current.epoch, current.rx, current.tx, current.devices
+	if sessionID != lastSessionID || report.Sequence > lastSequence {
+		deltaRX, deltaTX, _ = current.delta(storedNICReading(lastBootID, lastRX, lastTX, lastCounters))
 	}
 	periodDeltaRX, periodDeltaTX := deltaRX, deltaTX
 	if cycleStartedAtMS > 0 && lastSeenAtMS > 0 && lastSeenAtMS < cycleStartedAtMS {
@@ -2879,16 +2893,15 @@ func (d *DB) recordNodeReportCommit(agentToken string, report NodeReport, now ti
 	if delayedFullReport {
 		// Out-of-order delayed heartbeats must never regress runtime config,
 		// listener/apply errors, or interface inventory from a newer sequence.
-		// Preserve a pre-cycle last_seen_at_ms so a delayed report arriving
-		// after a billing cycle reset cannot defeat cross-cycle proration for
-		// the next real post-reset report.
+		// A retry may renew the process lease, but it does not advance the
+		// NIC reading. Keep its original time boundary for both cross-cycle
+		// proration and the offline calibration guard.
 		if _, err = tx.Exec(`UPDATE control_nodes SET
 			cache_clear_applied_generation=CASE WHEN ? > cache_clear_applied_generation AND ? <= ? THEN ? ELSE cache_clear_applied_generation END,
 			agent_lease_expires_at_ms=?,
-			last_seen_at_ms=CASE WHEN cycle_started_at_ms>0 AND last_seen_at_ms>0 AND last_seen_at_ms<cycle_started_at_ms THEN last_seen_at_ms ELSE ? END,
 			updated_at_ms=? WHERE id=?`,
 			report.CacheClearGeneration, report.CacheClearGeneration, cacheClearGeneration, report.CacheClearGeneration,
-			now.Add(agentLeaseTTL).UnixMilli(), now.UnixMilli(), now.UnixMilli(), id); err != nil {
+			now.Add(agentLeaseTTL).UnixMilli(), now.UnixMilli(), id); err != nil {
 			return nodeReportCommitResult{}, err
 		}
 	} else {
@@ -2897,9 +2910,9 @@ func (d *DB) recordNodeReportCommit(agentToken string, report NodeReport, now ti
 				period_tx_bytes=CASE WHEN period_tx_bytes > 9223372036854775807 - ? THEN 9223372036854775807 ELSE period_tx_bytes + ? END,
 				lifetime_rx_bytes=CASE WHEN lifetime_rx_bytes > 9223372036854775807 - ? THEN 9223372036854775807 ELSE lifetime_rx_bytes + ? END,
 				lifetime_tx_bytes=CASE WHEN lifetime_tx_bytes > 9223372036854775807 - ? THEN 9223372036854775807 ELSE lifetime_tx_bytes + ? END,
-				last_raw_rx_bytes=?,last_raw_tx_bytes=?,
+				last_raw_rx_bytes=?,last_raw_tx_bytes=?,last_nic_counters=?,
 				last_boot_id=?,last_report_session_id=?,last_sequence=?,interface_name=?,agent_version=?,reported_net_addresses=?,reported_interfaces=?,applied_config_hash=?,applied_config_revision=?,agent_apply_error=?,agent_apply_error_at_ms=?,agent_apply_failures=?,agent_listener_error=?,event_spool_error=?,event_queue_depth=?,event_dropped=?,config_dirty=CASE WHEN ? THEN 0 ELSE config_dirty END,cache_clear_applied_generation=CASE WHEN ? > cache_clear_applied_generation AND ? <= ? THEN ? ELSE cache_clear_applied_generation END,agent_lease_expires_at_ms=?,last_seen_at_ms=?,updated_at_ms=? WHERE id=?`,
-			periodDeltaRX, periodDeltaRX, periodDeltaTX, periodDeltaTX, deltaRX, deltaRX, deltaTX, deltaTX, report.RXBytes, report.TXBytes, counterEpoch, sessionID, report.Sequence,
+			periodDeltaRX, periodDeltaRX, periodDeltaTX, periodDeltaTX, deltaRX, deltaRX, deltaTX, deltaTX, report.RXBytes, report.TXBytes, encodeNICCounters(report.NICCounters), counterEpoch, sessionID, report.Sequence,
 			strings.TrimSpace(report.InterfaceName), strings.TrimSpace(report.AgentVersion), string(addressesJSON), string(interfacesJSON), appliedHash, report.AppliedConfigRevision, applyError, applyErrorAtMS, applyFailures, listenerError, strings.TrimSpace(report.EventSpoolError), report.EventQueueDepth, report.EventDropped,
 			clearAppliedConfig,
 			report.CacheClearGeneration, report.CacheClearGeneration, cacheClearGeneration, report.CacheClearGeneration,

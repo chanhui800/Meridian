@@ -59,6 +59,9 @@ func validateNodeLiveReport(report NodeLiveReport, now time.Time) error {
 	if len(strings.TrimSpace(report.InterfaceName)) > 160 || report.RXBytes < 0 || report.TXBytes < 0 {
 		return errors.New("invalid live nic metadata")
 	}
+	if err := validateNICCounters(report.NICCounters, report.InterfaceName, report.RXBytes, report.TXBytes); err != nil {
+		return err
+	}
 	if report.NICRateValid && (math.IsNaN(report.NICDownloadBPS) || math.IsInf(report.NICDownloadBPS, 0) || report.NICDownloadBPS < 0 || report.NICDownloadBPS > maxAgentNICRateBPS ||
 		math.IsNaN(report.NICUploadBPS) || math.IsInf(report.NICUploadBPS, 0) || report.NICUploadBPS < 0 || report.NICUploadBPS > maxAgentNICRateBPS) {
 		return errors.New("invalid live nic rate")
@@ -308,7 +311,8 @@ func (d *DB) recordNodeLiveReport(nodeID int64, report NodeLiveReport, now time.
 	}
 	d.agentLiveMu.Unlock()
 	if report.InterfaceName != "" || report.NICRateValid {
-		d.RecordLiveNICTelemetryOrdered(nodeID, report.ReportSessionID, report.TelemetrySequence, report.InterfaceName, report.RXBytes, report.TXBytes, report.NICDownloadBPS, report.NICUploadBPS, report.NICRateValid, report.SampledAtMS, now, report.CounterEpoch)
+		reading := nicReading{report.CounterEpoch, report.RXBytes, report.TXBytes, report.NICCounters}
+		d.recordLiveNICReading(nodeID, report.ReportSessionID, report.TelemetrySequence, report.InterfaceName, reading, report.NICDownloadBPS, report.NICUploadBPS, report.NICRateValid, report.SampledAtMS, now)
 	}
 	return accepted, discarded, nil
 }

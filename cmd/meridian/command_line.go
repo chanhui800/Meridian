@@ -63,6 +63,68 @@ func runHealthcheckCommand() error {
 	return runHealthcheckForDatabase(dbPath)
 }
 
+// The effective domain comes from panel settings, which can supersede the
+// environment. Keep the numeric port marker compatible with older helpers.
+func writePanelHealthMarkers(dbPath, bind, domain string, port int) error {
+	marker := panelPortMarkerPath(dbPath)
+	if marker == "" {
+		return nil
+	}
+	bind = strings.TrimSpace(bind)
+	if ip := net.ParseIP(strings.Trim(bind, "[]")); ip != nil {
+		bind = ip.String()
+	}
+	if err := writePrivateFileAtomic(filepath.Join(filepath.Dir(marker), "panel-health"), []byte(bind+"\n"+domain+"\n")); err != nil {
+		return err
+	}
+	return writePrivateFileAtomic(marker, []byte(strconv.Itoa(port)+"\n"))
+}
+
+func panelHealthTargets(dbPath string) ([]string, string, error) {
+	bind, domain := os.Getenv("PANEL_BIND_ADDR"), os.Getenv("PANEL_DOMAIN")
+	// #nosec G703 G304 -- DB_PATH is an administrator-controlled local database location; this only reads the sibling panel-health marker written by Meridian itself.
+	data, err := os.ReadFile(filepath.Join(filepath.Dir(dbPath), "panel-health"))
+	if err == nil {
+		parts := strings.Split(string(data), "\n")
+		if len(parts) != 3 || parts[2] != "" {
+			return nil, "", errors.New("invalid panel health marker")
+		}
+		bind, domain = parts[0], parts[1]
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, "", err
+	}
+	bind = strings.TrimSpace(bind)
+	ip := net.ParseIP(strings.Trim(bind, "[]"))
+	if bind == "" || (ip != nil && ip.IsUnspecified()) {
+		return []string{"127.0.0.1", "::1"}, "", nil
+	}
+	if ip == nil {
+		return nil, "", errors.New("invalid panel bind address")
+	}
+	if ip.IsLoopback() {
+		return []string{ip.String()}, "", nil
+	}
+	// Never use a configured name for DNS resolution or probe a non-local IP.
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil, "", err
+	}
+	for _, a := range addrs {
+		var localIP net.IP
+		switch addr := a.(type) {
+		case *net.IPNet:
+			localIP = addr.IP
+		case *net.IPAddr:
+			localIP = addr.IP
+		}
+		if localIP != nil && localIP.Equal(ip) {
+			name, err := normalizePublicHost(domain)
+			return []string{ip.String()}, name, err
+		}
+	}
+	return nil, "", errors.New("panel listener address is not local")
+}
+
 func runHealthcheckForDatabase(dbPath string) error {
 	markerPath := filepath.Join(filepath.Dir(dbPath), "panel-port")
 	// #nosec G703 G304 -- DB_PATH is an administrator-controlled local database location; this only reads the sibling panel-port marker written by Meridian itself.
@@ -75,10 +137,15 @@ func runHealthcheckForDatabase(dbPath string) error {
 		return fmt.Errorf("invalid panel port %q", strings.TrimSpace(string(marker)))
 	}
 
+	hosts, domain, err := panelHealthTargets(dbPath)
+	if err != nil {
+		return err
+	}
 	transport := &http.Transport{
-		// #nosec G402 -- the healthcheck connects only to the fixed 127.0.0.1 host; the configured panel certificate normally names its public domain rather than loopback.
+		// #nosec G402 -- local readiness only, including locally issued panel certificates.
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 	}
+	transport.TLSClientConfig.ServerName = domain
 	defer transport.CloseIdleConnections()
 	client := &http.Client{
 		Transport: transport,
@@ -88,17 +155,18 @@ func runHealthcheckForDatabase(dbPath string) error {
 		},
 	}
 	var lastErr error
-	hosts := []string{"127.0.0.1", "::1"}
-	if rawBind := strings.Trim(strings.TrimSpace(os.Getenv("PANEL_BIND_ADDR")), "[]"); rawBind != "" {
-		if ip := net.ParseIP(rawBind); ip != nil && !ip.IsUnspecified() && !ip.IsLoopback() {
-			hosts = append([]string{ip.String()}, hosts...)
-		}
-	}
 	for _, scheme := range []string{"https", "http"} {
 		for _, host := range hosts {
 			endpoint := fmt.Sprintf("%s://%s/api/auth/check", scheme, net.JoinHostPort(host, strconv.Itoa(port)))
-			// #nosec G704 -- scheme and host are selected from fixed loopback lists, path is constant, and port is range-validated.
-			resp, requestErr := client.Get(endpoint)
+			req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+			if err != nil {
+				return err
+			}
+			if domain != "" {
+				req.Host = net.JoinHostPort(domain, strconv.Itoa(port))
+			}
+			// #nosec G704 -- numeric local interface only; domain is used solely for Host and SNI.
+			resp, requestErr := client.Do(req)
 			if requestErr != nil {
 				lastErr = requestErr
 				continue
@@ -415,13 +483,14 @@ func panelListenAddress(bindAddress string, port int) (string, error) {
 	if bindAddress == "" {
 		bindAddress = "0.0.0.0"
 	}
-	if net.ParseIP(bindAddress) == nil {
+	ip := net.ParseIP(strings.Trim(bindAddress, "[]"))
+	if ip == nil {
 		return "", fmt.Errorf("PANEL_BIND_ADDR must be an IP address, got %q", bindAddress)
 	}
 	if port < 1 || port > 65535 {
 		return "", fmt.Errorf("panel port must be between 1 and 65535, got %d", port)
 	}
-	return net.JoinHostPort(bindAddress, strconv.Itoa(port)), nil
+	return net.JoinHostPort(ip.String(), strconv.Itoa(port)), nil
 }
 
 func envBool(name string) bool {

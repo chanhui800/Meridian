@@ -115,7 +115,7 @@ func resetHostTrafficCycleTx(tx *sql.Tx, now time.Time, scheduleTimezone int) er
 	if start >= due {
 		return nil
 	}
-	_, err := tx.Exec(`UPDATE host_traffic_state SET cycle_started_at_ms=?,period_rx_bytes=0,period_tx_bytes=0,
+	_, err := tx.Exec(`UPDATE host_traffic_state SET cycle_started_at_ms=?,alert_cycle_id=NULL,period_rx_bytes=0,period_tx_bytes=0,
 		period_proxy_rx=0,period_proxy_tx=0,traffic_manual_offset_bytes=0,updated_at_ms=? WHERE id=1`, due, now.UnixMilli())
 	return err
 }

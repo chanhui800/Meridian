@@ -37,10 +37,10 @@ func newConfiguredProxyTransport(pathTargetMode bool) *http.Transport {
 }
 
 func (pm *ProxyManager) StartSite(site Site) error {
-	return pm.startSiteWithPlayback(site, nil)
+	return pm.startSiteWithPlayback(site, nil, nil)
 }
 
-func (pm *ProxyManager) startSiteWithPlayback(site Site, previous *dynamicSiteState) error {
+func (pm *ProxyManager) startSiteWithPlayback(site Site, previous *dynamicSiteState, failoverState *upstreamFailoverState) error {
 	pm.lifecycleMu.Lock()
 	defer pm.lifecycleMu.Unlock()
 	if pm.shutdownStarted.Load() {
@@ -154,6 +154,9 @@ func (pm *ProxyManager) startSiteWithPlayback(site Site, previous *dynamicSiteSt
 		configuredAuthorities[authority] = true
 	}
 	var dynamicState *dynamicSiteState
+	if failoverState == nil {
+		failoverState = newUpstreamFailoverState()
+	}
 	if pathTargetMode {
 		// Structured media rewriting still needs bounded per-site parse memory,
 		// but this mode must never mint dynamic capabilities or validate targets
@@ -190,7 +193,7 @@ func (pm *ProxyManager) startSiteWithPlayback(site Site, previous *dynamicSiteSt
 		hijackedConns:  make(map[net.Conn]struct{}),
 		trustedProxies: append([]*net.IPNet(nil), pm.trustedProxies...),
 		dynamicState:   dynamicState,
-		failoverState:  newUpstreamFailoverState(),
+		failoverState:  failoverState,
 		trafficCounter: site.runtimeTrafficCounter,
 	}
 	if site.runtimeTrafficCounter != nil && site.runtimeTrafficCounter.requestSlots != nil {
@@ -242,7 +245,7 @@ func (pm *ProxyManager) startSiteWithPlayback(site Site, previous *dynamicSiteSt
 		if isRedirectMode {
 			return target
 		}
-		return upstreamTargetForRequest(r, target, playbackTarget)
+		return upstreamTargetForRequestWithPrefixes(r, target, playbackTarget, site.PathPrefix, target.Path)
 	}
 	allowsFailover := func(r *http.Request, upstream *url.URL) bool {
 		if len(failoverTargets) < 2 || !sameConfiguredUpstreamURL(upstream, target) || len(configuredHeaders.values) != 0 ||
@@ -256,12 +259,26 @@ func (pm *ProxyManager) startSiteWithPlayback(site Site, previous *dynamicSiteSt
 		// playback destination. Ordinary APIs, including replayable PlaybackInfo,
 		// can use the backup lines.
 		path := r.URL.Path
-		source := dynamicStructuredRequestSource(path)
-		if isPlaybackRequest(path) || isPlaybackRedirectEndpoint(path) ||
-			source == dynamicDiscoverySourceHLS || source == dynamicDiscoverySourceDASH || isMainVideoStreamRequest(r) {
+		upstreamPath := ""
+		if upstream != nil {
+			upstreamPath = upstream.Path
+		}
+		source := dynamicStructuredRequestSourceWithPrefixes(path, site.PathPrefix, upstreamPath)
+		if isPlaybackRequestWithPrefixes(path, site.PathPrefix, upstreamPath) ||
+			isPlaybackRedirectEndpointWithPrefixes(path, site.PathPrefix, upstreamPath) ||
+			source == dynamicDiscoverySourceHLS || source == dynamicDiscoverySourceDASH ||
+			isMainVideoStreamRequestWithPrefixes(r, site.PathPrefix, upstreamPath) {
 			return false
 		}
-		return dynamicState == nil || !dynamicState.hasLearnedPlaybackPath(path, time.Now())
+		if dynamicState == nil {
+			return true
+		}
+		now := time.Now()
+		if dynamicState.hasLearnedPlaybackPath(path, now) {
+			return false
+		}
+		stripped := stripKnownSitePathPrefixes(path, site.PathPrefix, upstreamPath)
+		return stripped == path || !dynamicState.hasLearnedPlaybackPath(stripped, now)
 	}
 	proxyTransport := newConfiguredProxyTransport(pathTargetMode)
 	var proxyRoundTripper http.RoundTripper = proxyTransport
@@ -284,13 +301,17 @@ func (pm *ProxyManager) startSiteWithPlayback(site Site, previous *dynamicSiteSt
 		BufferPool: sharedProxyBufferPool,
 		Rewrite: func(proxyReq *httputil.ProxyRequest) {
 			ingressPrefix, _ := proxyReq.In.Context().Value(pathIngressContextKey{}).(string)
+			upstream := routedUpstream(proxyReq.In)
+			upstreamPath := ""
+			if upstream != nil {
+				upstreamPath = upstream.Path
+			}
 			if redirectPolicy.configured {
-				if eligible := isDynamicRedirectEligibleRequestForState(proxyReq.In, dynamicState); eligible {
+				if eligible := isDynamicRedirectEligibleRequestForStateWithPrefixes(proxyReq.In, dynamicState, site.PathPrefix, upstreamPath); eligible {
 					ctx := context.WithValue(proxyReq.Out.Context(), dynamicRequestEligibleContextKey{}, true)
 					proxyReq.Out = proxyReq.Out.WithContext(ctx)
 				}
 			}
-			upstream := routedUpstream(proxyReq.In)
 			proxyReq.Out = proxyReq.Out.WithContext(context.WithValue(proxyReq.Out.Context(), configuredUpstreamContextKey{}, upstream))
 			if tracker := backendAddressTrackerFromContext(proxyReq.Out.Context()); tracker != nil {
 				tracker.SetURL(upstream)
@@ -320,7 +341,7 @@ func (pm *ProxyManager) startSiteWithPlayback(site Site, previous *dynamicSiteSt
 			if allowsFailover(proxyReq.In, upstream) {
 				proxyReq.Out = withFailoverRequestPlan(proxyReq.Out, &originalURL, failoverTargets, target, redirectPolicy.limits.MaxBodyBytes)
 			}
-			source := dynamicStructuredRequestIdentity(proxyReq.In)
+			source := dynamicStructuredRequestIdentityWithPrefixes(proxyReq.In, site.PathPrefix, upstreamPath)
 			if pathTargetMode {
 				source = pathTargetStructuredRequestIdentity(proxyReq.In)
 			}
@@ -473,6 +494,7 @@ func (pm *ProxyManager) startSiteWithPlayback(site Site, previous *dynamicSiteSt
 			dynamicTransportFactory:  pm.dynamicTransportFactory,
 			dynamicState:             dynamicState,
 			capabilityIssuer:         dynamicIssuer,
+			pathPrefix:               site.PathPrefix,
 			mainVideoDirect:          site.MainVideoStreamMode == mainVideoStreamModeDirect,
 			database:                 pm.database,
 			siteID:                   site.ID,
@@ -763,12 +785,19 @@ func (pm *ProxyManager) startSiteWithPlayback(site Site, previous *dynamicSiteSt
 			return
 		}
 
-		if site.MainVideoStreamMode == mainVideoStreamModeDirect && isMainVideoStreamRequest(r) {
-			directTarget := mainVideoDirectTarget(r, routedUpstream(r))
-			if tracker := backendAddressTrackerFromContext(r.Context()); tracker != nil {
-				tracker.SetURL(directTarget)
+		if site.MainVideoStreamMode == mainVideoStreamModeDirect {
+			directUpstream := routedUpstream(r)
+			directUpstreamPath := ""
+			if directUpstream != nil {
+				directUpstreamPath = directUpstream.Path
 			}
-			r = r.WithContext(context.WithValue(r.Context(), mainVideoDirectFallbackContextKey{}, directTarget))
+			if isMainVideoStreamRequestWithPrefixes(r, site.PathPrefix, directUpstreamPath) {
+				directTarget := mainVideoDirectTarget(r, directUpstream)
+				if tracker := backendAddressTrackerFromContext(r.Context()); tracker != nil {
+					tracker.SetURL(directTarget)
+				}
+				r = r.WithContext(context.WithValue(r.Context(), mainVideoDirectFallbackContextKey{}, directTarget))
+			}
 		}
 
 		if webSocketRequiresHTTP11(r) {

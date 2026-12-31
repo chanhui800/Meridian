@@ -1389,6 +1389,7 @@ async function loadDashboardTrends() {
   const signal = dashboardTrendAbortController.signal;
   if (loading) loading.hidden = Boolean(dashboardTrendData);
   const requestedEpoch = dashboardRealtimeEpoch;
+  const requestedCluster = dashboardClusterNIC;
   const isCurrent = () => !signal.aborted && dashboardTrendAbortController?.signal === signal
     && Router.current === 'dashboard' && JSON.stringify(dashboardTrendQuery()) === requestKey;
   if (changed) {
@@ -1398,7 +1399,13 @@ async function loadDashboardTrends() {
   try {
     const data = await API.dashboardTrends(query.site, query.range, query.start, query.end, signal, query.nic);
     if (!isCurrent() || !data) return;
-    if (data.cluster_nic) {
+    const metadata = dashboardRealtimeMetadata(data);
+    const sameEpoch = metadata?.epoch === dashboardRealtimeEpoch;
+    const outdatedCluster = metadata && (dashboardRealtimeRetiredEpochs.has(metadata.epoch)
+      || (sameEpoch && metadata.revision < dashboardRealtimeRevision));
+    // A later SSE can introduce a machine while HTTP is still in flight. The
+    // historical points remain useful, but an old host list must not deselect it.
+    if (data.cluster_nic && !outdatedCluster && dashboardClusterNIC === requestedCluster) {
       dashboardClusterNIC = data.cluster_nic;
       renderDashboardNICTargets();
       renderDashboardNICOverview();
@@ -1467,14 +1474,16 @@ function renderDashboardNICTargets() {
 }
 
 function dashboardNICStructureSignature(machines) {
-  return (machines || []).map(m => [
-    String(m.target || ''),
-    String(m.kind || ''),
-    String(m.name || ''),
-    String(m.icon_url || ''),
-    String(m.interface_name || ''),
-    m.interface_name === 'unavailable' ? '1' : '0',
-  ].join('\x1f')).join('\x1e');
+  return JSON.stringify(machines.map(m => [m.target, m.kind]));
+}
+
+function dashboardNICIconMarkup(machine) {
+  const host = machine.kind === 'host';
+  if (machine.icon_url) {
+    const alt = host ? machine.icon_name || '主控本机' : '';
+    return `<img class="console-nic-node-icon" src="${esc(machine.icon_url)}" alt="${esc(alt)}" loading="lazy" decoding="async" referrerpolicy="no-referrer">`;
+  }
+  return host ? '<svg class="console-nic-host-placeholder" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="7" rx="2"/><rect x="4" y="14" width="16" height="7" rx="2"/><path d="M8 6.5h.01M8 17.5h.01M12 6.5h4M12 17.5h4"/></svg>' : '';
 }
 
 function renderDashboardNICOverview() {
@@ -1516,7 +1525,9 @@ function renderDashboardNICOverview() {
     const rightMeta = !paused && m.rate_valid && (m.online || m.kind === 'host')
       ? `↓ ${formatRate(m.current_download_bps || 0)} · ↑ ${formatRate(m.current_upload_bps || 0)}`
       : '';
-    return { target, isSelected, quota, used, ratio, mPct, oPct, barMeridianW, barOtherW, paused, statusClass, statusLabel, rightMeta };
+    const meterLabel = `${m.name} 网卡用量：Meridian ${mPct.toFixed(1)}%，其他业务 ${oPct.toFixed(1)}%`;
+    const iconKey = JSON.stringify([m.icon_url || '', m.icon_name || '']);
+    return { target, isSelected, quota, used, ratio, mPct, barMeridianW, barOtherW, paused, statusClass, statusLabel, rightMeta, meterLabel, iconKey };
   };
 
   // In-place update path: preserves DOM nodes, keyboard focus, in-flight clicks,
@@ -1529,14 +1540,29 @@ function renderDashboardNICOverview() {
       livePill.textContent = rateText;
       livePill.hidden = !rateText;
     }
+    const cards = new Map(Array.from(section.querySelectorAll('.console-nic-card[data-nic-target]'), card => [card.dataset.nicTarget, card]));
     machines.forEach(m => {
       const vm = computeCardMetrics(m);
-      const card = Array.from(section.querySelectorAll('.console-nic-card[data-nic-target]')).find(el => el.dataset.nicTarget === vm.target);
+      const card = cards.get(vm.target);
       if (!card) return;
       card.classList.toggle('is-depleted', !!m.depleted);
       card.classList.toggle('is-warning', !m.depleted && vm.quota > 0 && vm.ratio >= 85);
       card.classList.toggle('is-selected', vm.isSelected);
       card.setAttribute('aria-pressed', String(vm.isSelected));
+      const name = card.querySelector('[data-nic-name]');
+      if (name && name.textContent !== m.name) {
+        name.textContent = m.name;
+        card.setAttribute('aria-label', `查看 ${m.name} 整机网卡趋势`);
+      }
+      const iface = card.querySelector('.console-nic-iface');
+      if (iface) iface.textContent = vm.paused ? '网卡不可用' : m.interface_name || '自动';
+      const icon = card.querySelector('[data-nic-icon]');
+      if (icon && icon.dataset.nicIcon !== vm.iconKey) {
+        icon.dataset.nicIcon = vm.iconKey;
+        icon.innerHTML = dashboardNICIconMarkup(m);
+        icon.hidden = m.kind !== 'host' && !m.icon_url;
+        if (typeof bindNodeIconImageFallbacks === 'function') bindNodeIconImageFallbacks(icon);
+      }
       const dot = card.querySelector('.console-nic-dot');
       if (dot) { dot.className = `console-nic-dot ${vm.statusClass}`; dot.title = vm.statusLabel; }
       const modeEl = card.querySelector('.console-nic-mode-text');
@@ -1548,7 +1574,10 @@ function renderDashboardNICOverview() {
       const pctEl = card.querySelector('.console-nic-pct');
       if (pctEl) pctEl.textContent = vm.quota > 0 ? `${vm.ratio.toFixed(1)}%` : vm.paused ? dashboardNICBillingLabel(m.billing_mode) : vm.statusLabel;
       const track = card.querySelector('.console-nic-split-track');
-      if (track) track.setAttribute('aria-valuenow', String(Math.round(vm.quota > 0 ? vm.ratio : vm.mPct)));
+      if (track) {
+        track.setAttribute('aria-label', vm.meterLabel);
+        track.setAttribute('aria-valuenow', String(Math.round(vm.quota > 0 ? vm.ratio : vm.mPct)));
+      }
       const mBar = card.querySelector('.console-nic-split-track > i.is-meridian');
       if (mBar) mBar.style.width = `${vm.barMeridianW}%`;
       const oBar = card.querySelector('.console-nic-split-track > i.is-other');
@@ -1571,8 +1600,8 @@ function renderDashboardNICOverview() {
         <div class="console-nic-identity">
           <span class="console-nic-dot ${vm.statusClass}" title="${esc(vm.statusLabel)}" aria-hidden="true"></span>
           ${m.kind === 'host'
-            ? `<button type="button" class="console-nic-icon-btn" data-action="edit-host-icon" title="点击更换主控图标" aria-label="更换主控本机图标">${m.icon_url ? `<img class="console-nic-node-icon" src="${esc(m.icon_url)}" alt="${esc(m.icon_name || '主控本机')}" loading="lazy" decoding="async" referrerpolicy="no-referrer">` : '<svg class="console-nic-host-placeholder" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="7" rx="2"/><rect x="4" y="14" width="16" height="7" rx="2"/><path d="M8 6.5h.01M8 17.5h.01M12 6.5h4M12 17.5h4"/></svg>'}</button>`
-            : (m.icon_url ? `<img class="console-nic-node-icon" src="${esc(m.icon_url)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer">` : '')}<strong>${esc(m.name)}</strong>
+            ? `<button type="button" class="console-nic-icon-btn" data-action="edit-host-icon" data-nic-icon="${esc(vm.iconKey)}" title="点击更换主控图标" aria-label="更换主控本机图标">${dashboardNICIconMarkup(m)}</button>`
+            : `<span data-nic-icon="${esc(vm.iconKey)}"${m.icon_url ? '' : ' hidden'}>${dashboardNICIconMarkup(m)}</span>`}<strong data-nic-name>${esc(m.name)}</strong>
           <span class="console-mono console-nic-iface">${vm.paused ? '网卡不可用' : esc(m.interface_name || '自动')}</span>
         </div>
         <span class="console-nic-mode-text">${vm.paused ? '计费暂停' : esc(dashboardNICBillingLabel(m.billing_mode))}</span>
@@ -1584,7 +1613,7 @@ function renderDashboardNICOverview() {
         </div>
         <span class="console-nic-pct">${vm.quota > 0 ? `${vm.ratio.toFixed(1)}%` : vm.paused ? esc(dashboardNICBillingLabel(m.billing_mode)) : esc(vm.statusLabel)}</span>
       </div>
-      <div class="console-nic-split-track" role="meter" aria-label="${esc(m.name)} 网卡用量：Meridian ${vm.mPct.toFixed(1)}%，其他业务 ${vm.oPct.toFixed(1)}%" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(vm.quota > 0 ? vm.ratio : vm.mPct)}">
+      <div class="console-nic-split-track" role="meter" aria-label="${esc(vm.meterLabel)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(vm.quota > 0 ? vm.ratio : vm.mPct)}">
         <i class="is-meridian" style="width:${vm.barMeridianW}%"></i>
         <i class="is-other" style="width:${vm.barOtherW}%"${vm.quota > 0 ? '' : ' hidden'}></i>
       </div>
@@ -1623,10 +1652,10 @@ function renderDashboardNICOverview() {
         onSave: async (nextName, nextURL, intent) => {
           const updated = await API.updateHostTrafficIcon(nextName, nextURL);
           if (!updated || !isModalIntentCurrent(intent)) return false;
-          const current = dashboardClusterNIC?.machines?.find(item => item.kind === 'host');
-          if (current) {
-            current.icon_name = updated.icon_name || '';
-            current.icon_url = updated.icon_url || '';
+          if (dashboardClusterNIC?.machines) {
+            const refreshed = dashboardClusterNIC.machines.map(item => item.kind === 'host'
+              ? { ...item, icon_name: updated.icon_name || '', icon_url: updated.icon_url || '' } : item);
+            dashboardClusterNIC = { ...dashboardClusterNIC, machines: refreshed };
           }
           renderDashboardNICOverview();
           Toast.success(updated.icon_url ? '主控图标已更新' : '已恢复默认主控图标');
@@ -2155,7 +2184,7 @@ function dashboardSiteIconMarkup(site) {
   const name = String(site && site.name || '?').trim();
   const iconName = String(site && site.icon_name || '').trim();
   const iconURL = String(site && site.icon_url || '').trim();
-  const fallback = esc(name.slice(0, 1) || '?');
+  const fallback = esc(Array.from(name)[0] || '?');
   if (!iconName || !/^https:\/\//i.test(iconURL)) {
     return `<span class="site-icon dashboard-site-icon" aria-hidden="true"><span class="site-icon-fallback">${fallback}</span></span>`;
   }

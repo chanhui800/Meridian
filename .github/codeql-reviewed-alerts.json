@@ -11,13 +11,13 @@
       },
       "reason": "Authenticated administrator diagnostics intentionally support local and private origins. Diagnostic HTTP and TLS connections now reject cloud metadata and other special destinations, validate every DNS answer before dialing checked numeric addresses, disable environment proxies, and retain credential, redirect and response isolation. The arbitrary URL endpoint also has independent concurrency and rate limits; this review accepts only that constrained administrator capability.",
       "reviewedBy": "Codex source review and isolated regression tests, authorized by repository owner",
-      "reviewedAt": "2026-12-24T00:00:00Z",
-      "expiresAt": "2027-02-23T00:00:00Z",
+      "reviewedAt": "2026-12-31T00:00:00Z",
+      "expiresAt": "2027-03-31T00:00:00Z",
       "evidence": "docs/code-scanning-review.md",
       "files": [
         {
           "path": "cmd/meridian/main.go",
-          "sha256": "486a4679161289b1d30ff59aabf3bfdb906884d85f503312c31591fa28375a6a"
+          "sha256": "8ce64281a223e834fe5ec279871cf84c56750339284e0b6767957abe591b4727"
         },
         {
           "path": "cmd/meridian/app_http.go",
@@ -49,7 +49,7 @@
         },
         {
           "path": "docs/code-scanning-review.md",
-          "sha256": "f2a10a849e2054370adf11fe5960ec73b35518ff6d5c219bb6cfe7815aa00acd"
+          "sha256": "caa89b8886a7f7a65b92a66b87892988b7995836f2179dc02b8a428aab074c0a"
         },
         {
           "path": "cmd/meridian/panel_ingress_configuration_test.go",
@@ -66,25 +66,25 @@
       },
       "reason": "The flagged copy serves authorized media capabilities rather than panel HTML. It always rebuilds headers with a restrictive CSP sandbox, default-src none, nosniff and DENY; upstream CSP and cookies cannot relax the boundary. Resource paths reject active MIME types. Regression tests confirm opaque media bytes and restrictive headers remain intact, so escaping the media body would break supported content without fixing an established XSS.",
       "reviewedBy": "Codex source review and isolated regression tests, authorized by repository owner",
-      "reviewedAt": "2026-12-24T00:00:00Z",
-      "expiresAt": "2027-02-23T00:00:00Z",
+      "reviewedAt": "2026-12-31T00:00:00Z",
+      "expiresAt": "2027-03-31T00:00:00Z",
       "evidence": "docs/code-scanning-review.md",
       "files": [
         {
           "path": "cmd/meridian/dynamic_capability_service.go",
-          "sha256": "edc3fbea3d22e802d5309ca00b79909d050e8467e5760dd1bd93c6c434c513a3"
+          "sha256": "0e84510906aa731149feb6db167db5d3b6ef00f517b05dae06e0afd0e440a8e6"
         },
         {
           "path": "cmd/meridian/dynamic_rewrite_core.go",
-          "sha256": "c11c379000cb897ba3f16b537f4056b062a6488f844b7d6a35b4c4103e79eb2e"
+          "sha256": "ea1117cf359f96df976b4638cff7f962a2c63f1d6ae2367b404616d11e23225f"
         },
         {
           "path": "cmd/meridian/dynamic_runtime_state.go",
-          "sha256": "f90ca212e740a469942c7b7a91419f3dd39fff875e6cd4f590e67a2ee23f349e"
+          "sha256": "da52f0d5beb8a9819ec41d0087c1e2ea8c9d225abc7f59174f2a31efc85b6e88"
         },
         {
           "path": "cmd/meridian/dynamic_capability_issuer.go",
-          "sha256": "505e11271c61e671fccdc4eb8536e6b8858a6f3fdc27d4a9f9c08d1a077ae6c3"
+          "sha256": "19dab937ca9d31ac274ddd10a557b01dbb7d965c87c2db1e104eb6df87348b6b"
         },
         {
           "path": "cmd/meridian/dynamic_security_boundary_test.go",
@@ -92,7 +92,7 @@
         },
         {
           "path": "docs/code-scanning-review.md",
-          "sha256": "f2a10a849e2054370adf11fe5960ec73b35518ff6d5c219bb6cfe7815aa00acd"
+          "sha256": "caa89b8886a7f7a65b92a66b87892988b7995836f2179dc02b8a428aab074c0a"
         },
         {
           "path": "cmd/meridian/proxy_response_reliability_test.go",
@@ -108,7 +108,7 @@
         },
         {
           "path": "cmd/meridian/dynamic_authority.go",
-          "sha256": "5fead9ed8e06b1ca69105d4bba326d1a2e656788f84ef03b40b2c651cb9db7e1"
+          "sha256": "258989d3bb818ea5069a53d63e0f097b263c4e7d2e3cafe10f50326bc949d16b"
         },
         {
           "path": "cmd/meridian/dynamic_network.go",
@@ -141,6 +141,10 @@
         {
           "path": "cmd/meridian/path_target_structured_body_timeout_test.go",
           "sha256": "860b6333f3f4f02f9315e1385d2cb58eff3a53b25ce56a4f37f3ab73ce967e81"
+        },
+        {
+          "path": "cmd/meridian/dynamic_vod.go",
+          "sha256": "548acdf6be2a17cd1e9bcb73dd878b3b1cebea74f711e149e3e6e9122de8525f"
         }
       ]
     },
@@ -151,15 +155,15 @@
       "partialFingerprints": {
         "primaryLocationLineHash": "6d632b862fb273c2:1"
       },
-      "reason": "The verification exception is restricted to the separate local healthcheck client, fixed 127.0.0.1 and ::1 targets, a range-validated panel-port marker and a constant unauthenticated path. Redirects are disabled, no credentials are sent, and upstream business clients retain certificate verification. Public-domain panel certificates do not normally name loopback, so this narrowly scoped liveness probe is an intentional exception.",
+      "reason": "The verification exception is restricted to the separate local healthcheck client probing either fixed loopback (127.0.0.1 / ::1) or a numeric local interface IP verified via net.InterfaceAddrs(), using a range-validated panel-port marker and constant unauthenticated /api/auth/check path. Configured panel domain is used strictly for HTTP Host and TLS ServerName (never DNS resolution), redirects are disabled, no credentials are sent, and upstream business clients retain certificate verification.",
       "reviewedBy": "Codex source review and isolated regression tests, authorized by repository owner",
-      "reviewedAt": "2026-12-24T00:00:00Z",
-      "expiresAt": "2027-02-23T00:00:00Z",
+      "reviewedAt": "2026-12-31T00:00:00Z",
+      "expiresAt": "2027-03-31T00:00:00Z",
       "evidence": "docs/code-scanning-review.md",
       "files": [
         {
           "path": "cmd/meridian/command_line.go",
-          "sha256": "183d430013770a60e7b948884cae84f873c0b6edf498efb7dd19a3a414b0f6e8"
+          "sha256": "49910fa29dffbc667f56f0da4a09a3593185da5eed30c22f6485a9367059af83"
         },
         {
           "path": "cmd/meridian/app_core.go",
@@ -171,7 +175,11 @@
         },
         {
           "path": "docs/code-scanning-review.md",
-          "sha256": "f2a10a849e2054370adf11fe5960ec73b35518ff6d5c219bb6cfe7815aa00acd"
+          "sha256": "caa89b8886a7f7a65b92a66b87892988b7995836f2179dc02b8a428aab074c0a"
+        },
+        {
+          "path": "cmd/meridian/panel_health_target_test.go",
+          "sha256": "20e7c4b757b8faced1d1f332cb0425cb9165a6af3b87ac72d7cb30b6ad143ebe"
         }
       ]
     },
@@ -184,8 +192,8 @@
       },
       "reason": "The input is an API token or transient viewer identity used only as a bounded in-memory retention counter key, not a stored administrator password or an authentication verifier. Retention sessions expire and only site-level completion events are persisted. Administrator password storage and verification use bcrypt. The review does not claim that an unkeyed digest provides anonymization of low-entropy credentials.",
       "reviewedBy": "Codex source review and isolated regression tests, authorized by repository owner",
-      "reviewedAt": "2026-12-14T00:00:00Z",
-      "expiresAt": "2027-02-23T00:00:00Z",
+      "reviewedAt": "2026-12-31T00:00:00Z",
+      "expiresAt": "2027-03-31T00:00:00Z",
       "evidence": "docs/code-scanning-review.md",
       "files": [
         {
@@ -206,7 +214,7 @@
         },
         {
           "path": "docs/code-scanning-review.md",
-          "sha256": "f2a10a849e2054370adf11fe5960ec73b35518ff6d5c219bb6cfe7815aa00acd"
+          "sha256": "caa89b8886a7f7a65b92a66b87892988b7995836f2179dc02b8a428aab074c0a"
         }
       ]
     }

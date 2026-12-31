@@ -408,6 +408,7 @@ body.console-shell .dashboard-trend-custom { padding: 12px 24px 12px; display: f
 body.console-shell .console-site .dashboard-site-name { color: var(--console-ink); font-size: 13px; font-weight: 600; line-height: 1.5; letter-spacing: 0; overflow-wrap: anywhere; white-space: normal; }
 body.console-shell .console-site .dashboard-site-icon { width: 30px; height: 30px; border-radius: 50%; background: transparent; color: var(--console-accent); border: 0; flex: 0 0 30px; }
 body.console-shell .console-site .dashboard-site-icon .site-icon-image { border-radius: 50%; object-fit: cover; padding: 0; }
+body.console-shell .site-icon .site-icon-image[hidden] { display: none !important; }
 .console-site .dashboard-site-identity small { display: block; margin-top: 3px; color: var(--console-muted); font-size: 11px; }
 .console-site .dashboard-speed { display: flex; flex-direction: column; gap: 3px; color: var(--console-ink); font-size: 12px; }
 .console-site .dashboard-speed > span:last-child { color: var(--console-muted); }

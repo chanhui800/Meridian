@@ -151,19 +151,31 @@ func edgeCounterEpoch(interfaceName string) string {
 
 // edgeCollectBillingCounters reads rx_bytes and tx_bytes for either the
 // auto-discovered default physical interface or an explicit list of interfaces.
-func edgeCollectBillingCounters(selected []string) (label string, active []string, epoch string, rxBytes, txBytes int64, err error) {
+func edgeCollectBillingCounters(selected []string, counters *[]nicDeviceCounter) (label string, active []string, epoch string, rxBytes, txBytes int64, err error) {
 	if len(selected) == 0 {
 		selected = []string{edgeDefaultInterface()}
 	}
-	return edgeReadBillingCounters(selected, edgeCounter)
+	label, active, epoch, rxBytes, txBytes, err = edgeReadBillingCounters(selected, edgeCounter, counters)
+	// A device can be replaced under the same name within one OS boot. Use
+	// the kernel index in per-device epochs while keeping the legacy aggregate
+	// epoch unchanged for rolling upgrades and older Controllers.
+	for i, counter := range *counters {
+		index, readErr := os.ReadFile(filepath.Join("/sys/class/net", counter.Name, "ifindex")) // #nosec G304 -- only validated netdev names from edgeReadBillingCounters.
+		if readErr == nil {
+			(*counters)[i].Epoch += ":" + strings.TrimSpace(string(index))
+		}
+	}
+	return label, active, epoch, rxBytes, txBytes, err
 }
 
-func edgeReadBillingCounters(selected []string, read func(string, string) (int64, error)) (label string, active []string, epoch string, rxBytes, txBytes int64, err error) {
+func edgeReadBillingCounters(selected []string, read func(string, string) (int64, error), counters *[]nicDeviceCounter) (label string, active []string, epoch string, rxBytes, txBytes int64, err error) {
 	var totalRX, totalTX int64
+	boot := edgeCounterEpoch("")
+	*counters = make([]nicDeviceCounter, 0, len(selected))
 	active = make([]string, 0, len(selected))
 	for _, raw := range selected {
 		iface, nameErr := normalizeNetworkInterfaceName(raw)
-		if nameErr != nil || iface == "" {
+		if nameErr != nil || iface == "" || iface == nicUnavailable {
 			continue
 		}
 		rx, rxErr := read(iface, "rx_bytes")
@@ -176,19 +188,20 @@ func edgeReadBillingCounters(selected []string, read func(string, string) (int64
 		}
 		totalRX = saturatingAddInt64(totalRX, rx)
 		totalTX = saturatingAddInt64(totalTX, tx)
+		*counters = append(*counters, nicDeviceCounter{Name: iface, Epoch: boot + iface, RX: rx, TX: tx})
 		active = append(active, iface)
 	}
 	if len(active) == 0 {
 		// Keep reporting site counters and heartbeat metadata, but never
 		// substitute another device for the operator's billing selection.
-		return nicUnavailable, nil, edgeCounterEpoch(nicUnavailable), 0, 0, nil
+		return nicUnavailable, nil, boot + nicUnavailable, 0, 0, nil
 	}
 	label = strings.Join(active, "+")
 	if len(active) == 1 {
-		return label, active, edgeCounterEpoch(active[0]), totalRX, totalTX, nil
+		return label, active, boot + active[0], totalRX, totalTX, nil
 	}
 	sum := sha256.Sum256([]byte(strings.Join(active, ",")))
-	return label, active, edgeCounterEpoch("multi:" + hex.EncodeToString(sum[:8])), totalRX, totalTX, nil
+	return label, active, boot + "multi:" + hex.EncodeToString(sum[:8]), totalRX, totalTX, nil
 }
 
 // edgeDetectNetworkScope reports whether the monitored interfaces appear to be
