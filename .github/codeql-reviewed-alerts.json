@@ -153,7 +153,7 @@
       "ruleId": "go/disabled-certificate-check",
       "path": "cmd/meridian/command_line.go",
       "partialFingerprints": {
-        "primaryLocationLineHash": "6d632b862fb273c2:1"
+        "primaryLocationLineHash": "b000e5239b9f3718:1"
       },
       "reason": "The verification exception is restricted to the separate local healthcheck client probing either fixed loopback (127.0.0.1 / ::1) or a numeric local interface IP verified via net.InterfaceAddrs(), using a range-validated panel-port marker and constant unauthenticated /api/auth/check path. Configured panel domain is used strictly for HTTP Host and TLS ServerName (never DNS resolution), redirects are disabled, no credentials are sent, and upstream business clients retain certificate verification.",
       "reviewedBy": "Codex source review and isolated regression tests, authorized by repository owner",
