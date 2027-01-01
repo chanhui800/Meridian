@@ -264,6 +264,78 @@ func TestCaptureMediaLibraryCountsDoesNotTruncateOversizedChunkedResponse(t *tes
 	}
 }
 
+func TestCaptureMediaLibraryCountsOnlyCapturesUnfilteredGlobalCounts(t *testing.T) {
+	database := openAccountRetentionTestDB(t)
+	site := createAccountRetentionTestSite(t, database, "library-global-only", 0)
+
+	capture := func(rawURL, body string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, rawURL, nil)
+		resp := &http.Response{
+			StatusCode:    http.StatusOK,
+			Header:        http.Header{"Content-Type": []string{"application/json; charset=utf-8"}},
+			Body:          io.NopCloser(strings.NewReader(body)),
+			ContentLength: int64(len(body)),
+			Request:       req,
+		}
+		if err := captureMediaLibraryCounts(resp, database, site.ID); err != nil {
+			t.Fatalf("capture %s: %v", rawURL, err)
+		}
+		if _, err := io.ReadAll(resp.Body); err != nil {
+			t.Fatalf("read %s: %v", rawURL, err)
+		}
+		if err := database.flushDynamicObservations(); err != nil {
+			t.Fatalf("flush %s: %v", rawURL, err)
+		}
+	}
+
+	// 1. Unfiltered global /Items/Counts (raw non-deduplicated) MUST be persisted.
+	capture("http://media.example/emby/Items/Counts", `{"MovieCount":20249,"SeriesCount":11076,"EpisodeCount":340927}`)
+	stored, err := database.GetSite(site.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.MediaMovieCount != 20249 || stored.MediaSeriesCount != 11076 || stored.MediaEpisodeCount != 340927 {
+		t.Fatalf("initial global counts = %d/%d/%d, want 20249/11076/340927",
+			stored.MediaMovieCount, stored.MediaSeriesCount, stored.MediaEpisodeCount)
+	}
+
+	// 2. User-scoped (deduplicated/filtered), favorite-filtered, grouped, or user-path variants MUST be ignored.
+	ignoredURLs := []string{
+		"http://media.example/emby/Items/Counts?UserId=abc123",
+		"http://media.example/emby/Items/Counts?userId=abc123&api_key=tok",
+		"http://media.example/emby/Items/Counts?UserId=abc123&IsFavorite=true",
+		"http://media.example/emby/Items/Counts?IsFavorite=true",
+		"http://media.example/emby/Items/Counts?IsFavorite=false",
+		"http://media.example/emby/Items/Counts?ParentId=42",
+		"http://media.example/emby/Items/Counts?GroupItemsIntoCollections=true",
+		"http://media.example/emby/Users/abc123/Items/Counts",
+	}
+	for _, rawURL := range ignoredURLs {
+		capture(rawURL, `{"MovieCount":7,"SeriesCount":7,"EpisodeCount":7}`)
+		after, err := database.GetSite(site.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after.MediaMovieCount != 20249 || after.MediaSeriesCount != 11076 || after.MediaEpisodeCount != 340927 {
+			t.Fatalf("filtered query %s overwrote global counts: got %d/%d/%d",
+				rawURL, after.MediaMovieCount, after.MediaSeriesCount, after.MediaEpisodeCount)
+		}
+	}
+
+	// 3. Global /Items/Counts carrying only auth/client/json-format params MUST still update.
+	capture("http://media.example/emby/Items/Counts?api_key=secret&X-Emby-Client=Emby+Web&X-Emby-Device-Id=dev1&format=json&UserId=",
+		`{"MovieCount":20300,"SeriesCount":11100,"EpisodeCount":341500}`)
+	updated, err := database.GetSite(site.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.MediaMovieCount != 20300 || updated.MediaSeriesCount != 11100 || updated.MediaEpisodeCount != 341500 {
+		t.Fatalf("global auth-param counts = %d/%d/%d, want 20300/11100/341500",
+			updated.MediaMovieCount, updated.MediaSeriesCount, updated.MediaEpisodeCount)
+	}
+}
+
 func TestAccountRetentionStatusUsesConfiguredReportTimezone(t *testing.T) {
 	location := time.FixedZone("UTC+8", 8*60*60)
 	now := time.Date(2026, time.August, 24, 0, 30, 0, 0, location)

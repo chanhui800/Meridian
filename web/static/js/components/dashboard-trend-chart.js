@@ -32,7 +32,7 @@
     const val = Number.isFinite(raw) && raw > 0 ? raw : 0;
     const unitSuffix = suffix || '';
     if (val === 0) return `0 B${unitSuffix}`;
-    const idx = Math.min(BINARY_UNITS.length - 1, Math.floor(Math.log(val) / Math.log(1024)));
+    const idx = Math.max(0, Math.min(BINARY_UNITS.length - 1, Math.floor(Math.log(val) / Math.log(1024))));
     const scaled = val / Math.pow(1024, idx);
     const decimals = idx === 0 ? 0 : (scaled >= 100 ? 0 : (scaled >= 10 ? 1 : 2));
     return `${formatCleanNumber(scaled, decimals)} ${BINARY_UNITS[idx]}${unitSuffix}`;

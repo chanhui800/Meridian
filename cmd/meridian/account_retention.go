@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -80,6 +82,11 @@ func (observer *mediaLibraryCountsBodyObserver) finish() {
 	if json.Unmarshal(observer.payload, &counts) != nil || counts.MovieCount == nil || counts.SeriesCount == nil || counts.EpisodeCount == nil {
 		return
 	}
+	if isSuspiciousMediaLibraryCounts(*counts.MovieCount, *counts.SeriesCount, *counts.EpisodeCount) {
+		observer.database.markMediaCountsFallbackNeeded(observer.siteID)
+		return
+	}
+	observer.database.clearMediaCountsFallbackNeeded(observer.siteID)
 	observer.database.EnqueueMediaLibraryCounts(mediaLibraryCountEvent{
 		SiteID:       observer.siteID,
 		MovieCount:   *counts.MovieCount,
@@ -456,7 +463,62 @@ func (d *DB) EnqueueMediaLibraryCounts(event mediaLibraryCountEvent) bool {
 
 func isMediaLibraryCountsPath(path string) bool {
 	path = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(path)), "/")
+	if strings.Contains(path, "/users/") {
+		return false
+	}
 	return path == "/items/counts" || strings.HasSuffix(path, "/items/counts")
+}
+
+// isUnfilteredMediaLibraryCountsQuery ensures we only capture Emby's global,
+// non-deduplicated /Items/Counts response. Queries scoped by UserId,
+// IsFavorite, library filters, or collection-grouping options return
+// user-filtered/deduplicated or favorites-only counts that would otherwise
+// cause the stored media totals to oscillate across client requests.
+func isUnfilteredMediaLibraryCountsQuery(rawQuery string) bool {
+	rawQuery = strings.TrimSpace(rawQuery)
+	if rawQuery == "" {
+		return true
+	}
+	values, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return false
+	}
+	for key, vals := range values {
+		hasValue := false
+		for _, v := range vals {
+			if strings.TrimSpace(v) != "" {
+				hasValue = true
+				break
+			}
+		}
+		if !hasValue {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(key)) {
+		case "api_key",
+			"x-emby-token",
+			"x-mediabrowser-token",
+			"x-emby-client",
+			"x-emby-device-name",
+			"x-emby-device-id",
+			"x-emby-client-version",
+			"x-emby-language",
+			"x-emby-authorization",
+			"_", "t", "ts", "timestamp", "nocache":
+			continue
+		case "format", "reqformat":
+			for _, v := range vals {
+				trimmed := strings.TrimSpace(v)
+				if trimmed != "" && !strings.EqualFold(trimmed, "json") {
+					return false
+				}
+			}
+			continue
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func captureMediaLibraryCounts(response *http.Response, database *DB, siteID int64) error {
@@ -467,8 +529,66 @@ func captureMediaLibraryCounts(response *http.Response, database *DB, siteID int
 		!strings.Contains(strings.ToLower(response.Header.Get("Content-Type")), "json") {
 		return nil
 	}
+	rawQuery := response.Request.URL.RawQuery
+	unfiltered := isUnfilteredMediaLibraryCountsQuery(rawQuery)
+	resolved, hasResolved := database.resolvedMediaCountsFallback(siteID)
+	canPatch := hasResolved && isPatchableMediaLibraryCountsQuery(rawQuery)
+	if !unfiltered && !canPatch {
+		return nil
+	}
 	encoding := strings.ToLower(strings.TrimSpace(response.Header.Get("Content-Encoding")))
 	if encoding != "" && encoding != "identity" {
+		return nil
+	}
+	if canPatch {
+		raw, err := io.ReadAll(io.LimitReader(response.Body, mediaLibraryCountBodyLimit+1))
+		if err != nil {
+			return err
+		}
+		if len(raw) > mediaLibraryCountBodyLimit {
+			// Exceeded bound; replay untouched without altering framing.
+			response.Body = struct {
+				io.Reader
+				io.Closer
+			}{
+				Reader: io.MultiReader(bytes.NewReader(raw), response.Body),
+				Closer: response.Body,
+			}
+			return nil
+		}
+		_ = response.Body.Close()
+		patched, suspicious, validReal := patchMediaLibraryCountsJSON(raw, resolved)
+		if suspicious {
+			database.markMediaCountsFallbackNeeded(siteID)
+		}
+		if len(patched) > 0 {
+			response.Body = io.NopCloser(bytes.NewReader(patched))
+			response.ContentLength = int64(len(patched))
+			response.Header.Set("Content-Length", strconv.Itoa(len(patched)))
+			response.Header.Del("Transfer-Encoding")
+			response.Header.Del("ETag")
+			return nil
+		}
+		response.Body = io.NopCloser(bytes.NewReader(raw))
+		if unfiltered && validReal {
+			var counts struct {
+				MovieCount   *int64 `json:"MovieCount"`
+				SeriesCount  *int64 `json:"SeriesCount"`
+				EpisodeCount *int64 `json:"EpisodeCount"`
+			}
+			if json.Unmarshal(raw, &counts) == nil && counts.MovieCount != nil && counts.SeriesCount != nil && counts.EpisodeCount != nil {
+				database.clearMediaCountsFallbackNeeded(siteID)
+				ev := mediaLibraryCountEvent{
+					SiteID:       siteID,
+					MovieCount:   *counts.MovieCount,
+					SeriesCount:  *counts.SeriesCount,
+					EpisodeCount: *counts.EpisodeCount,
+					ObservedAtMS: time.Now().UnixMilli(),
+				}
+				database.setMediaCountsFallbackResolved(siteID, ev)
+				database.EnqueueMediaLibraryCounts(ev)
+			}
+		}
 		return nil
 	}
 	capacity := 0
