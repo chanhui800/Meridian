@@ -268,7 +268,7 @@ function renderNodeCards() {
               <span><i class="is-meridian"></i>Meridian ${nodeBytes(meridianBytes)}</span>
               <span><i class="is-other"></i>其他 ${nodeBytes(otherBytes)}</span>
             </span>
-            <span class="console-mono fleet-nic-rxtx">RX ${nodeBytes(node.period_rx_bytes || 0)} · TX ${nodeBytes(node.period_tx_bytes || 0)}</span>
+            <span class="fleet-nic-rxtx">RX ${nodeBytes(node.period_rx_bytes || 0)} · TX ${nodeBytes(node.period_tx_bytes || 0)}</span>
           </div>
           <div class="console-nic-split-track" role="img" aria-label="Meridian 占比 ${meridianPct.toFixed(1)}%，其他业务占比 ${otherPct.toFixed(1)}%">
             <i class="is-meridian" style="width:${barMeridian.toFixed(2)}%"></i>

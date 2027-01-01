@@ -597,8 +597,8 @@ function renderHostTrafficPanel(h) {
       </div>
       <div class="host-traffic-kpi">
         <span class="host-traffic-kpi-label">实时速率</span>
-        <div class="host-traffic-kpi-rate console-mono">${esc(liveText)}</div>
-        <small class="host-traffic-kpi-sub console-mono">RX ${fmtBytes(h.period_rx_bytes || 0)} · TX ${fmtBytes(h.period_tx_bytes || 0)}</small>
+        <div class="host-traffic-kpi-rate">${esc(liveText)}</div>
+        <small class="host-traffic-kpi-sub">RX ${fmtBytes(h.period_rx_bytes || 0)} · TX ${fmtBytes(h.period_tx_bytes || 0)}</small>
       </div>
     </div>
     <div class="settings-grid">

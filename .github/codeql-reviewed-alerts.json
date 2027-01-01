@@ -198,7 +198,7 @@
       "files": [
         {
           "path": "cmd/meridian/account_retention.go",
-          "sha256": "770c41a6b8e9e81c7f8943a403f19e90b7ecf6dbdba4fd5e7117bb959731e43b"
+          "sha256": "32587ce0b540d2402a5ba4296eae7cdb76d42f8d3e70e805dc5a82ab647d648f"
         },
         {
           "path": "cmd/meridian/account_repository.go",
@@ -206,7 +206,7 @@
         },
         {
           "path": "cmd/meridian/account_retention_test.go",
-          "sha256": "d9a68b2e5b48aa41aa20feea968d0ef13caff52e45737d3b9b746cfcbf77cea6"
+          "sha256": "1a1138836608c20747b64669329e55fd97e1bfdf8005f5686c07e88c05d0da0d"
         },
         {
           "path": "cmd/meridian/main_test.go",

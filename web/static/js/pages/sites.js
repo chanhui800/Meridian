@@ -80,15 +80,29 @@ function normalizedMediaLibraryCount(value) {
 
 function renderSiteMediaLibraryCounts(site) {
   if (String(site && site.upstream_mode || '').toLowerCase() === 'path_target') return '';
-  const items = [
-    ['电影', normalizedMediaLibraryCount(site && site.media_movie_count)],
-    ['剧集', normalizedMediaLibraryCount(site && site.media_series_count)],
-    ['集', normalizedMediaLibraryCount(site && site.media_episode_count)],
-  ];
-  if (items.some(([, count]) => count === null)) {
+  const movies = normalizedMediaLibraryCount(site && site.media_movie_count);
+  const series = normalizedMediaLibraryCount(site && site.media_series_count);
+  const episodes = normalizedMediaLibraryCount(site && site.media_episode_count);
+  if (movies === null || series === null || episodes === null) {
     return '<div class="site-media-counts is-pending"><span class="site-media-icon" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m10 9 5 3-5 3Z"/></svg></span><span>媒体库</span><strong>待同步</strong></div>';
   }
+  const items = [
+    ['电影', movies],
+    ['剧集', series],
+  ];
+  // Hide Episode=0 when Series>0 (custom Emby gateways that expose movie/series
+  // library totals without a separate episode count).
+  if (episodes > 0 || series === 0) {
+    items.push(['集', episodes]);
+  }
   return `<div class="site-media-counts" aria-label="媒体库数量"><span class="site-media-icon" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m10 9 5 3-5 3Z"/></svg></span>${items.map(([label, count]) => `<span>${label} <strong>${count.toLocaleString('zh-CN')}</strong></span>`).join('')}</div>`;
+}
+
+function renderSiteCardSummaryStrip(site) {
+  if (String(site && site.upstream_mode || '').toLowerCase() === 'path_target') {
+    return '<div class="site-generic-mode-bar"><span class="site-media-icon" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14.5 14.5 0 0 1 0 18M12 3a14.5 14.5 0 0 0 0 18"/></svg></span><span>通用反代</span><span class="site-generic-mode-note">按请求路径动态回源</span></div>';
+  }
+  return renderSiteMediaLibraryCounts(site);
 }
 
 function siteAccountRetentionStatus(site, nowMS = Date.now()) {
@@ -227,11 +241,14 @@ function siteManagementRowHTML(s, activeSiteIDs) {
   const appliedEntryPending = s.controller_closed === true && normalizedIngressMode(s) !== 'port'
     && !(Number.isInteger(Number(s.applied_node_port)) && Number(s.applied_node_port) >= 1 && Number(s.applied_node_port) <= 65535);
   const accessAddressText = appliedEntryPending ? '等待节点入口确认' : '********';
+  const summaryStripHTML = renderSiteCardSummaryStrip(s);
+  const retentionHTML = renderSiteAccountRetention(s);
   return `<article class="site-card management-site-row${expanded ? ' is-expanded' : ''}" data-site-id="${s.id}" data-site-search="${esc(`${s.name} ${s.icon_name || ''} ${s.target_url} ${s.public_host || ''}`.toLowerCase())}">
     <div class="management-site-summary">
       <button type="button" class="management-site-row-toggle" data-site-row-toggle data-site-id="${s.id}" aria-expanded="${expanded}" aria-controls="site-details-${s.id}" aria-label="${expanded ? '收起' : '展开'} ${esc(s.name)} 的站点详情"></button>
       <div class="management-site-identity"><button type="button" class="site-drag-handle" data-site-drag-handle aria-label="调整 ${esc(s.name)} 的顺序" title="拖动或使用上下方向键调整顺序"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="7" cy="5" r="1.25"/><circle cx="13" cy="5" r="1.25"/><circle cx="7" cy="10" r="1.25"/><circle cx="13" cy="10" r="1.25"/><circle cx="7" cy="15" r="1.25"/><circle cx="13" cy="15" r="1.25"/></svg></button>${renderSiteIconButton(s)}<div><h2 class="site-name">${esc(s.name)}</h2><p>${esc(siteIngressModeLabel(s))} · ${esc(uaNameMap[s.ua_mode] || s.ua_mode || '透传')}</p></div></div>
       <div class="site-card-state"><span class="console-status ${s.running ? 'is-online' : 'is-muted'}">${!ingressReady ? '待配置' : s.running ? '运行中' : s.enabled ? '启动异常' : '已停用'}</span>${hasActivePlayback ? `<button type="button" class="site-live-link" data-site-action="live" data-site-id="${s.id}"><i class="site-live-pulse" aria-hidden="true"></i>正在播放</button>` : ''}</div>
+      ${summaryStripHTML ? `<div class="management-site-media">${summaryStripHTML}</div>` : ''}
       <div class="management-site-usage"><strong>${formatBytes(used)}</strong><small>${quota ? `本周期额度 ${formatBytes(quota)}` : '本周期'}</small>${quota ? `<div class="management-quota-track ${percent >= 85 ? 'is-warning' : ''}" role="meter" aria-label="${esc(s.name)}流量额度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(percent)}"><i style="width:${percent.toFixed(2)}%"></i></div>` : ''}</div>
       <div class="management-site-latency"><button type="button" class="site-latency-button" data-site-action="latency" data-site-id="${s.id}" aria-label="点击重新测速" title="点击重新测速"><strong class="${latency.className}" id="site-latency-${s.id}" title="${esc(latency.title)}">${esc(latency.text)}</strong></button></div>
       <div class="management-site-primary-actions"><button type="button" class="console-button" data-site-action="edit" data-site-id="${s.id}">编辑</button><span class="management-site-chevron" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></span></div>
@@ -243,7 +260,7 @@ function siteManagementRowHTML(s, activeSiteIDs) {
         <div><span class="management-field-label">上游请求头</span><span>${upstreamHeaderCount ? `${upstreamHeaderCount} 个（加密）` : '未配置'}</span></div>
         <div><span class="management-field-label">累计流量</span><span class="console-mono">${formatBytes(lifetimeUsed)}</span></div>
       </div>
-      <div class="management-site-supplement">${renderSiteMediaLibraryCounts(s)}${renderSiteAccountRetention(s)}</div>
+      ${retentionHTML ? `<div class="management-site-supplement">${retentionHTML}</div>` : ''}
       <div class="management-site-secondary-actions"><button type="button" class="console-button" data-site-action="toggle" data-site-id="${s.id}" ${ingressReady ? '' : 'disabled title="请先编辑并配置入口"'}>${!ingressReady ? '待配置' : s.enabled ? '停用站点' : '启用站点'}</button><button type="button" class="console-button is-danger" data-site-action="delete" data-site-id="${s.id}">删除站点</button></div>
     </div>
   </article>`;

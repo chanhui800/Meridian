@@ -63,6 +63,7 @@ type DB struct {
 	watchHistoryMetadataCooldown map[watchHistoryMetadataKey]time.Time
 	userIdentities               *userIdentityCache
 	sourceNames                  *pathTargetSourceNameCache
+	mediaCountsFallback          *mediaCountsFallbackState
 	watchBans                    atomic.Pointer[watchBanSnapshot]
 	watchBanRevision             atomic.Int64
 	watchBanMu                   sync.Mutex
@@ -142,7 +143,7 @@ func openDB(path string) (*DB, error) {
 		return nil, err
 	}
 	sqlDB.SetMaxOpenConns(1)
-	d := &DB{db: sqlDB, dbPath: path, agentSecurityLastLog: make(map[string]time.Time), agentLive: make(map[nodeLiveTrafficKey]nodeLiveTrafficState), agentLiveNIC: make(map[int64]nodeLiveNICState), userIdentities: newUserIdentityCache(), sourceNames: newPathTargetSourceNameCache()}
+	d := &DB{db: sqlDB, dbPath: path, agentSecurityLastLog: make(map[string]time.Time), agentLive: make(map[nodeLiveTrafficKey]nodeLiveTrafficState), agentLiveNIC: make(map[int64]nodeLiveNICState), userIdentities: newUserIdentityCache(), sourceNames: newPathTargetSourceNameCache(), mediaCountsFallback: newMediaCountsFallbackState()}
 	if err := d.migrate(); err != nil {
 		sqlDB.Close()
 		return nil, err

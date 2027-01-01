@@ -104,6 +104,17 @@ func (pm *ProxyManager) startSiteWithPlayback(site Site, previous *dynamicSiteSt
 		if err != nil {
 			return err
 		}
+		if isSuspiciousMediaLibraryCounts(site.MediaMovieCount, site.MediaSeriesCount, site.MediaEpisodeCount) {
+			pm.database.markMediaCountsFallbackNeeded(site.ID)
+		} else if site.MediaMovieCount > 0 || site.MediaSeriesCount > 0 || site.MediaEpisodeCount > 0 {
+			pm.database.setMediaCountsFallbackResolved(site.ID, mediaLibraryCountEvent{
+				SiteID:       site.ID,
+				MovieCount:   site.MediaMovieCount,
+				SeriesCount:  site.MediaSeriesCount,
+				EpisodeCount: site.MediaEpisodeCount,
+				ObservedAtMS: site.MediaCountUpdatedMS,
+			})
+		}
 	} else {
 		if len(site.FailoverTargetList) != 0 || strings.TrimSpace(site.StoredFailoverLines) != "" && strings.TrimSpace(site.StoredFailoverLines) != "[]" ||
 			strings.TrimSpace(site.StreamHosts) != "" && strings.TrimSpace(site.StreamHosts) != "[]" || site.StoredUpstreamHeaders != "" && site.StoredUpstreamHeaders != "[]" {
@@ -372,7 +383,7 @@ func (pm *ProxyManager) startSiteWithPlayback(site Site, previous *dynamicSiteSt
 					proxyReq.Out.Header.Set("Accept-Encoding", "identity")
 				}
 			}
-			if proxyReq.In != nil && proxyReq.In.URL != nil && (isEmbyUserIdentityPath(proxyReq.In.Method, proxyReq.In.URL.Path) || (pathTargetMode && isEmbySystemInfoPath(proxyReq.In.Method, proxyReq.In.URL.Path))) {
+			if proxyReq.In != nil && proxyReq.In.URL != nil && (isEmbyUserIdentityPath(proxyReq.In.Method, proxyReq.In.URL.Path) || (!pathTargetMode && proxyReq.In.Method == http.MethodGet && isMediaLibraryCountsPath(proxyReq.In.URL.Path)) || (pathTargetMode && isEmbySystemInfoPath(proxyReq.In.Method, proxyReq.In.URL.Path))) {
 				proxyReq.Out.Header.Set("Accept-Encoding", "identity")
 				if isEmbyUserIdentityPath(proxyReq.In.Method, proxyReq.In.URL.Path) && !pm.database.hasKnownUserIdentityForRequest(site.ID, proxyReq.In) {
 					proxyReq.Out.Header.Del("If-None-Match")
@@ -643,6 +654,31 @@ func (pm *ProxyManager) startSiteWithPlayback(site Site, previous *dynamicSiteSt
 			requestLogEntry.UserName = logUserName
 			requestLogEntry.UserID = resolvedUserID
 			requestLogEntry.SourceKey = userSourceKey
+			if countryDenialReason == "" && !pathTargetMode && target != nil &&
+				requestLogEntry.StatusCode >= http.StatusOK && requestLogEntry.StatusCode < http.StatusMultipleChoices &&
+				!isReservedDynamicRoute(r.URL.Path) && r.Method != http.MethodOptions &&
+				pm.database.needsMediaCountsFallback(site.ID) {
+				lookupUpstream := routedUpstream(r)
+				if lookupUpstream != nil && !sameRedirectAuthority(target, lookupUpstream) {
+					lookupUpstream = nil
+				}
+				if lookupUpstream == nil {
+					lookupUpstream = target
+				}
+				scheduleMediaCountsFallbackLookup(
+					inst.ctx,
+					pm.database,
+					proxyRoundTripper,
+					site,
+					lookupUpstream,
+					r,
+					resolvedUserID,
+					policy,
+					inst.trustedProxies,
+					configuredHeaders,
+					&inst.backgroundWG,
+				)
+			}
 			if countryDenialReason == "" && resolvedUserName == "" &&
 				requestLogEntry.StatusCode >= http.StatusOK && requestLogEntry.StatusCode < http.StatusMultipleChoices &&
 				userIdentityLookupEligibleCategory(requestLogEntry.ResourceCategory) &&

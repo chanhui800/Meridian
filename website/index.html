@@ -17,7 +17,7 @@
       }
     } catch (_) {}
   </script>
-  <link rel="stylesheet" href="style.css?v=1.11.28">
+  <link rel="stylesheet" href="style.css?v=1.11.29">
 </head>
 <body>
   <a class="skip-link" href="#wiki-content">跳至文档正文</a>
@@ -52,7 +52,7 @@
             <span class="brand-name">Meridian</span>
             <span class="brand-tag">Wiki</span>
           </span>
-          <span class="brand-version">v1.11.28</span>
+          <span class="brand-version">v1.11.29</span>
         </a>
       </div>
 
@@ -165,9 +165,9 @@
       <!-- Section 1: Overview -->
       <section id="overview" class="wiki-section wiki-hero-panel" tabindex="-1">
         <div class="hero-top-row">
-          <a class="hero-badge" href="https://github.com/chanhui800/Meridian/releases/tag/v1.11.28" target="_blank" rel="noopener">
+          <a class="hero-badge" href="https://github.com/chanhui800/Meridian/releases/tag/v1.11.29" target="_blank" rel="noopener">
             <span class="status-dot" aria-hidden="true"></span>
-            v1.11.28 已发布
+            v1.11.29 已发布
           </a>
           <span class="meta-pill">Go 单二进制 · 零依赖面板</span>
           <span class="meta-pill is-cyan">Emby / Jellyfin</span>
@@ -181,12 +181,12 @@
         <div class="hero-actions">
           <a class="btn btn-primary" href="#install">一分钟快速安装</a>
           <a class="btn btn-ghost" href="#sites-guide">查看界面操作指南</a>
-          <a class="btn btn-ghost" href="https://github.com/chanhui800/Meridian/releases/tag/v1.11.28" target="_blank" rel="noopener">下载正式版</a>
+          <a class="btn btn-ghost" href="https://github.com/chanhui800/Meridian/releases/tag/v1.11.29" target="_blank" rel="noopener">下载正式版</a>
         </div>
 
         <div class="callout callout-info">
-          <div class="callout-title">v1.11.28 最新变化</div>
-          <p>修复<strong>路径前缀站点播放 302 内部跟随与直连卸载</strong>（完整支持单/双前缀及自定义上游挂载路径并保留 Range 请求头），开放<strong>外置反代模式（<code>tls_enabled=0</code>）下的域名前缀入口选项</strong>，并加固双栈 DNS 切换原子性、Schema 71 站点告警周期边界、跨午夜观看时长归属与本地健康探测安全校验。</p>
+          <div class="callout-title">v1.11.29 最新变化</div>
+          <p>重构<strong>物理网卡账单字体与固定行高布局</strong>消除移动端 2 秒跳动，精简仪表盘移除重复站点状态并将<strong>媒体库数量直接上移至站点卡片</strong>，同时固定媒体库为<strong>全局不去重口径</strong>并为占位假值源站新增 <code>/Users/{uid}/Items</code> 与 <code>/Views</code> 自动回退探测及客户端回填。</p>
         </div>
 
         <div class="metric-grid" aria-label="核心特性概览">
@@ -305,7 +305,7 @@ curl -fsSL https://github.com/chanhui800/Meridian/releases/latest/download/insta
         </div>
 
         <div class="inline-actions">
-          <a class="btn btn-ghost" href="https://github.com/chanhui800/Meridian/releases/tag/v1.11.28" target="_blank" rel="noopener">Release 与 SHA256SUMS 校验文件 ↗</a>
+          <a class="btn btn-ghost" href="https://github.com/chanhui800/Meridian/releases/tag/v1.11.29" target="_blank" rel="noopener">Release 与 SHA256SUMS 校验文件 ↗</a>
         </div>
       </section>
 
@@ -920,7 +920,7 @@ sudo tail -n 80 /var/log/meridian-agent.log</code></pre>
             <ul>
               <li>在「全局设置 → 更新」可查看最新正式版更新日志并点击“强制刷新”或“在线更新”（systemd 二进制原子替换 / Docker 原地重建容器）。</li>
               <li>升级 Controller 后，全部在线 Edge Agent 会自动在后台校验 SHA-256 并平滑跟随升级，无需重新注册。</li>
-              <li>v1.11.28 使用 schema 71。跨 Schema 升级自动生成回滚快照与<strong>试用期验收标记</strong>，待新版本健康检查通过后确认升级；如需手动回退旧版程序，必须停止服务并恢复升级前对应版本的备份。</li>
+              <li>v1.11.29 使用 schema 71。跨 Schema 升级自动生成回滚快照与<strong>试用期验收标记</strong>，待新版本健康检查通过后确认升级；如需手动回退旧版程序，必须停止服务并恢复升级前对应版本的备份。</li>
             </ul>
           </article>
         </div>
@@ -1081,9 +1081,9 @@ sudo tail -n 80 /var/log/meridian-agent.log</code></pre>
 
       <div class="rail-card rail-release-card">
         <span class="rail-badge">当前正式版</span>
-        <strong>v1.11.28</strong>
-        <p>路径前缀播放重定向与直连卸载修复、外置反代域名前缀入口支持、双栈 DNS 切换与 Schema 71 告警/观看统计加固。</p>
-        <a href="https://github.com/chanhui800/Meridian/blob/main/docs/releases/v1.11.28.md" target="_blank" rel="noopener">完整更新日志 ↗</a>
+        <strong>v1.11.29</strong>
+        <p>物理网卡账单零跳动排版与字体统一、站点卡片直显媒体库数量、全局不去重统计及假值源站自动回退回填。</p>
+        <a href="https://github.com/chanhui800/Meridian/blob/main/docs/releases/v1.11.29.md" target="_blank" rel="noopener">完整更新日志 ↗</a>
       </div>
     </aside>
   </div>
@@ -1112,6 +1112,6 @@ sudo tail -n 80 /var/log/meridian-agent.log</code></pre>
     </div>
   </dialog>
 
-  <script src="app-v1.11.28.js"></script>
+  <script src="app-v1.11.29.js"></script>
 </body>
 </html>

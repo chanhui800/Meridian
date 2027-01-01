@@ -561,11 +561,6 @@ function renderDashboard() {
           </div>
           <div class="console-trend-help" id="dashboard-trend-help">数据时间 <span id="dashboard-trend-timezone">UTC+08:00</span></div>
         </section>
-        <section class="console-panel" aria-label="站点运行状态">
-          <div class="console-panel-heading"><div><h2>站点状态</h2><p>展开站点可查看入口与回源信息</p></div><label><span class="sr-only">搜索站点</span><input class="console-site-search" type="search" id="console-site-search" placeholder="搜索站点" autocomplete="off"></label></div>
-          <div class="console-sites-head" aria-hidden="true"><span>站点</span><span>状态</span><span>实时网速</span><span style="text-align:right">已用流量</span><span></span></div>
-          <div id="dash-table"><div class="console-empty">正在读取站点…</div></div>
-        </section>
       </div>
       <details class="console-system"><summary><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg><span>系统状态</span><span class="console-system-meta">运行 <span id="s-uptime">—</span> · 缓存 <span id="s-cache">—</span></span></summary>
         <div class="console-system-grid"><section id="dashboard-log-health"><div class="dashboard-insight-head"><h2>日志写入</h2><span class="dashboard-health-dot is-disabled" aria-hidden="true"></span></div><p>正在读取…</p></section><section id="dashboard-schedule-health"><div class="dashboard-insight-head"><h2>定时任务</h2><span class="dashboard-health-dot is-disabled" aria-hidden="true"></span></div><p>正在读取…</p></section></div>
@@ -1587,7 +1582,11 @@ function renderDashboardNICOverview() {
       const oText = card.querySelector('[data-nic-other-text]');
       if (oText) oText.textContent = `其他 ${formatBytes(m.other_traffic_bytes || 0)}`;
       const rateEl = card.querySelector('.console-nic-rate');
-      if (rateEl) { rateEl.textContent = vm.rightMeta; rateEl.hidden = !vm.rightMeta; }
+      if (rateEl) {
+        rateEl.textContent = vm.rightMeta || '—';
+        rateEl.classList.toggle('is-empty', !vm.rightMeta);
+        rateEl.setAttribute('aria-hidden', vm.rightMeta ? 'false' : 'true');
+      }
     });
     return;
   }
@@ -1602,7 +1601,7 @@ function renderDashboardNICOverview() {
           ${m.kind === 'host'
             ? `<button type="button" class="console-nic-icon-btn" data-action="edit-host-icon" data-nic-icon="${esc(vm.iconKey)}" title="点击更换主控图标" aria-label="更换主控本机图标">${dashboardNICIconMarkup(m)}</button>`
             : `<span data-nic-icon="${esc(vm.iconKey)}"${m.icon_url ? '' : ' hidden'}>${dashboardNICIconMarkup(m)}</span>`}<strong data-nic-name>${esc(m.name)}</strong>
-          <span class="console-mono console-nic-iface">${vm.paused ? '网卡不可用' : esc(m.interface_name || '自动')}</span>
+          <span class="console-nic-iface">${vm.paused ? '网卡不可用' : esc(m.interface_name || '自动')}</span>
         </div>
         <span class="console-nic-mode-text">${vm.paused ? '计费暂停' : esc(dashboardNICBillingLabel(m.billing_mode))}</span>
       </div>
@@ -1619,10 +1618,10 @@ function renderDashboardNICOverview() {
       </div>
       <div class="console-nic-card-foot">
         <span class="console-nic-breakdown">
-          <span data-nic-meridian-text>Meridian ${formatBytes(m.meridian_traffic_bytes || 0)}</span>
-          <span data-nic-other-text>其他 ${formatBytes(m.other_traffic_bytes || 0)}</span>
+          <span class="console-nic-breakdown-item"><i class="is-meridian" aria-hidden="true"></i><span data-nic-meridian-text>Meridian ${formatBytes(m.meridian_traffic_bytes || 0)}</span></span>
+          <span class="console-nic-breakdown-item"><i class="is-other" aria-hidden="true"></i><span data-nic-other-text>其他 ${formatBytes(m.other_traffic_bytes || 0)}</span></span>
         </span>
-        <span class="console-mono console-nic-rate"${vm.rightMeta ? '' : ' hidden'}>${esc(vm.rightMeta)}</span>
+        <span class="console-nic-rate${vm.rightMeta ? '' : ' is-empty'}"${vm.rightMeta ? '' : ' aria-hidden="true"'}>${esc(vm.rightMeta || '—')}</span>
       </div>
     </article>`;
   }).join('');
@@ -1630,11 +1629,11 @@ function renderDashboardNICOverview() {
   section.dataset.nicStructureSig = structureSig;
   section.innerHTML = `
     <div class="console-panel-heading console-nic-head">
-      <div>
+      <div class="console-nic-head-top">
         <h2>物理网卡账单</h2>
-        <p data-nic-total>总计 <strong>${formatBytes(totalUsed)}</strong> · Meridian ${meridianPct.toFixed(1)}%</p>
+        <span class="console-nic-live-pill" data-nic-live-pill${rateText ? '' : ' hidden'}>${esc(rateText)}</span>
       </div>
-      <div class="console-nic-head-right"><span class="console-nic-live-pill console-mono" data-nic-live-pill${rateText ? '' : ' hidden'}>${esc(rateText)}</span></div>
+      <p data-nic-total>总计 <strong>${formatBytes(totalUsed)}</strong> · Meridian ${meridianPct.toFixed(1)}%</p>
     </div>
     <div class="console-nic-strip" data-machine-count="${machines.length}">${cardsHTML}</div>`;
   if (typeof bindNodeIconImageFallbacks === 'function') bindNodeIconImageFallbacks(section);
@@ -2269,6 +2268,24 @@ function updateDashboardTableRowsInPlace(tbody, visible) {
 }
 
 function renderDashboardTableRows() {
+  if (!dashboardSites.length) {
+    if (!dashboardSitesInitialized) return;
+    dashboardSpeedSamples.clear();
+    dashboardLiveSpeeds.clear();
+    dashboardLatestRatesBySite.clear();
+    dashboardRealtimeTrendSiteSamples.clear();
+    const tbody = document.getElementById('dash-table');
+    if (tbody) {
+      tbody._dashStructureSignature = '';
+      tbody.innerHTML = '<div class="console-empty">暂无站点，<a href="#sites">前往站点管理添加</a></div>';
+    }
+    return;
+  }
+  const known = new Set(dashboardSites.map(site => Number(site.id)));
+  for (const map of [dashboardSpeedSamples, dashboardLiveSpeeds, dashboardLatestRatesBySite]) {
+    for (const siteID of map.keys()) if (!known.has(siteID)) map.delete(siteID);
+  }
+  for (const siteID of dashboardRealtimeTrendSiteSamples.keys()) if (!known.has(Number(siteID))) dashboardRealtimeTrendSiteSamples.delete(siteID);
   const tbody = document.getElementById('dash-table');
   if (!tbody) return;
   if (typeof tbody.querySelectorAll === 'function') {
@@ -2278,21 +2295,6 @@ function renderDashboardTableRows() {
       else dashboardConsoleExpandedSites.delete(siteID);
     });
   }
-  if (!dashboardSites.length) {
-    if (!dashboardSitesInitialized) return;
-    dashboardSpeedSamples.clear();
-    dashboardLiveSpeeds.clear();
-    dashboardLatestRatesBySite.clear();
-    dashboardRealtimeTrendSiteSamples.clear();
-    tbody._dashStructureSignature = '';
-    tbody.innerHTML = '<div class="console-empty">暂无站点，<a href="#sites">前往站点管理添加</a></div>';
-    return;
-  }
-  const known = new Set(dashboardSites.map(site => Number(site.id)));
-  for (const map of [dashboardSpeedSamples, dashboardLiveSpeeds, dashboardLatestRatesBySite]) {
-    for (const siteID of map.keys()) if (!known.has(siteID)) map.delete(siteID);
-  }
-  for (const siteID of dashboardRealtimeTrendSiteSamples.keys()) if (!known.has(Number(siteID))) dashboardRealtimeTrendSiteSamples.delete(siteID);
   const visible = dashboardSites.filter(site => !dashboardConsoleQuery ||
     `${site.name || ''} ${site.public_host || ''}`.toLocaleLowerCase().includes(dashboardConsoleQuery));
   const structureSignature = visible.length ? dashboardTableStructureSignature(visible) : '';
@@ -2409,9 +2411,10 @@ const uaClassMap = { infuse: 'pill-blue', web: 'pill-green', client: 'pill-orang
 const uaNameMap = { infuse: 'Infuse', web: 'Web', client: '客户端', custom: '自定义', passthrough: '透传' };
 
 function formatBytes(bytes) {
-  const value = Math.max(0, Number(bytes) || 0);
+  const raw = Number(bytes);
+  const value = Number.isFinite(raw) && raw > 0 ? raw : 0;
   if (value === 0) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB', 'EB'];
-  const i = Math.min(units.length - 1, Math.floor(Math.log(value) / Math.log(1024)));
+  const i = Math.max(0, Math.min(units.length - 1, Math.floor(Math.log(value) / Math.log(1024))));
   return (value / Math.pow(1024, i)).toFixed(i > 1 ? 1 : 0) + ' ' + units[i];
 }

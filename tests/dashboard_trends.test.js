@@ -593,3 +593,131 @@ test('legacy Agent gauge omitting agent_rate_received_at_ms falls back to agent_
   assert.equal(result.up, 512);
   assert.equal(result.unavailable, false);
 });
+
+test('NIC billing cards use unified sans-serif typography and fixed-height non-wrapping slots', () => {
+  const { sandbox } = makeDashboardSandbox();
+  const rateEl = makeEl('rate-el');
+  const card = {
+    dataset: { nicTarget: 'node:1' },
+    classList: makeEl('card').classList,
+    setAttribute() {},
+    querySelector: selector => ({ '.console-nic-rate': rateEl })[selector] || null,
+  };
+  const section = makeEl('dashboard-nic-section', {
+    querySelector: selector => selector === '.console-nic-strip' ? {} : null,
+    querySelectorAll: selector => selector === '.console-nic-card[data-nic-target]' ? [card] : [],
+  });
+  sandbox.document.getElementById = id => (id === 'dashboard-nic-section' ? section : null);
+  sandbox.formatBytes = v => `${v} B`;
+  sandbox.formatRate = v => `${v} B/s`;
+
+  vm.runInContext(`
+    dashboardClusterNIC = {
+      total_used_bytes: 1024,
+      meridian_share_percent: 12.5,
+      rate_available: true,
+      current_download_bps: 3072,
+      current_upload_bps: 9216,
+      machines: [
+        { target: 'host', kind: 'host', name: 'HostDemo', interface_name: 'eth0', billing_mode: 'both', traffic_used: 512, traffic_quota: 0, meridian_share_percent: 5, meridian_traffic_bytes: 25, other_traffic_bytes: 487, rate_valid: true, current_download_bps: 100, current_upload_bps: 200 },
+        { target: 'node:1', kind: 'node', name: 'NodeOffline', interface_name: 'eth1', billing_mode: 'tx', online: false, traffic_used: 512, traffic_quota: 1024, meridian_share_percent: 20, meridian_traffic_bytes: 100, other_traffic_bytes: 412, rate_valid: false },
+      ],
+    };
+    renderDashboardNICOverview();
+  `, sandbox);
+
+  assert.doesNotMatch(section.innerHTML, /console-mono/, 'NIC billing overview should not mix monospace into rates or interface pills');
+  assert.match(section.innerHTML, /class="console-nic-head-top"/);
+  assert.match(section.innerHTML, /class="console-nic-rate is-empty" aria-hidden="true">—<\/span>/);
+
+  // In-place SSE update preserves visible height slot when rate switches on and off
+  vm.runInContext(`
+    dashboardClusterNIC.machines[1].online = true;
+    dashboardClusterNIC.machines[1].rate_valid = true;
+    dashboardClusterNIC.machines[1].current_download_bps = 5000;
+    dashboardClusterNIC.machines[1].current_upload_bps = 212000;
+    renderDashboardNICOverview();
+  `, sandbox);
+  assert.equal(rateEl.hidden, false);
+  assert.equal(rateEl.classList.contains('is-empty'), false);
+  assert.equal(rateEl.getAttribute('aria-hidden'), 'false');
+
+  vm.runInContext(`
+    dashboardClusterNIC.machines[1].online = false;
+    dashboardClusterNIC.machines[1].rate_valid = false;
+    renderDashboardNICOverview();
+  `, sandbox);
+  assert.equal(rateEl.hidden, false);
+  assert.equal(rateEl.textContent, '—');
+  assert.equal(rateEl.classList.contains('is-empty'), true);
+
+  const consoleCSS = fs.readFileSync(path.join(__dirname, '..', 'web', 'static', 'css', 'console.css'), 'utf8');
+  assert.match(consoleCSS, /\.console-nic-card\s*\{[^}]*container-type:\s*inline-size;/);
+  assert.match(consoleCSS, /\.console-nic-card-foot\s*\{[^}]*flex-direction:\s*column;/);
+  assert.match(consoleCSS, /\.console-nic-identity\s*\{[^}]*flex-wrap:\s*nowrap;/);
+  assert.match(consoleCSS, /@container\s*\(min-width:\s*460px\)/);
+});
+
+test('dashboard omits duplicate site status section while pruning stale site speed maps', () => {
+  const dashSource = fs.readFileSync(path.join(JS_ROOT, 'pages', 'dashboard.js'), 'utf8');
+  assert.doesNotMatch(dashSource, /aria-label="站点运行状态"/);
+  assert.doesNotMatch(dashSource, /id="dash-table"/);
+  const { sandbox } = makeDashboardSandbox();
+  const remaining = vm.runInContext(`(() => {
+    dashboardSitesInitialized = true;
+    dashboardLiveSpeeds.set(1, { down: 100, up: 50 });
+    dashboardLiveSpeeds.set(99, { down: 200, up: 80 });
+    dashboardSites = [{ id: 1, name: 'ActiveSite' }];
+    renderDashboardTableRows();
+    return Array.from(dashboardLiveSpeeds.keys());
+  })()`, sandbox);
+  assert.deepEqual(remaining, [1]);
+});
+
+test('formatBytes, formatRate, and trend chart formatBinaryValue clamp sub-1-byte and non-finite inputs cleanly', () => {
+  const { sandbox } = makeDashboardSandbox();
+  const dashRes = vm.runInContext(`({
+    zero: formatBytes(0),
+    neg: formatBytes(-10),
+    nan: formatBytes(NaN),
+    inf: formatBytes(Infinity),
+    tinyRate: formatRate(0.001),
+    lowFracRate: formatRate(0.3),
+    highFracRate: formatRate(0.776),
+    nearOneRate: formatRate(0.99),
+    oneKB: formatBytes(1024),
+    oneMB: formatBytes(1024 * 1024),
+  })`, sandbox);
+  assert.equal(dashRes.zero, '0 B');
+  assert.equal(dashRes.neg, '0 B');
+  assert.equal(dashRes.nan, '0 B');
+  assert.equal(dashRes.inf, '0 B');
+  assert.equal(dashRes.tinyRate, '0 B/s');
+  assert.equal(dashRes.lowFracRate, '0 B/s');
+  assert.equal(dashRes.highFracRate, '1 B/s');
+  assert.equal(dashRes.nearOneRate, '1 B/s');
+  assert.equal(dashRes.oneKB, '1 KB');
+  assert.equal(dashRes.oneMB, '1.0 MB');
+  for (const text of Object.values(dashRes)) {
+    assert.doesNotMatch(text, /undefined|NaN|Infinity/i);
+  }
+
+  const chartSrc = fs.readFileSync(path.join(JS_ROOT, 'components', 'dashboard-trend-chart.js'), 'utf8');
+  const chartSandbox = { window: {}, console, Math, Number, String, Array, Object, Date, Map, Set, Intl };
+  chartSandbox.globalThis = chartSandbox;
+  vm.createContext(chartSandbox);
+  vm.runInContext(chartSrc, chartSandbox);
+  const helpers = chartSandbox.window.MeridianTrendChart && chartSandbox.window.MeridianTrendChart._test;
+  if (helpers && typeof helpers.formatAxisValue === 'function') {
+    for (const sample of [0, -1, NaN, Infinity, 0.001, 0.3, 0.776, 0.99, 1024]) {
+      const speedText = helpers.formatAxisValue(sample, 'speed');
+      const trafficText = helpers.formatAxisValue(sample, 'traffic');
+      assert.doesNotMatch(speedText, /undefined|NaN|Infinity/i);
+      assert.doesNotMatch(trafficText, /undefined|NaN|Infinity/i);
+    }
+    assert.equal(helpers.formatAxisValue(0.776, 'speed'), '1 B/s');
+    assert.equal(helpers.formatAxisValue(0.3, 'speed'), '0 B/s');
+  } else {
+    assert.match(chartSrc, /Math\.max\(0,\s*Math\.min\(BINARY_UNITS\.length - 1,\s*Math\.floor\(Math\.log\(val\) \/ Math\.log\(1024\)\)\)\)/);
+  }
+});

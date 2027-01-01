@@ -17,5 +17,6 @@ func TestMain(m *testing.M) {
 	embyUserIdentityLookupEnabled.Store(false)
 	pathTargetSourceNameLookupEnabled.Store(false)
 	watchHistoryMetadataLookupEnabled.Store(false)
+	mediaCountsFallbackLookupEnabled.Store(false)
 	os.Exit(m.Run())
 }

@@ -179,6 +179,9 @@ test('site rows retain ingress status, concealed access and secondary actions', 
   assert.match(row, /data-site-row-toggle[^>]*aria-expanded="false"[^>]*aria-controls="site-details-1"/);
   assert.doesNotMatch(row, /data-site-action="details"/);
   assert.match(row, /媒体库数量/);
+  const [summaryPart, detailsPart] = row.split('id="site-details-1"');
+  assert.match(summaryPart, /class="management-site-media"[\s\S]*site-media-counts/, 'media library counts should render directly on the site card summary');
+  assert.doesNotMatch(detailsPart, /site-media-counts/, 'media library counts should not be hidden inside collapsible details');
   assert.doesNotMatch(row, /播放回源/);
   const unset = sandbox.siteManagementRowHTML({ id: 2, name: 'unset', ingress_mode: 'unset', ua_mode: 'passthrough' }, new Set());
   assert.match(unset, /待配置/);
@@ -295,6 +298,7 @@ test('switching a fixed upstream to generic proxy hides previous media counts an
   assert.equal(sandbox.renderSiteMediaLibraryCounts({ upstream_mode: 'path_target' }), '', 'generic proxy has no pending media-library sync');
   const genericRow = sandbox.siteManagementRowHTML(site, new Set());
   assert.match(genericRow, /回源方式<\/span><span class="console-mono">通用反代/);
+  assert.match(genericRow, /class="management-site-media"[\s\S]*class="site-generic-mode-bar"/, 'generic proxy card keeps aligned summary strip height');
   assert.doesNotMatch(genericRow, /site-media-counts|媒体库数量|待同步|15,019/);
   assert.match(genericRow, /data-site-action="access"/);
 

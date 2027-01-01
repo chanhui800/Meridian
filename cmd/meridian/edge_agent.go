@@ -1821,6 +1821,9 @@ func buildEdgeProxy(config AgentRuntimeConfig, runtime *edgeAgentRuntime) (*edge
 		created.runtimeTrafficAckedCumulativeOut = site.runtimeTrafficAckedCumulativeOut
 		created.runtimeTrafficAckedCumulativeCacheOut = site.runtimeTrafficAckedCumulativeCacheOut
 		created.runtimeTrafficCounter = site.runtimeTrafficCounter
+		created.MediaMovieCount = route.Site.MediaMovieCount
+		created.MediaSeriesCount = route.Site.MediaSeriesCount
+		created.MediaEpisodeCount = route.Site.MediaEpisodeCount
 		if route.SiteID > 0 {
 			created.runtimeWatchHistorySiteID = route.SiteID
 		}
@@ -1855,6 +1858,12 @@ func buildEdgeProxy(config AgentRuntimeConfig, runtime *edgeAgentRuntime) (*edge
 						database.userIdentities = newUserIdentityCache()
 					}
 					previousBundle.database.userIdentities.copySiteEntries(prevLocalID, created.ID, database.userIdentities, time.Now())
+				}
+				if previousBundle.database.mediaCountsFallback != nil {
+					if database.mediaCountsFallback == nil {
+						database.mediaCountsFallback = newMediaCountsFallbackState()
+					}
+					previousBundle.database.mediaCountsFallback.copySiteState(prevLocalID, created.ID, database.mediaCountsFallback)
 				}
 			}
 		}
